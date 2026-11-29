@@ -205,8 +205,6 @@ def _invalid_beta_selection_failures(records, *, expected_name):
 @pytest.mark.parametrize("metric", ["macro_average_precision", "yield_10k", "yield_1m"])
 @pytest.mark.parametrize("invalid", [None, float("nan"), float("inf"), -float("inf")],
                          ids=["missing", "nan", "positive-infinity", "negative-infinity"])
-@pytest.mark.xfail(strict=True, raises=_InvalidMetricSelection,
-                   reason="Preserved select_beta trusts invalid AP/tie metrics, allowing a winner or an indexing/type crash")
 def test_beta_selection_rejects_or_excludes_invalid_required_metrics(metric, invalid):
     """Invalid evidence cannot win or silently resolve an all-invalid tie.
 
@@ -230,6 +228,23 @@ def test_beta_selection_rejects_or_excludes_invalid_required_metrics(metric, inv
     failures += _invalid_beta_selection_failures([bad, another_bad], expected_name=None)
     if failures:
         raise _InvalidMetricSelection(f"{metric}: " + "; ".join(failures))
+
+
+def test_nondefault_ladders_reach_the_runner_and_total_only_incremental_extension_updates():
+    seen = []
+    def run(entry, *, resume_from=None, budget_seconds=None):
+        seen.append((entry.task, entry.preservation, dict(entry.coefficients), entry.allocated_updates))
+        return {"status": "completed", "completed_updates": entry.allocated_updates,
+                "metrics": _feasible(.8), "cost": {"gpu_seconds": 0.}}
+    outcome = calibration.run_calibration(run, parent_macro_ap=.2, dpo_betas=(.3,),
+                                          fkl_lambdas=(7.,), tail_lambdas=(.4,),
+                                          pilot_updates=2, extended_updates=5, ap_tie=.02, ipo_tau=.4)
+    assert seen[:3] == [("dpo", "fkl", {"lambda": 7., "beta": .3}, 2),
+                        ("dpo", "tail", {"lambda": .4, "beta": .3}, 2),
+                        ("ipo", "tail", {"lambda": .4, "tau": .4}, 2)]
+    assert [row[-1] for row in seen[3:]] == [5, 5, 5]
+    assert outcome["ledger"]["allocated_updates"] == outcome["ledger"]["completed_updates"] == 15
+    assert outcome["beta_choice"]["tie_threshold"] == .02
 
 
 def test_the_ledger_records_settings_the_cap_prevented_from_starting():

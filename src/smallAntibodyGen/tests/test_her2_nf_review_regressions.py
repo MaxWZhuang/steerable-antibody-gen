@@ -81,6 +81,7 @@ def test_report_yield_compares_each_policy_to_its_actual_parent(tmp_path):
         entries[name] = {"status": "present", "regime": None, "checkpoint": checkpoint,
                          "kind": kind, "arm": arm, "seed": 1, "update": update}
     runtime.checkpoint_registry = lambda: {"entries": entries}
+    runtime._finalist_freeze = lambda: {"named_checkpoints": [{"name": "q"}], "provisional": False}
     runtime.split = lambda name: pd.DataFrame({"class": ["high", "mid", "low"]})
     runtime.index = lambda name: np.zeros((3, 10), dtype=np.int8)
     runtime.original_strata = lambda: {"labels": np.array(["1", "2", ">=3"])}

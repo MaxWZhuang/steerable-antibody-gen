@@ -4,16 +4,26 @@ from __future__ import annotations
 import gc
 import hashlib
 import os
+import tempfile
+import traceback
 from pathlib import Path
 
 from .her2_runtime import require
 
 
+POLICY_SCHEMA = "her2-core-policy/1"
+
+
 def feed_tensor(digest, tensor, *, chunk_elements=262144):
     """Feed the historical contiguous byte order without a full tensor byte copy."""
+    import torch
+    # Preserve existing digest identities. bf16 had no historical digest and
+    # needs a tag to distinguish its bit patterns from pre-existing fp16 bytes.
+    if tensor.dtype == torch.bfloat16:
+        digest.update(b"\0torch.bfloat16\0")
     flat = tensor.detach().contiguous().view(-1)
     for piece in flat.split(chunk_elements):
-        array = piece.cpu().numpy()
+        array = piece.cpu().view(torch.uint8).numpy()
         digest.update(memoryview(array).cast("B"))
 
 
@@ -36,11 +46,13 @@ def load_cpu(path, *, weights_only=False):
     return torch.load(path, map_location="cpu", weights_only=weights_only, mmap=True)
 
 
-def atomic_torch_save(payload, target, *, verify):
+def atomic_torch_save(payload, target, *, verify, replace=True):
     import torch
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(target.name + ".tmp")
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=target.name + ".",
+                                     suffix=".tmp", delete=False) as staging:
+        temporary = Path(staging.name)
     restored = None
     try:
         torch.save(payload, temporary)
@@ -49,15 +61,31 @@ def atomic_torch_save(payload, target, *, verify):
         del restored
         restored = None
         gc.collect()  # Release Windows mappings before rename, including cycles.
-        os.replace(temporary, target)
+        if replace:
+            os.replace(temporary, target)
+        elif os.name == "nt":
+            # Windows rename atomically fails if a competing publication won.
+            os.rename(temporary, target)
+        else:
+            # POSIX rename replaces the destination. A hard link is an atomic
+            # no-clobber publication of the already verified same-volume inode.
+            os.link(temporary, target)
+    except BaseException as error:
+        # A failed verifier's traceback can retain its mmap-backed tensor even
+        # after this frame releases 'restored'. Windows cannot unlink that file
+        # until the verifier's locals have been released.
+        traceback.clear_frames(error.__traceback__)
+        raise
     finally:
         del restored
         if temporary.is_file():
+            gc.collect()
             temporary.unlink()
 
 
-def save_checkpoint(path, policy, document):
-    from .her2_policy import POLICY_SCHEMA
+def save_checkpoint(path, policy, document, *, replace=False):
+    require(not {"schema_version", "state", "state_sha256"}.intersection(document),
+            "Checkpoint metadata overrides a reserved field")
     digest = state_digest(policy.model)
     tensors = policy.model.state_dict()
     payload = {"schema_version": POLICY_SCHEMA, "state": tensors,
@@ -78,14 +106,22 @@ def save_checkpoint(path, policy, document):
                 "Checkpoint identity or metadata changed")
 
     target = Path(path)
-    if target.is_file():
+    def verify_existing():
         restored = load_cpu(target, weights_only=True)
         try:
             verify(restored)
         finally:
             del restored
-        return digest
-    atomic_torch_save(payload, target, verify=verify)
+
+    if target.is_file() and not replace:
+        verify_existing()
+    else:
+        try:
+            atomic_torch_save(payload, target, verify=verify, replace=replace)
+        except FileExistsError:
+            if replace:
+                raise
+            verify_existing()
     return digest
 
 

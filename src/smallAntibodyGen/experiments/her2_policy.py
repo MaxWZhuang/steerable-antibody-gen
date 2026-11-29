@@ -31,8 +31,12 @@ Four properties are enforced here rather than left to convention:
 """
 from __future__ import annotations
 
+import hashlib
 import math
+import os
+import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -187,13 +191,32 @@ def random_init_model(root, *, seed, device="cpu", attn_implementation="sdpa"):
     return model.to(device)
 
 
-def state_digest(module):
-    import hashlib
+def _state_dict_digest(state):
+    """Historical byte order, including scalars, without relying on NumPy's bf16 support."""
     digest = hashlib.sha256()
-    for name, tensor in sorted(module.state_dict().items()):
+    for name, tensor in sorted(state.items()):
         digest.update(name.encode())
-        digest.update(tensor.detach().cpu().contiguous().numpy().tobytes())
+        if tensor.dtype == torch.bfloat16:
+            digest.update(b"\0torch.bfloat16\0")
+        flat = tensor.detach().contiguous().view(-1)
+        for part in flat.split(262144):
+            digest.update(memoryview(part.cpu().view(torch.uint8).numpy()))
     return digest.hexdigest()
+
+
+def state_digest(model):
+    return _state_dict_digest(model.state_dict())
+
+
+@contextmanager
+def _evaluating(model):
+    modes = [(module, module.training) for module in model.modules()]
+    try:
+        model.eval()
+        yield
+    finally:
+        for module, flag in modes:
+            module.training = flag
 
 
 class CorePolicy:
@@ -201,6 +224,8 @@ class CorePolicy:
 
     def __init__(self, model, prefix_ids, canonical_ids, *, core_length=CORE_LENGTH):
         require(prefix_ids.dim() == 2 and prefix_ids.shape[0] == 1, "Prefix must be a single row")
+        require(prefix_ids.shape[1] > 0, "Prefix must contain a token")
+        require(type(core_length) is int and core_length > 0, "Core length must be a positive integer")
         require(canonical_ids.numel() == len(CANONICAL), "Expected 20 canonical token ids")
         config = model.config
         require(float(getattr(config, "hidden_dropout", 0.0)) == 0.0
@@ -257,7 +282,11 @@ class CorePolicy:
         batch = core_ids.shape[0]
         prefix = self.model(self.prefix_ids, use_cache=True)
         first = prefix.logits[:, -1:, columns].expand(batch, -1, -1)
+        if self.core_length == 1:
+            return first
         cache = prefix.past_key_values
+        if not callable(getattr(cache, "batch_repeat_interleave", None)):
+            return self._full_logits(core_ids, columns)
         cache.batch_repeat_interleave(batch)
         rest = self.model(core_ids[:, :-1], past_key_values=cache, use_cache=True)
         return torch.cat([first, rest.logits[:, :, columns]], dim=1)
@@ -273,10 +302,13 @@ class CorePolicy:
 
     def full_logits(self, core_ids):
         """Ordinary full teacher forcing over prefix+core. The parity reference."""
+        return self._full_logits(core_ids, self.canonical_ids)
+
+    def _full_logits(self, core_ids, columns):
         batch = core_ids.shape[0]
         inputs = torch.cat([self.prefix_ids.expand(batch, -1), core_ids[:, :-1]], dim=1)
         logits = self.model(inputs, use_cache=False).logits
-        return logits[:, self.prefix_ids.shape[1] - 1:, self.canonical_ids]
+        return logits[:, self.prefix_ids.shape[1] - 1:, columns]
 
     # -- objectives -------------------------------------------------------
     def position_log_probs(self, index, *, cached=True):
@@ -305,18 +337,16 @@ class CorePolicy:
         """Sum and mean log probability for every core, in input order."""
         values = np.asarray(index)
         require(values.ndim == 2 and values.shape[1] == self.core_length, "Expected (N, 10) cores")
-        was_training = self.model.training
-        self.model.eval()
-        totals = np.empty(values.shape[0], dtype=np.float64)
-        for start in range(0, values.shape[0], batch_size):
-            chunk = values[start:start + batch_size]
-            totals[start:start + len(chunk)] = (
-                self.position_log_probs(chunk).sum(dim=1).double().cpu().numpy())
-            if progress is not None and (start // batch_size) % 50 == 0:
-                print(f"  scored {min(start + len(chunk), values.shape[0])}/{values.shape[0]}",
-                      flush=True)
-        if was_training:
-            self.model.train()
+        require(type(batch_size) is int and batch_size > 0, "Batch size must be a positive integer")
+        with _evaluating(self.model):
+            totals = np.empty(values.shape[0], dtype=np.float64)
+            for start in range(0, values.shape[0], batch_size):
+                chunk = values[start:start + batch_size]
+                totals[start:start + len(chunk)] = (
+                    self.position_log_probs(chunk).sum(dim=1).cpu().double().numpy())
+                if progress is not None and (start // batch_size) % 50 == 0:
+                    print(f"  scored {min(start + len(chunk), values.shape[0])}/{values.shape[0]}",
+                          flush=True)
         return {"sum_log_probability": totals, "mean_log_probability": totals / self.core_length}
 
     @torch.no_grad()
@@ -328,15 +358,13 @@ class CorePolicy:
         from sampling, so this is the size of what the renormalization discards.
         """
         values = np.asarray(index)
-        was_training = self.model.training
-        self.model.eval()
-        chunks = []
-        for start in range(0, values.shape[0], batch_size):
-            core_ids = self.token_ids(values[start:start + batch_size])
-            probs = torch.softmax(self.vocab_core_logits(core_ids).float(), dim=-1)
-            chunks.append((1.0 - probs[:, :, self.canonical_ids].sum(-1)).double().cpu().numpy())
-        if was_training:
-            self.model.train()
+        require(type(batch_size) is int and batch_size > 0, "Batch size must be a positive integer")
+        with _evaluating(self.model):
+            chunks = []
+            for start in range(0, values.shape[0], batch_size):
+                core_ids = self.token_ids(values[start:start + batch_size])
+                probs = torch.softmax(self.vocab_core_logits(core_ids).float(), dim=-1)
+                chunks.append((1.0 - probs[:, :, self.canonical_ids].sum(-1)).cpu().double().numpy())
         return np.concatenate(chunks, axis=0)
 
     # -- sampling ---------------------------------------------------------
@@ -350,38 +378,45 @@ class CorePolicy:
         catalogue and no sentinel can stop decoding early.
         """
         require(isinstance(count, int) and count > 0, "Positive draw count required")
-        require(temperature > 0, "Temperature must be positive")
-        was_training = self.model.training
-        self.model.eval()
-        generator = torch.Generator(device=self.device).manual_seed(int(seed))
-        cores, logps = [], []
-        drawn = 0
-        while drawn < count:
-            size = min(batch_size, count - drawn)
-            index, total = self._sample_batch(size, generator, temperature)
-            cores.append(index)
-            logps.append(total)
-            drawn += size
-        if was_training:
-            self.model.train()
+        require(math.isfinite(temperature) and temperature > 0, "Temperature must be positive")
+        require(type(batch_size) is int and batch_size > 0, "Batch size must be a positive integer")
+        with _evaluating(self.model):
+            draw_device = "cpu" if self.device.type == "mps" else self.device
+            generator = torch.Generator(device=draw_device).manual_seed(int(seed))
+            cores, logps = [], []
+            drawn = 0
+            while drawn < count:
+                size = min(batch_size, count - drawn)
+                index, total = self._sample_batch(size, generator, temperature)
+                cores.append(index)
+                logps.append(total)
+                drawn += size
         return np.concatenate(cores, axis=0), np.concatenate(logps, axis=0)
 
     def _sample_batch(self, size, generator, temperature):
         step_out = self.model(self.prefix_ids, use_cache=True)
         logits = step_out.logits[:, -1, self.canonical_ids].expand(size, -1)
         cache = step_out.past_key_values
-        cache.batch_repeat_interleave(size)
+        cached = callable(getattr(cache, "batch_repeat_interleave", None))
+        if cached and self.core_length > 1:
+            cache.batch_repeat_interleave(size)
+        history = self.prefix_ids.expand(size, -1)
         picks = []
-        total = torch.zeros(size, dtype=torch.float64, device=self.device)
+        total = torch.zeros(size, dtype=torch.float64, device=generator.device)
         for step in range(self.core_length):
             log_probability = torch.log_softmax(logits.float(), dim=-1)
-            draw = torch.multinomial(torch.softmax(logits.float() / temperature, dim=-1), 1,
-                                     generator=generator)
-            total += log_probability.gather(1, draw).squeeze(1).double()
+            probabilities = torch.softmax(logits.float() / temperature, dim=-1)
+            draw = torch.multinomial(probabilities.to(generator.device), 1,
+                                     generator=generator).to(self.device)
+            total += log_probability.gather(1, draw).squeeze(1).to(total.device, total.dtype)
             picks.append(draw.squeeze(1))
             if step + 1 < self.core_length:
-                step_out = self.model(self.canonical_ids[draw], past_key_values=cache,
-                                      use_cache=True)
+                next_id = self.canonical_ids[draw]
+                if cached:
+                    step_out = self.model(next_id, past_key_values=cache, use_cache=True)
+                else:
+                    history = torch.cat([history, next_id], dim=1)
+                    step_out = self.model(history, use_cache=False)
                 logits = step_out.logits[:, -1, self.canonical_ids]
         index = torch.stack(picks, dim=1).cpu().numpy().astype(np.int8)
         return index, total.cpu().numpy()
@@ -600,17 +635,31 @@ def train_policy(policy, index, plan, optimization, *, seed, directory, on_check
 
 
 def save_checkpoint(path, policy, document):
-    """Write the checkpoint, then strict-reload it and prove the state is identical."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    digest = state_digest(policy.model)
-    torch.save({"schema_version": POLICY_SCHEMA, "state": policy.model.state_dict(),
-                "state_sha256": digest, **document}, path)
-    restored = torch.load(path, map_location="cpu", weights_only=True)
-    require(restored["state_sha256"] == digest, "Checkpoint recorded a stale state digest")
-    policy.model.load_state_dict({k: v.to(policy.device) for k, v in restored["state"].items()},
-                                 strict=True)
-    require(state_digest(policy.model) == digest, "Strict reload changed the model state")
+    """Atomically publish the verified state; callers may replace a prior checkpoint."""
+    require(not {"schema_version", "state", "state_sha256"}.intersection(document),
+            "Checkpoint metadata overrides a reserved field")
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    state = policy.model.state_dict()
+    digest = _state_dict_digest(state)
+    payload = {"schema_version": POLICY_SCHEMA, "state": state, "state_sha256": digest, **document}
+    # Core campaigns only replace mutable checkpoints. Their source closure predates
+    # the next-flight store and does not include its immutable/mmap publication protocol.
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as staging:
+        temporary = Path(staging.name)
+    try:
+        torch.save(payload, temporary)
+        restored = torch.load(temporary, map_location="cpu", weights_only=True)
+        require(set(restored) == set(payload) and restored["schema_version"] == POLICY_SCHEMA
+                and all(restored[k] == v for k, v in document.items()),
+                "Checkpoint metadata changed during publication")
+        actual = restored["state"]
+        require(set(actual) == set(state) and all(actual[k].shape == t.shape and actual[k].dtype == t.dtype
+                for k, t in state.items()) and restored["state_sha256"] == digest
+                and _state_dict_digest(actual) == digest, "Checkpoint state did not verify")
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
     return digest
 
 

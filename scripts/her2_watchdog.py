@@ -77,7 +77,8 @@ DIGEST = "digest"
 #: Conditions that can stop being true. Everything else is terminal: once a
 #: trajectory has failed it does not un-fail, and re-arming it would re-alert on
 #: the same fact for the rest of the campaign.
-RECOVERABLE = ("heartbeat_dead", "campaign_status_missing", "campaign_error", "stalled:")
+RECOVERABLE = ("heartbeat_dead", "campaign_status_missing", "campaign_error", "stalled:",
+               "flight_writer_absent", "flight_reader_error", "flight_quiet:")
 
 
 def load_dashboard():
@@ -120,6 +121,8 @@ def conditions(snapshot, *, seen_running):
     subject and nothing that changes between polls -- no timestamp, no elapsed
     second, no metric value.
     """
+    if "production" in snapshot and "state" in snapshot:
+        return flight_conditions(snapshot, seen_running=seen_running)
     found = {}
     status = snapshot.get("status")
     if status == "stale":
@@ -193,6 +196,44 @@ def conditions(snapshot, *, seen_running):
                 DIGEST, f"Stage {stage['stage']} selection frozen",
                 f"{stage.get('counts', {}).get('completed', 0)} completed, "
                 f"{stage.get('counts', {}).get('stopped', 0)} stopped, of {stage.get('total')}.")
+    return found
+
+
+def flight_conditions(snapshot, *, seen_running):
+    """Use the next-flight reader's lock, per-job logs and verified completion."""
+    found = {}
+    state = snapshot["state"]
+    if state == "gone" or (state in ("no_run_directory", "not_launched") and seen_running):
+        found["flight_writer_absent"] = (URGENT, "Next-flight writer absent",
+                                         "The last known state has no writer or terminal record.")
+    if state == "unknown" or snapshot.get("errors"):
+        found["flight_reader_error"] = (URGENT, "Next-flight state could not be read",
+                                         str(snapshot.get("errors") or "The lock is inaccessible."))
+    if state == "failed":
+        found["flight_failed"] = (URGENT, "Next-flight supervisor failed",
+                                   str(snapshot.get("terminal", {}).get("supervisor_failure") or state))
+    elif snapshot.get("complete"):
+        found["flight_completed"] = (DIGEST, "Next flight completed",
+                                     "The report, verifier and verify-stage record confirm completion.")
+    elif state == "finished":
+        found["flight_finished_unverified"] = (DIGEST, "Next-flight supervisor finished",
+                                               "The run lacks verified completion.")
+    for job in [*snapshot.get("calibration_jobs", []), *snapshot["production"].get("jobs", [])]:
+        identifier = job["id"]
+        if job.get("status") == "failed":
+            found[f"failed:{identifier}"] = (URGENT, f"Failed: {identifier}",
+                                              str(job.get("stop_reason") or "The job recorded failure."))
+        elif job.get("activity") == "no_recent_writes":
+            found[f"flight_quiet:{identifier}"] = (
+                URGENT, f"No recent work artifacts: {identifier}",
+                f"The writer holds the lock. Job files have been quiet for {duration(job.get('idle_seconds'))}.")
+        elif job.get("status") in ("stopped_by_gate", "completed"):
+            found[f"{job['status']}:{identifier}"] = (
+                DIGEST, f"{job['status']}: {identifier}", f"Recorded at update {job.get('updates')}.")
+    for stage in snapshot.get("stages", []):
+        if stage.get("status") == "failed":
+            found[f"failed-stage:{stage['stage']}"] = (URGENT, f"Stage failed: {stage['stage']}",
+                                                      str(stage.get("reason") or "Stage recorded failure."))
     return found
 
 
@@ -333,7 +374,7 @@ class Watchdog:
 
     def raise_events(self, snapshot):
         """Compare the conditions now against the conditions last seen."""
-        if snapshot.get("status") == "running":
+        if snapshot.get("status") == "running" or snapshot.get("state") == "alive":
             self.state["seen_running"] = True
         current = conditions(snapshot, seen_running=self.state["seen_running"])
         active, events = self.state["active"], []
@@ -462,7 +503,7 @@ class Watchdog:
         self.deliver(events, force_digest=force_digest)
         save_json(self.heartbeat_path, {
             "schema_version": WATCHDOG_SCHEMA, "updated_at": now_iso(), "pid": os.getpid(),
-            "campaign_status": snapshot.get("status"),
+            "campaign_status": snapshot.get("status", snapshot.get("state")),
             "active_conditions": sorted(self.state["active"]),
             "pending_deliveries": len(self.state["pending"]),
             "abandoned_deliveries": len(self.state["abandoned"]),
@@ -486,15 +527,18 @@ def build_transports(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--output", type=Path, default=ROOT / "outputs/her2_guarded_20260918")
+    roots = parser.add_mutually_exclusive_group()
+    roots.add_argument("--output", type=Path, default=ROOT / "outputs/her2_guarded_20260918",
+                       help="guarded-campaign output directory")
+    roots.add_argument("--next-flight", type=Path, help="read a next-flight run directory")
     parser.add_argument("--control", type=Path, default=ROOT / "outputs/her2_guarded_launch_20260918")
     parser.add_argument("--state-dir", type=Path, default=None,
-                        help="where the journal, state and heartbeat go (default: --output)")
+                        help="watchdog files (guarded output, or a .watchdog sibling of --next-flight)")
     parser.add_argument("--interval", type=float, default=30.0, help="seconds between polls")
     parser.add_argument("--once", action="store_true",
                         help="poll once and exit, for a scheduler to supervise instead of a loop")
     parser.add_argument("--stall-seconds", type=float, default=None,
-                        help="override the dashboard's stall bound (default 180)")
+                        help="override the selected reader's stall or quiet-work interval")
     parser.add_argument("--digest-seconds", type=float, default=1800.0,
                         help="how often declared outcomes are sent as one message")
     parser.add_argument("--digest-max", type=int, default=25,
@@ -513,15 +557,21 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     dashboard = load_dashboard()
-    stall = args.stall_seconds if args.stall_seconds is not None else dashboard.STALL_SECONDS
-    campaign = dashboard.Campaign(args.output, args.control, stall_seconds=stall)
-    # The watchdog alerts on artifacts, not on telemetry, and a subprocess per
-    # poll on the training box buys nothing here.
-    campaign.gpu_status = lambda: None
-    watchdog = Watchdog(args.state_dir or args.output, transports=build_transports(args),
+    if args.next_flight is not None:
+        root = args.next_flight.resolve()
+        quiet = args.stall_seconds if args.stall_seconds is not None else dashboard.QUIET_SECONDS
+        campaign = dashboard.NextFlightRun(root, quiet_seconds=quiet)
+        state_dir = args.state_dir or root.with_name(root.name + ".watchdog")
+    else:
+        root = args.output
+        stall = args.stall_seconds if args.stall_seconds is not None else dashboard.STALL_SECONDS
+        campaign = dashboard.Campaign(root, args.control, stall_seconds=stall)
+        campaign.gpu_status = lambda: None
+        state_dir = args.state_dir or root
+    watchdog = Watchdog(state_dir, transports=build_transports(args),
                         digest_seconds=args.digest_seconds, max_attempts=args.max_attempts,
                         digest_max=args.digest_max)
-    print(f"HER2 watchdog: watching {args.output} (read only, PID {os.getpid()})", flush=True)
+    print(f"HER2 watchdog: watching {root} (read only, PID {os.getpid()})", flush=True)
     if not args.webhook and not args.apprise:
         print("  no remote transport configured; journalling locally only", flush=True)
     try:
@@ -530,8 +580,11 @@ def main(argv=None):
                 snapshot = campaign.snapshot()
             except Exception as error:                    # noqa: BLE001 - a poll may fail
                 print(f"  snapshot failed: {type(error).__name__}: {error}", flush=True)
+                if args.once:
+                    return 1
             else:
-                terminal = snapshot.get("recorded_status") in ("completed", "failed", "aborted")
+                terminal = (snapshot.get("recorded_status") in ("completed", "failed", "aborted")
+                            or snapshot.get("state") in ("finished", "failed"))
                 watchdog.tick(snapshot, force_digest=args.once or terminal)
             if args.once:
                 break

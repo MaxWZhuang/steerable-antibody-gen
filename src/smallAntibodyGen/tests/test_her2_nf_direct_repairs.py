@@ -138,9 +138,13 @@ def test_challenge_mixtures_use_the_matching_fresh_parent_and_fixed_e(tmp_path, 
         "evaluation_panel": {"original_train_distance": [1, 2, -1] * 3}}}
     runtime.split = lambda _: pd.DataFrame({"class": classes})
     runtime.index = lambda _: index
-    runtime._finalist_freeze = lambda: {"named_checkpoints": []}
-    runtime._challenge_parent_if_fitted = lambda regime, seed: f"{regime}/parent{seed}"
-    runtime._endpoint_checkpoint = lambda name, update: name if "IPO_0" in name else None
+    frozen = []
+    for regime in context.config["block_b"]["regimes"]:
+        for seed in context.config["block_b"]["parent_seeds"]:
+            for name, path in ((f"B_{regime}_parent_seed{seed}", f"{regime}/parent{seed}"),
+                               (f"B_{regime}_IPO_0@u1000_seed{seed}", f"{regime}/IPO_0_{seed}")):
+                frozen.append({"name": name, "checkpoint": path, "state_sha256": "fixture"})
+    runtime._finalist_freeze = lambda: {"named_checkpoints": frozen}
     runtime._load_comparator_models = lambda regime: None
     runtime._screen_marginals = lambda name: None
 
@@ -150,7 +154,7 @@ def test_challenge_mixtures_use_the_matching_fresh_parent_and_fixed_e(tmp_path, 
         return {"sum_log_probability": value, "mean_log_probability": value / 10}
 
     runtime.policy = lambda path: SimpleNamespace(score=lambda index, **kwargs: scores(path))
-    monkeypatch.setattr(services.nf_reuse, "checkpoint_metadata", lambda path: {"state_sha256": "fixture"})
+    monkeypatch.setattr(services, "_state_digest", lambda policy: "fixture")
     result = runtime.evaluate_challenge()
     mixtures = [entry for entry in result["records"] if entry["arm"] == "mixture089"]
     assert len(mixtures) == 6 and len(result["mixture_curves"]) == 6
@@ -164,3 +168,7 @@ def test_challenge_mixtures_use_the_matching_fresh_parent_and_fixed_e(tmp_path, 
             assert arrays["source_split"].item() == "val:E"
             assert entry["regime"] in arrays["parent_checkpoint"].item()
             assert len(arrays["row_id"]) == 9
+    monkeypatch.setattr(services, "_state_digest", lambda policy: "a different set of loaded weights")
+    runtime.policy = lambda path: SimpleNamespace(score=lambda *args, **kwargs: pytest.fail("read protected scores"))
+    with pytest.raises(ValueError, match="Challenge checkpoint differs"):
+        runtime.evaluate_challenge()

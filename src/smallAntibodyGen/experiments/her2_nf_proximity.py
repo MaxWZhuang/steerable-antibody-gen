@@ -445,9 +445,8 @@ def neighbour_certificate(*, train_frame, train_index, val_frame, val_index, pop
                           source_digests=None):
     """Zero-violation certificate: the boundaries, the witnesses, and the counts.
 
-    The three prohibitions checked here are the three that would silently
-    invalidate the challenge: a ``T_purge`` row near ``E``, a training row near
-    ``C`` in either regime, and any overlap between the two panels.
+    Recheck the separation claimed by the panel builder on the supplied panels.
+    A distinct C row within the radius of E leaks through the monitor as well.
     """
     train_index = np.asarray(train_index)
     val_index = np.asarray(val_index)
@@ -459,12 +458,14 @@ def neighbour_certificate(*, train_frame, train_index, val_frame, val_index, pop
     purge_near_e = exact_nearest_within(train_index[purge_rows], evaluation_index, radius=radius)
     purge_near_c = exact_nearest_within(train_index[purge_rows], calibration_index, radius=radius)
     match_near_c = exact_nearest_within(train_index[match_rows], calibration_index, radius=radius)
+    calibration_near_e = exact_nearest_within(calibration_index, evaluation_index, radius=radius)
     panel_overlap = sorted(set(index_hashes(evaluation_index).tolist())
                            & set(index_hashes(calibration_index).tolist()))
     violations = {
         "purge_rows_within_radius_of_E": int(purge_near_e["hits"]),
         "purge_rows_within_radius_of_C": int(purge_near_c["hits"]),
         "matched_rows_within_radius_of_C": int(match_near_c["hits"]),
+        "calibration_rows_within_radius_of_E": int(calibration_near_e["hits"]),
         "panel_rows_shared_between_E_and_C": len(panel_overlap)}
     require(violations["purge_rows_within_radius_of_E"] == 0,
             f"{violations['purge_rows_within_radius_of_E']} purged-population row(s) remain within "
@@ -476,6 +477,8 @@ def neighbour_certificate(*, train_frame, train_index, val_frame, val_index, pop
             "both regimes and must be separated from both.")
     require(violations["panel_rows_shared_between_E_and_C"] == 0,
             "E and C share a row; the calibration panel would then select on evaluation rows")
+    require(violations["calibration_rows_within_radius_of_E"] == 0,
+            f"C contains a calibration row within radius {radius} of E")
     witnesses = _witness_table(train_index, populations, evaluation_index, radius)
     return {"schema_version": NF_SCHEMA, "record_kind": "neighbor_certificate",
             "radius": int(radius), "masks_per_radius": {str(size): len(masks_of_size(size))

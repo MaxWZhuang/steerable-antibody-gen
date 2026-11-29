@@ -216,7 +216,11 @@ def lock_state(path):
     try:
         _take_lock(handle)
     except OSError as error:
+        import errno
         handle.close()
+        if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            return dict(block, state=LOCK_INACCESSIBLE, reason=f"{type(error).__name__}: {error}",
+                        note="the filesystem could not establish whether another process holds the lock")
         return dict(block, state=LOCK_HELD, reason=f"{type(error).__name__}: {error}",
                     note="a live process holds the exclusive write lock")
     try:

@@ -277,13 +277,18 @@ class Contact:
         }
 
     def note(self, stage: str, split: str, similarity_value: float) -> None:
-        setattr(self, f"touches_{stage}_{split}", True)
+        self._record_stage(stage, split)
         self.reason_hcdr3_ge_80 = True
         self.max_similarity = max(self.max_similarity, similarity_value)
 
     def note_heavy(self, stage: str, split: str) -> None:
-        setattr(self, f"touches_{stage}_{split}", True)
+        self._record_stage(stage, split)
         self.reason_exact_heavy = True
+
+    def _record_stage(self, stage: str, split: str) -> None:
+        if stage not in ("stage1", "stage2") or split not in ("train", "selection"):
+            raise ValueError(f"Unsupported ancestor stage/split in the Stage-1/2 schema: {stage}/{split}")
+        setattr(self, f"touches_{stage}_{split}", True)
 
     @property
     def contacted(self) -> bool:

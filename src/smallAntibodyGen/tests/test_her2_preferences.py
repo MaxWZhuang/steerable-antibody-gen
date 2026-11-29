@@ -45,6 +45,14 @@ def mutate(core, positions):
     return "".join(letters)
 
 
+def test_fresh_population_excludes_rejected_buckets_with_no_partner_while_old_cache_order_is_preserved():
+    frame = frame_with([(mutate(data.WT_CORE, [0]), "high"), (mutate(data.WT_CORE, [1]), "low"),
+                        (mutate(data.WT_CORE, [2, 3]), "low")])
+    assert preferences.build_population(frame, "train").rejected_distance.tolist() == [1, 2]
+    fresh = preferences.build_population(frame, "purge", retain_reference_order=False)
+    assert fresh.chosen_distance.tolist() == fresh.rejected_distance.tolist() == [1]
+
+
 @pytest.fixture
 def population():
     """High and low rows at distances 1 and 2, plus one unmatchable high at distance 3."""

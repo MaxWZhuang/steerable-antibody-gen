@@ -125,12 +125,10 @@ FORBIDDEN_LABEL_FIELDS: FrozenSet[str] = frozenset({
     "processed_measurement_raw", "split",
 })
 
-#: A run of at least eight glycines is the linker signature of a concatenated
-#: construct. 28 of the corpus's 9,574 distinct antigens carry one, and the
-#: 1057-aa entry that fuses a Fab to the HER2 ectodomain is the reason this
-#: matters: a composite contains several unrelated things, so its similarity to
-#: any one of them is evidence about that part and not about the whole.
-COMPOSITE_LINKER = re.compile(r"G{8,}")
+#: Known linker signatures used to conservatively flag possible concatenations.
+#: Includes the (G4S)3 and Whitlow 218 scFv linkers (doi:10.1016/j.omtm.2024.101328).
+#: Absence of one of these motifs does not certify a single-domain construct.
+COMPOSITE_LINKER = re.compile(r"G{8,}|(?:GGGGS){3}|GSTSGSGKPGSGEGSTKG")
 
 #: Namespaces that may NAME a biological family, strongest first, and the ONLY
 #: ones. `pdb` is absent on purpose: it is quarantine evidence under E6, and a
@@ -1611,6 +1609,7 @@ def resolve_target_identity(
     # names instead of sequences, and an unconditional `force_union` here would
     # let it through the one door the design leaves open.
     before = {digest: family_partition.find(digest) for digest in digests}
+    refusals_before_names = family_partition.merges_refused
     name_edges = sorted({
         (left, right) if left < right else (right, left)
         for usable in approved
@@ -1628,7 +1627,7 @@ def resolve_target_identity(
             approved_merges += 1
             curator_merged.add(digest)
     edge_counts["E7_approved_name_merges"] = approved_merges
-    edge_counts["E7_name_merges_refused"] = family_partition.merges_refused
+    edge_counts["E7_name_merges_refused"] = family_partition.merges_refused - refusals_before_names
     decisions = [
         NameDecision(
             name=d.name,

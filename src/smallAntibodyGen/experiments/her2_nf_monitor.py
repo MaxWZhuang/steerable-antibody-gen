@@ -302,6 +302,7 @@ class FullPairGate:
         self.batch_size = int(batch_size)
 
     def evaluate(self, policy, pairs, *, update, reason):
+        guard.verify_pairs_against_identity(pairs, self.reference.identity, where="full pair gate")
         chosen = score_sequences(policy, pairs["chosen_index"], batch_size=self.batch_size,
                                  progress_every=0)
         rejected = score_sequences(policy, pairs["rejected_index"], batch_size=self.batch_size,

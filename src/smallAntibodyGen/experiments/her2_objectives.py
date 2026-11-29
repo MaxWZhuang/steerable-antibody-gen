@@ -206,6 +206,8 @@ def preference_terms(policy_chosen, policy_rejected, reference_chosen, reference
     _check_vector(reference_rejected, "reference_rejected", like=policy_chosen)
     refc = reference_chosen.detach()
     refr = reference_rejected.detach()
+    require(bool(torch.isfinite(policy_chosen).all()) and bool(torch.isfinite(policy_rejected).all()),
+            "Nonfinite policy log probability")
     require(bool(torch.isfinite(refc).all()) and bool(torch.isfinite(refr).all()),
             "Nonfinite reference log probability")
     delta = (policy_chosen - policy_rejected) - (refc - refr)

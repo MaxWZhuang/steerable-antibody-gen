@@ -36,7 +36,7 @@ def test_the_audit_bank_refuses_to_inform_a_selection_before_the_freeze():
                                               freeze_record={"named_checkpoints": []},
                                               where="checkpoint choice")
     assert banks.require_may_influence_selection(
-        "final_preservation", freeze_record={"named_checkpoints": [{"name": "a"}]},
+        "final_preservation", freeze_record={"named_checkpoints": [{"name": "a"}], "provisional": False},
         where="audit") is True
     assert banks.require_may_influence_selection("development_preservation",
                                                  where="pilot") is True
@@ -101,6 +101,20 @@ def test_the_name_key_is_wide_and_is_never_the_process_hash():
     assert len(key) == 3 and all(0 <= value < 2 ** 32 for value in key)
     assert banks.text_key("x") == banks.text_key("x")
     assert banks.text_key("x") != banks.text_key("y")
+
+
+def test_final_bank_cannot_be_reused_under_a_different_finalist_freeze(tmp_path):
+    freeze = {"named_checkpoints": [{"name": "A"}], "provisional": False}
+    args = dict(role="final_preservation", parent_id="p", parent_state_sha256="aaa")
+    bank, document = banks.draw_bank(TinyPolicy(seed=21), rows=4, batch_size=4, **args,
+                                     seed_lineage_record=banks.seed_lineage("audit", spawn_key=(2,)),
+                                     freeze_record=freeze)
+    target = tmp_path / "bank.npz"
+    banks.save_bank(target, bank, document)
+    assert np.array_equal(banks.load_bank(target, **args, freeze_record=freeze)["index"], bank.index)
+    other = dict(freeze, named_checkpoints=[{"name": "B"}])
+    with pytest.raises(ValueError, match="not bound"):
+        banks.load_bank(target, **args, freeze_record=other)
 
 
 def test_a_persisted_bank_refuses_a_wrong_parent_role_or_seed(tmp_path):
@@ -238,6 +252,7 @@ def test_conditionals_are_retained_only_when_asked_and_are_hashed():
                                             seed_lineage_record=lineage, rows=32, batch_size=16)
     assert plain.conditionals is None and "conditionals" not in plain_document
     kept, document = banks.draw_bank(policy, role="q_generation_finalist", parent_id="p",
+                                     freeze_record={"named_checkpoints": [{"name": "p"}], "provisional": False},
                                      parent_state_sha256="a", seed_lineage_record=lineage,
                                      rows=32, batch_size=16, retain_conditionals=True,
                                      conditional_batch=8)

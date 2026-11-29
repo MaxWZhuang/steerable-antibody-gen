@@ -37,7 +37,7 @@ def test_a_one_seed_family_is_not_all_seed_feasible():
     assert choice["summary"]["ipo_tail"]["missing_seeds"] == [20260919, 20260920]
     assert choice["summary"]["ipo_tail"]["all_seed_results"] is False
     assert "stops or failures and stay visible" in choice["summary"]["ipo_tail"]["reason"]
-    assert choice["feasible"] is False, "audited under the fallback rule, not as feasible"
+    assert choice["feasible"] is False and choice["family"] is None
 
 
 def test_all_three_declared_seeds_present_and_feasible_is_all_seed_feasible():

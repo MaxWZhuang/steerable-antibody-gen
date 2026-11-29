@@ -227,6 +227,7 @@ def train_cnn(train_index, train_targets, val_index, val_targets, settings, *, s
         entry = {"epoch": epoch, "train_cross_entropy": running / seen,
                  "val_cross_entropy": cross_entropy_of(model, val_index, val_targets,
                                                        device=device)}
+        require(np.isfinite(entry["val_cross_entropy"]), "Nonfinite comparator validation cross-entropy")
         history.append(entry)
         print(f"cnn seed {seed} epoch {epoch}/{settings['epochs']} "
               f"val CE {entry['val_cross_entropy']:.6f}", flush=True)

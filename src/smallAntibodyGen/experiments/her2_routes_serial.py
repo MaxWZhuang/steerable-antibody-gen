@@ -50,9 +50,9 @@ def ablang_canonical_ids():
 
 
 def canonical_index(residue):
-    position = CANONICAL.find(str(residue))
-    require(position >= 0, f"{residue!r} is not one of the twenty canonical residues")
-    return position
+    require(isinstance(residue, str) and len(residue) == 1 and residue in CANONICAL,
+            f"{residue!r} is not one of the twenty canonical residues")
+    return CANONICAL.index(residue)
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +133,12 @@ class Construct:
                     f"{self.source}:{self.record_id}: non-canonical residue(s) {bad} in the "
                     f"{chain} chain. A construct is not silently sanitised -- an X or a gap is a "
                     "different sequence and it is reported.")
+        # Observation-only records may lack mapped edit sites. A generation
+        # view must supply them before querying either model.
+        sites = tuple(self.sites)
+        if sites:
+            edit_map(sites)  # validates; the caller's declared coordinate order is meaningful
+        object.__setattr__(self, "sites", tuple(tuple(site) for site in sites))
         for chain, index in self.sites:
             length = len(self.heavy) if chain == HEAVY else len(self.light)
             require(index < length,
@@ -145,18 +151,23 @@ class Construct:
 
     def residue_at(self, site):
         chain, index = site
+        require(chain in CHAINS and isinstance(index, int) and not isinstance(index, bool)
+                and 0 <= index < len(self.heavy if chain == HEAVY else self.light),
+                f"Invalid residue coordinate {site!r}")
         return (self.heavy if chain == HEAVY else self.light)[index]
 
     def residues(self, sites):
         return "".join(self.residue_at(site) for site in sites)
 
     def with_residues(self, sites, residues):
-        """A copy carrying ``residues`` at ``sites``. The scaffold is untouched."""
+        """Copy with the declared substitutions. Also used to build distinct assay backgrounds."""
         require(len(sites) == len(residues),
                 f"{len(sites)} sites and {len(residues)} residues do not correspond")
+        require(len(set(sites)) == len(sites), "Substitutions must address distinct sites")
         heavy, light = list(self.heavy), list(self.light)
         for site, residue in zip(sites, residues):
-            require(residue in CANONICAL, f"{residue!r} is not canonical")
+            canonical_index(residue)
+            self.residue_at(site)  # validates chain and bounds before indexing
             chain, index = site
             (heavy if chain == HEAVY else light)[index] = residue
         return Construct(heavy="".join(heavy), light="".join(light), sites=self.sites,
@@ -248,6 +259,7 @@ def causal_serialization(construct, *, order=None, residues=None, max_positions=
     block holds only the separator, which is the inference-time prefix.
     """
     require_bound_vocabulary()
+    require(construct.sites, "A causal generation view needs edit sites")
     order = tuple(order) if order is not None else tuple(construct.sites)
     require(set(order) == set(construct.sites),
             f"The emission order {order} is not a permutation of the edit map "
@@ -291,8 +303,10 @@ def causal_serialization(construct, *, order=None, residues=None, max_positions=
         # sequence and advances the slot itself; fabricating k identical slots here
         # is how a whole window silently gets scored from one prefix.
         query_slots = [context_length]
-    require(len(tokens) <= int(max_positions),
-            f"The serialised construct needs {len(tokens)} positions and the model budget is "
+    # At inference the last emitted answer is never fed back to the model.
+    required = len(tokens) if answers is not None else len(tokens) + len(order) - 1
+    require(required <= int(max_positions),
+            f"The serialised construct needs {required} positions and the model budget is "
             f"{max_positions}. Nothing is truncated here: a dropped light chain would leave the "
             "paired-context claim false while training continued normally.")
     return CausalSerialization(tokens=tuple(tokens), query_slots=tuple(query_slots),
@@ -405,6 +419,8 @@ def ablang_serialization(construct, *, masked_sites=None, order=None, max_positi
     """
     order = tuple(order) if order is not None else tuple(construct.sites)
     masked = tuple(masked_sites) if masked_sites is not None else tuple(construct.sites)
+    require(len(set(order)) == len(order), "The query order repeats an edit site")
+    require(set(masked) <= set(construct.sites), "Mask requested outside the declared edit map")
     require(set(order) <= set(masked),
             f"Every queried site must be masked in the input. Queried {sorted(set(order))}, "
             f"masked {sorted(set(masked))} -- an unmasked query reads its own answer.")

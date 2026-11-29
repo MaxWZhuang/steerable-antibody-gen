@@ -309,7 +309,7 @@ def test_native_calibration_continuation_and_tail_trajectory(services, flight, m
         return original(**kwargs, bank_rows=128, monitor_rows=64, namespace="native_calibration")
 
     monkeypatch.setattr(services, "run_one_trajectory", miniature)
-    monkeypatch.setattr(services, "CALIBRATION_HORIZON", 4)
+    monkeypatch.setitem(services.config["calibration"], "extended_updates", 4)
     seed = flight.config["block_a"]["parent_seeds"][0]
     base = calibration.CalibrationEntry("L1:native_dpo_fkl", "dpo_fkl", "dpo", "fkl",
                                          {"beta": 0.1, "lambda": 10.0}, 2)

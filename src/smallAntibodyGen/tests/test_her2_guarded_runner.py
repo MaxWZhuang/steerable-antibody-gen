@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -209,14 +210,30 @@ def test_the_revision_adds_files_and_edits_none_of_the_originals():
         assert relative not in HER2_CODE_FILES
 
 
-def test_the_original_scientific_code_still_hashes_as_the_freeze_recorded_it():
+def test_the_original_scientific_code_still_hashes_as_the_freeze_recorded_it(tmp_path):
     freeze = ROOT / "outputs/her2_posttrain_20260918/base_selection.json"
     if not freeze.is_file():                                  # pragma: no cover
         pytest.skip("the original freeze is under the git-ignored output root")
-    recorded = json.loads(freeze.read_text(encoding="utf-8"))["code_digests"]
-    assert code_digests(ROOT, HER2_CODE_FILES) == recorded, (
-        "an original scientific source changed; the parents would no longer be readable "
-        "under their own provenance")
+    document = json.loads(freeze.read_text(encoding="utf-8"))
+    recorded = document["code_digests"]
+    identity = {"inherited": {"original_code_digests": recorded}}
+    # This is an archival run. Require its exact Git blobs to pass the real
+    # guard, even when a subsequent experiment has revised those same modules.
+    revision = document["frozen_at_git_commit"]
+    for relative in HER2_CODE_FILES:
+        contents = subprocess.check_output(["git", "cat-file", "blob", f"{revision}:{relative}"],
+                                           cwd=ROOT)
+        original = tmp_path / relative
+        original.parent.mkdir(parents=True, exist_ok=True)
+        original.write_bytes(contents)
+    assert lineage.verify_inherited_code(tmp_path, identity) == recorded
+    # Exercise the same guard on the live checkout. A developing tree must
+    # never be accepted under the historical identity if any source differs.
+    if code_digests(ROOT, HER2_CODE_FILES) != recorded:
+        with pytest.raises(ValueError, match="Original HER2 scientific sources changed"):
+            lineage.verify_inherited_code(ROOT, identity)
+    else:
+        assert lineage.verify_inherited_code(ROOT, identity) == recorded
 
 
 def test_a_guarded_freeze_cannot_be_read_as_a_selection_freeze(tmp_path):

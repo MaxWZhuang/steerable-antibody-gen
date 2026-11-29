@@ -94,7 +94,8 @@ def _spearman(x: np.ndarray, y: np.ndarray) -> float | None:
     the statistic is undefined, and an undefined statistic rendered as zero is indistinguishable
     from a measured null.
     """
-    if len(x) < 3 or np.ptp(x) == 0 or np.ptp(y) == 0:
+    if (len(x) < 3 or not np.isfinite(x).all() or not np.isfinite(y).all()
+            or np.ptp(x) == 0 or np.ptp(y) == 0):
         return None
     from scipy.stats import rankdata
 
@@ -106,7 +107,8 @@ def _spearman(x: np.ndarray, y: np.ndarray) -> float | None:
 
 def _permutation_p(x: np.ndarray, y: np.ndarray, observed: float, *, n: int, rng: np.random.Generator) -> float | None:
     """Two-sided permutation p for the rank association, shuffling the paired unit."""
-    if observed is None or np.ptp(x) == 0 or np.ptp(y) == 0:
+    if (n == 0 or observed is None or not np.isfinite(observed) or not np.isfinite(x).all()
+            or not np.isfinite(y).all() or np.ptp(x) == 0 or np.ptp(y) == 0):
         return None
     from scipy.stats import rankdata
 
@@ -123,6 +125,8 @@ def _permutation_p(x: np.ndarray, y: np.ndarray, observed: float, *, n: int, rng
 
 def _observed_undefined_reason(predicted: np.ndarray, measured: np.ndarray) -> str | None:
     """Why the observed Spearman rho is undefined for this cohort, or ``None`` when it is defined."""
+    if not (np.isfinite(predicted).all() and np.isfinite(measured).all()):
+        return "non-finite differential"
     if np.ptp(predicted) == 0:
         return "predicted differential is constant across variants"
     if np.ptp(measured) == 0:
@@ -180,6 +184,15 @@ def _bootstrap_interval(
             "conditional_interval": survivors if status == "undefined_draws" else None}
 
 
+def _resolve_constant_offset(a, b, delta):
+    """Collapse a common offset only when the subtraction operands explain the spread."""
+    error = np.finfo(float).eps * np.maximum.reduce((np.abs(a), np.abs(b), np.abs(delta)))
+    if (np.all(np.abs((b - a) - delta) <= error)
+            and np.max(delta - error) <= np.min(delta + error)):
+        return np.full_like(delta, delta[0])
+    return delta
+
+
 def evaluate_arm(
     *,
     arm: str,
@@ -207,12 +220,25 @@ def evaluate_arm(
         )
     if score_direction not in {"lower_is_tighter", "higher_is_tighter"}:
         raise ValueError("score_direction must be 'lower_is_tighter' or 'higher_is_tighter'")
+    if permutations < 0 or bootstrap < 0:
+        raise ValueError("Resampling counts must be nonnegative")
 
     variants = [m.variant for m in measurements]
+    if not variants or len(set(variants)) != len(variants):
+        raise ValueError("paired evaluation requires a nonempty cohort with unique variant IDs")
     measured_delta = np.array([m.delta for m in measurements], dtype=float)
+    measured_a = np.array([m.measured_a for m in measurements], dtype=float)
+    measured_b = np.array([m.measured_b for m in measurements], dtype=float)
     a = np.array([float(scores_a[v]) for v in variants], dtype=float)
     b = np.array([float(scores_b[v]) for v in variants], dtype=float)
     predicted_delta = b - a
+    if not all(np.isfinite(vector).all() for vector in
+               (a, b, predicted_delta, measured_a, measured_b, measured_delta)):
+        raise ValueError(f"arm {arm!r} requires finite scores, measurements and differentials")
+    # A single offset can round differently at each pair of score magnitudes.
+    # Test whether the per-pair roundoff intervals share a common offset.
+    predicted_delta = _resolve_constant_offset(a, b, predicted_delta)
+    measured_delta = _resolve_constant_offset(measured_a, measured_b, measured_delta)
     if score_direction == "higher_is_tighter":
         # Re-orient so a positive predicted delta means the same thing as a positive measured
         # one. Skipping this silently inverts every correlation reported below.
@@ -239,7 +265,8 @@ def evaluate_arm(
         # were undefined, an explicitly conditional interval) is in ``bootstrap``.
         "bootstrap_ci_95": boot["interval"],
         "bootstrap": {key: value for key, value in boot.items() if key != "interval"},
-        "sd_ratio": None if float(np.std(measured_delta)) == 0 else float(np.std(predicted_delta) / np.std(measured_delta)),
+        "sd_ratio": None if np.ptp(measured_delta) == 0 else
+        float((0.0 if is_constant else np.std(predicted_delta)) / np.std(measured_delta)),
         # concordance() returns its full decomposition (wins/losses/ties/measured ties), which is
         # the point of using it here -- a bare agreement fraction hides how many pairs were
         # excluded as measured ties. "higher" means a larger measured delta should get a larger
@@ -271,8 +298,6 @@ def evaluate_arm(
             "undefined_reason": constant_reason or "no variants flagged exploratory",
         }
 
-    measured_a = np.array([m.measured_a for m in measurements], dtype=float)
-    measured_b = np.array([m.measured_b for m in measurements], dtype=float)
     within = {
         "condition_a": _spearman(-a if score_direction == "higher_is_tighter" else a, measured_a),
         "condition_b": _spearman(-b if score_direction == "higher_is_tighter" else b, measured_b),
@@ -290,7 +315,7 @@ def evaluate_arm(
         "score_semantics": score_semantics,
         "score_direction": score_direction,
         "sensitivity": {
-            "sd_predicted_delta": float(np.std(predicted_delta)),
+            "sd_predicted_delta": 0.0 if is_constant else float(np.std(predicted_delta)),
             "is_constant": is_constant,
             "claim_limit": (
                 "A screen, not a criterion. It reports rung (a) only: whether the model's output "
@@ -316,10 +341,13 @@ def sensitivity_screen(
     not close it, and no result here should be described as separating antigen-reading from
     generic perturbation.
     """
-    if not null_sds:
+    if len(null_sds) == 0:
         return {"passes": None, "undefined_reason": "no decoy runs supplied"}
-    threshold = float(np.quantile(np.asarray(null_sds, dtype=float), quantile))
+    decoys = np.asarray(null_sds, dtype=float)
     observed = float(arm_result["sensitivity"]["sd_predicted_delta"])
+    if not np.isfinite(observed) or not np.isfinite(decoys).all():
+        raise ValueError("Sensitivity comparisons require finite observed and decoy spreads")
+    threshold = float(np.quantile(decoys, quantile))
     return {
         "observed_sd": observed,
         "decoy_threshold": threshold,
@@ -349,9 +377,12 @@ def compare_arms(arm_results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "sd_predicted_delta": result["sensitivity"]["sd_predicted_delta"],
             "is_constant": result["sensitivity"]["is_constant"],
         }
-        (undefined if rho is None else ranked).append(
-            row if rho is not None else {**row, "undefined_reason": result["agreement_primary"]["undefined_reason"]}
-        )
+        if rho is None or not np.isfinite(rho):
+            reason = result["agreement_primary"].get("undefined_reason") or "non-finite correlation"
+            undefined.append({**row, "spearman_rho": None, "permutation_p": None,
+                              "undefined_reason": reason})
+        else:
+            ranked.append(row)
     ranked.sort(key=lambda r: r["spearman_rho"], reverse=True)
     return {
         "schema": SCHEMA,

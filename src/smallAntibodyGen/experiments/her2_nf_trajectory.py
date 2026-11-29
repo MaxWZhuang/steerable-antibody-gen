@@ -42,7 +42,9 @@ from __future__ import annotations
 import os
 import random
 import time
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
+from functools import wraps
 from pathlib import Path
 
 import numpy as np
@@ -90,31 +92,62 @@ NO_SCALER_REASON = ("this protocol trains entirely in float32, with no autocast 
 # RNG
 # ---------------------------------------------------------------------------
 
-def capture_rng_state():
-    """Every generator that can affect a continued run, in one serializable block."""
+def capture_rng_state(device="cpu", *, like=None):
+    """Record the active generator; reproduce the old all-device layout only for verification."""
     import torch
-    # initialized-only: asking an uninitialized CUDA runtime for its RNG state creates the context
-    cuda = torch.cuda.is_initialized()
-    return {"python": random.getstate(),
-            "numpy": np.random.get_state(legacy=True),
-            "torch_cpu": torch.get_rng_state(),
-            "torch_cuda": (torch.cuda.get_rng_state_all() if cuda else []),
-            "cuda_devices": (torch.cuda.device_count() if cuda else 0)}
+    device = torch.device(device)
+    require(device.type in ("cpu", "cuda", "mps"), f"Unsupported RNG device {device.type}")
+    legacy = like is not None and "active_device_type" not in like
+    if device.type == "cuda":
+        cuda_states = torch.cuda.get_rng_state_all() if legacy else [torch.cuda.get_rng_state(device)]
+    else:
+        cuda_states = []
+    record = {"python": random.getstate(), "numpy": np.random.get_state(legacy=True),
+              "torch_cpu": torch.get_rng_state(), "torch_cuda": cuda_states,
+              "cuda_devices": len(cuda_states)}
+    if not legacy:
+        record["active_device_type"] = device.type
+        if device.type == "mps":
+            record["torch_mps"] = torch.mps.get_rng_state()
+    return record
 
 
-def restore_rng_state(state):
-    """Restore all four generators; a CUDA-count mismatch is refused, not ignored."""
+def validate_rng_device(state, device):
     import torch
+    device = torch.device(device)
+    saved = state["torch_cuda"]
+    require(isinstance(saved, (list, tuple)) and len(saved) == state["cuda_devices"],
+            "Recorded CUDA generator count disagrees with saved states")
+    legacy = "active_device_type" not in state
+    source = ("cuda" if saved else "cpu") if legacy else state["active_device_type"]
+    require(source in ("cpu", "cuda", "mps") and source == device.type,
+            f"Cannot resume {source} RNG state on {device.type}")
+    require((source == "cuda") == bool(saved) and (source == "mps") == ("torch_mps" in state),
+            "Saved generator states disagree with the execution device")
+    if source == "cuda":
+        if legacy:
+            require(len(saved) == torch.cuda.device_count(),
+                    "Legacy all-device CUDA state needs the same CUDA device count")
+        else:
+            require(len(saved) == 1, "An active-device CUDA record must carry exactly one state")
+
+
+def restore_rng_state(state, device="cpu"):
+    """Check the execution backend before changing any RNG, including CPU/Python RNGs."""
+    import torch
+    device = torch.device(device)
+    validate_rng_device(state, device)
+    if device.type == "cuda":
+        saved = [_as_cpu_byte_tensor(value) for value in state["torch_cuda"]]
+        if "active_device_type" in state:
+            torch.cuda.set_rng_state(saved[0], device)
+        else:
+            torch.cuda.set_rng_state_all(saved)
+    elif device.type == "mps":
+        torch.mps.set_rng_state(_as_cpu_byte_tensor(state["torch_mps"]))
     random.setstate(_as_tuple(state["python"]))
     np.random.set_state(_as_tuple(state["numpy"]))
     torch.set_rng_state(_as_cpu_byte_tensor(state["torch_cpu"]))
-    saved = list(state.get("torch_cuda") or [])
-    if torch.cuda.is_available() and saved:
-        require(len(saved) == torch.cuda.device_count(),
-                f"the saved state carries {len(saved)} CUDA generator states and this host has "
-                f"{torch.cuda.device_count()}. Restoring a mismatched set would leave one device's "
-                "stream at an undeclared position.")
-        torch.cuda.set_rng_state_all([_as_cpu_byte_tensor(value) for value in saved])
     return True
 
 
@@ -321,7 +354,7 @@ class TrajectoryStateStore:
                    "optimizer": optimizer.state_dict(),
                    "scheduler": scheduler.state_dict(),
                    "scaler": None, "scaler_reason": NO_SCALER_REASON,
-                   "rng": capture_rng_state(),
+                   "rng": capture_rng_state(next(policy.model.parameters()).device),
                    "progress": state.document(),
                    "stream_digests": dict(stream_digests),
                    "saved_at": paths.utc_now()}
@@ -352,6 +385,8 @@ class TrajectoryStateStore:
         except BaseException as error:
             if temporary.is_file():
                 temporary.unlink()
+            if not isinstance(error, Exception):
+                raise
             raise ValueError(
                 f"{target}: the resume state did not validate before publication "
                 f"({type(error).__name__}: {error}). The temporary was removed and the state "
@@ -404,17 +439,18 @@ class TrajectoryStateStore:
                     f"{target}: the saved state was produced against different data streams "
                     f"({wrong}). Continuing would change which rows this trajectory consumed.")
         device = next(policy.model.parameters()).device
+        validate_rng_device(payload["rng"], device)
         policy.model.load_state_dict(payload["state"], strict=True)
         optimizer.load_state_dict(payload["optimizer"])
         scheduler.load_state_dict(payload["scheduler"])
         require(payload.get("scaler") is None,
                 "a scaler state was found; this protocol declares none and would not know what to "
                 "do with it")
-        restore_rng_state(payload["rng"])
+        restore_rng_state(payload["rng"], device)
         require(state_dict_digest(policy.model.state_dict()) == payload["state_sha256"],
                 "Strict loading did not restore the checkpoint model exactly")
         actual = dict(payload, optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(),
-                      rng=capture_rng_state())
+                      rng=capture_rng_state(device, like=payload["rng"]))
         require(_payload_digest(actual) == payload["payload_sha256"],
                 "Optimizer, scheduler or RNG state changed while restoring the checkpoint")
         del actual
@@ -494,21 +530,31 @@ def gradient_term_diagnostics(model, task_closure, preservation_closure):
     so this diagnostic cannot leak into the update that follows it.
     """
     import torch
-    model.zero_grad(set_to_none=True)
-    task_closure().backward()
-    parameters = [p for p in model.parameters() if p.grad is not None]
-    stored = [p.grad.detach().to("cpu", copy=True) for p in parameters]
-    task_norm = float(torch.sqrt(sum((g.double() ** 2).sum() for g in stored)))
-    model.zero_grad(set_to_none=True)
-    preservation_closure().backward()
-    keep_sq, dot = 0.0, 0.0
-    for parameter, saved in zip(parameters, stored):
-        if parameter.grad is None:
-            continue
-        current = parameter.grad.detach().double()
-        keep_sq += float((current ** 2).sum())
-        dot += float((current * saved.to(current.device).double()).sum())
-    model.zero_grad(set_to_none=True)
+    device = next(model.parameters()).device
+    rng_before = capture_rng_state(device)
+    try:
+        model.zero_grad(set_to_none=True)
+        task_loss = task_closure()
+        if task_loss.requires_grad:
+            task_loss.backward()
+        stored = {p: p.grad.detach().to("cpu", copy=True) for p in model.parameters()
+                  if p.grad is not None}
+        task_norm = float(np.sqrt(sum(float(g.double().square().sum()) for g in stored.values())))
+        model.zero_grad(set_to_none=True)
+        keep_loss = preservation_closure()
+        if keep_loss.requires_grad:
+            keep_loss.backward()
+        keep_sq, dot = 0.0, 0.0
+        for parameter in model.parameters():
+            if parameter.grad is None:
+                continue
+            current = parameter.grad.detach().double()
+            keep_sq += float(current.square().sum())
+            if parameter in stored:
+                dot += float((current * stored[parameter].to(current.device).double()).sum())
+    finally:
+        model.zero_grad(set_to_none=True)
+        restore_rng_state(rng_before, device)
     keep_norm = float(np.sqrt(keep_sq))
     return {"task_gradient_norm": task_norm, "preservation_gradient_norm": keep_norm,
             "cosine": (dot / (task_norm * keep_norm)) if task_norm > 0 and keep_norm > 0 else None,
@@ -520,6 +566,28 @@ def gradient_term_diagnostics(model, task_closure, preservation_closure):
 # the loop
 # ---------------------------------------------------------------------------
 
+def _backward_finite(loss):
+    import torch
+    require(bool(torch.isfinite(loss).all()), "Nonfinite weighted loss before backward")
+    loss.backward()
+
+
+def _with_open_journals(run):
+    """Scope every successful open, including failures during setup and resume checks."""
+    @wraps(run)
+    def managed(**kwargs):
+        from .her2_guarded_trajectory import JsonlJournal
+        factory = kwargs.pop("journal_factory", None) or JsonlJournal
+        with ExitStack() as handles:
+            def open_journal(path):
+                journal = factory(path)
+                handles.callback(journal.close)
+                return journal
+            return run(journal_factory=open_journal, **kwargs)
+    return managed
+
+
+@_with_open_journals
 def run_trajectory(*, row, directory, policy, optimizer, scheduler, stream, replay_order,
                    plan, endpoints, batch_rows, microbatch_rows, task_batch, preservation_batch,
                    full_check, sentinel_check, on_endpoint, gradient_clip, identity,
@@ -529,24 +597,22 @@ def run_trajectory(*, row, directory, policy, optimizer, scheduler, stream, repl
                    gradient_diagnostic=None, stream_digests=None, restore_sentinel=None,
                    on_checkpoint=None, checkpoints=(), budget=None):
     """Fit one arm at one seed, resumably, and return its truthful terminal document."""
-    from .her2_guarded_trajectory import JsonlJournal
-
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     import torch
-    synchronize = torch.cuda.synchronize if next(policy.model.parameters()).is_cuda else None
+    device = next(policy.model.parameters()).device
+    synchronize = (lambda: torch.cuda.synchronize(device)) if device.type == "cuda" else None
     ledger = ledger or CostLedger(path=directory / "cost.json", synchronize=synchronize,
                                   budget=budget)
-    factory = journal_factory or JsonlJournal
     # Repair before opening in append mode: a kill can leave the final line half
     # written, and appending onto it would produce a corrupt interior record that
     # read_journal refuses for the whole rest of the run.
     journal_repairs = [repair_truncated_journal(directory / name)
                        for name in (UPDATES_JSONL, MONITOR_JSONL, ENDPOINTS_JSONL, RESUME_JSONL)]
-    updates_journal = factory(directory / UPDATES_JSONL)
-    monitor_journal = factory(directory / MONITOR_JSONL)
-    endpoints_journal = factory(directory / ENDPOINTS_JSONL)
-    resume_journal = factory(directory / RESUME_JSONL)
+    updates_journal = journal_factory(directory / UPDATES_JSONL)
+    monitor_journal = journal_factory(directory / MONITOR_JSONL)
+    endpoints_journal = journal_factory(directory / ENDPOINTS_JSONL)
+    resume_journal = journal_factory(directory / RESUME_JSONL)
     store = TrajectoryStateStore(directory, identity=identity)
     digests = dict(stream_digests or {})
     total_updates = int(max_updates if max_updates is not None else max(endpoints))
@@ -722,7 +788,9 @@ def run_trajectory(*, row, directory, policy, optimizer, scheduler, stream, repl
                         counts[preservation_family] = stop - start
                         means[preservation_family] = keep_mean
                         preservation_blocks.append((stop - start, keep_block))
-                    accumulator.add(counts, means, backward=lambda tensor: tensor.backward())
+                    for name, loss in means.items():
+                        require(bool(torch.isfinite(loss).all()), f"Nonfinite {name} loss before backward")
+                    accumulator.add(counts, means, backward=_backward_finite)
                 components = accumulator.finish()
                 step = replay_lib.clip_and_step(policy.model, optimizer, scheduler,
                                                 gradient_clip=gradient_clip)
@@ -776,10 +844,10 @@ def run_trajectory(*, row, directory, policy, optimizer, scheduler, stream, repl
 
             kind, reason = plan.due(update, final=(update == total_updates))
             if kind == "sentinel":
-                rng_before = capture_rng_state()
+                rng_before = capture_rng_state(device)
                 with ledger.segment("gate"):
                     sentinel = sentinel_check(update=update, reason=reason)
-                restore_rng_state(rng_before)
+                restore_rng_state(rng_before, device)
                 state.sentinels += 1
                 state.previous_sentinel_D = sentinel.get("D")
                 monitor_journal.append(dict(sentinel, update=int(update),
@@ -790,13 +858,13 @@ def run_trajectory(*, row, directory, policy, optimizer, scheduler, stream, repl
             if kind != "full":
                 continue
 
-            rng_before = capture_rng_state()
+            rng_before = capture_rng_state(device)
             with ledger.segment("gate"):
                 verdict = full_check(update=update, reason=reason,
                                      exposures=dict(state.exposures))
             with ledger.segment("preservation"):
                 preservation_record = verdict.pop("preservation", None)
-            restore_rng_state(rng_before)
+            restore_rng_state(rng_before, device)
             state.checks += 1
             if authoritative_stop is not None and update == int(authoritative_stop["update"]):
                 verdict["replayed_gate_verdict"] = dict(verdict)
@@ -884,11 +952,6 @@ def run_trajectory(*, row, directory, policy, optimizer, scheduler, stream, repl
         status, fatal, raised = STATUS_FAILED, f"{type(error).__name__}: {error}", error
         stop_reason = stop_reason or fatal
         persist("failed", completed=durable_progress(directory)["updates"])
-    finally:
-        updates_journal.close()
-        monitor_journal.close()
-        endpoints_journal.close()
-        resume_journal.close()
 
     durable = durable_progress(directory)
     completed_updates = durable["updates"] if fatal else update
@@ -1057,7 +1120,7 @@ def write_terminal_status(directory, document, *, register=None):
         if paths.scientific_projection(existing) == paths.scientific_projection(document):
             return {"path": str(target), "rewritten": False, "identical": True}
         require(existing.get("status") not in TERMINAL_STATUSES
-                or existing.get("status") == STATUS_FAILED,
+                or existing.get("status") in (STATUS_FAILED, STATUS_INCOMPLETE),
                 f"{target} already records terminal status {existing.get('status')!r}. A terminal "
                 "status is the trajectory's own statement of what it reached and is not rewritten.")
     digest = paths.write_json(target, document)
@@ -1086,6 +1149,8 @@ def archive_terminal_status(directory):
     if not target.is_file():
         return None
     document = paths.read_json(target)
+    if document.get("status") in (STATUS_FAILED, STATUS_INCOMPLETE):
+        return None  # Retry the continuation with its original completed pilot record still archived.
     archived = directory / f"status_u{int(document.get('updates') or 0)}.json"
     require(not archived.is_file(),
             f"{archived} already exists; a finished status is never clobbered, so this "

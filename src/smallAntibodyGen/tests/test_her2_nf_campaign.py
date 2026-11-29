@@ -316,11 +316,12 @@ def test_a_feasibility_gate_stops_only_the_dependent_stages(flight):
     document = campaign.run_all(flight, services)
     assert document["stages"]["geometry"] == "blocked_feasibility"
     assert document["stages"]["mixtures"] == "completed", "an independent stage still runs"
-    assert document["stages"]["profile"] == "completed"
-    assert document["stages"]["calibrate"] == "completed"
-    # The freeze refuses to resolve a protocol over an uncertified geometry, and
-    # everything downstream of it stays unrun rather than running on one.
-    assert document["stages"]["freeze"] == "blocked_readiness"
+    # The real profile times the Block B gate on certified populations. Its
+    # stub can run without them, which previously hid this dependency.
+    assert document["stages"]["profile"] == "not_run"
+    assert "profile" not in services.calls
+    assert document["stages"]["calibrate"] == "not_run"
+    assert document["stages"]["freeze"] == "not_run"
     assert document["stages"]["production"] == "not_run"
     assert document["all_required_completed"] is False
     record = campaign.read_stage_record(flight.run_root, "geometry")
@@ -394,17 +395,15 @@ def test_a_changed_configuration_makes_a_completed_stage_non_reusable(flight, tm
     assert reusable is False and "identity changed" in reason
 
 
-def test_partial_production_still_lets_the_audit_and_report_run(flight):
-    """An interrupted queue's finished endpoints are the only output it has."""
+def test_partial_production_defers_the_protected_audit_and_report(flight):
     services = StubServices(all_terminal=False)
     document = campaign.run_all(flight, services)
     assert document["stages"]["production"] == "partial"
-    assert document["stages"]["audit"] == "completed"
-    assert document["stages"]["report"] == "completed"
+    assert document["stages"]["audit"] == "not_run"
+    assert document["stages"]["report"] == "not_run"
     assert document["all_required_completed"] is False
-    report = paths.read_json(flight.path("report.json"))
-    assert report["completion"]["complete"] is False
-    assert report["completion"]["rows_without_terminal_status"]
+    assert "run_audits" not in services.calls
+    assert not flight.path("report.json").exists()
 
 
 def test_the_heartbeat_advances_with_the_stages(flight):
@@ -560,7 +559,7 @@ def test_partial_production_does_not_freeze_the_downstream_stages(flight):
     first = StubServices(all_terminal=False)
     campaign.run_all(flight, first)
     assert campaign.read_stage_record(flight.run_root, "production")["status"] == "partial"
-    assert "run_audits" in first.calls, "partial production is still audited on what exists"
+    assert "run_audits" not in first.calls, "partial production must keep final outcomes sealed"
 
     second = StubServices(all_terminal=True)
     campaign.run_all(flight, second)

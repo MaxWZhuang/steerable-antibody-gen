@@ -28,6 +28,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import tempfile
 from pathlib import Path
 
 from . import her2_support_paths as paths
@@ -37,10 +40,6 @@ PINS_SCHEMA = "her2-routes-dplm-pins/1"
 MANIFEST_SCHEMA = "her2-routes-acquisition/dplm-1"
 FILES = ("config.json", "vocab.txt", "pytorch_model.bin")
 DIGEST_KEYS = ("sha256", "git_blob_sha1")
-#: Verified-file cache: ``{(resolved path, size, mtime_ns): digests}``. Hashing a 2.6 GB
-#: checkpoint on every ``build_route`` would dominate a profile that builds the route
-#: several times; a changed size or mtime invalidates the entry.
-_VERIFIED = {}
 
 
 def load_pins(path):
@@ -57,24 +56,34 @@ def validate_pins(document, *, label="pins"):
     variants = document.get("variants")
     require(isinstance(variants, dict) and variants, f"{label} declares no variants")
     for name, entry in variants.items():
-        for key in ("repo", "revision", "logical_dir", "files", "architecture"):
-            require(key in entry, f"{label}: variant {name!r} is missing {key!r}")
-        require(len(str(entry["revision"])) == 40,
-                f"{label}: variant {name!r} revision {entry['revision']!r} is not a full commit id")
-        require(set(entry["files"]) == set(FILES),
-                f"{label}: variant {name!r} must pin exactly {FILES}, got {sorted(entry['files'])}")
-        for file_name, block in entry["files"].items():
-            require(isinstance(block.get("bytes"), int) and block["bytes"] > 0,
-                    f"{label}: {name}/{file_name} has no byte size")
-            present = [key for key in DIGEST_KEYS if block.get(key)]
-            require(present,
-                    f"{label}: {name}/{file_name} pins no digest. A null placeholder is not a "
-                    "pin and production refuses to proceed on one.")
-            for key in DIGEST_KEYS:
-                if key in block:
-                    require(isinstance(block[key], str) and len(block[key]) in (40, 64),
-                            f"{label}: {name}/{file_name}.{key} is not a hex digest")
+        _validate_entry(entry, f"{label}: variant {name!r}")
     return document
+
+
+def _validate_entry(entry, label):
+    require(isinstance(entry, dict), f"{label} must be an object")
+    for key in ("repo", "revision", "logical_dir", "files", "architecture"):
+        require(key in entry, f"{label} is missing {key!r}")
+    paths.require_logical_name(entry["logical_dir"])
+    require(isinstance(entry["revision"], str) and re.fullmatch("[0-9a-f]{40}", entry["revision"]),
+            f"{label} revision {entry['revision']!r} is not a full commit id")
+    require(isinstance(entry["files"], dict) and set(entry["files"]) == set(FILES),
+            f"{label} must pin exactly {FILES}")
+    for name, block in entry["files"].items():
+        require(isinstance(block, dict) and type(block.get("bytes")) is int and block["bytes"] > 0,
+                f"{label}/{name} has no positive integer byte size")
+        require(any(block.get(key) for key in DIGEST_KEYS), f"{label}/{name} pins no digest")
+        for key, length in (("sha256", 64), ("git_blob_sha1", 40)):
+            if key in block:
+                require(isinstance(block[key], str) and re.fullmatch(f"[0-9a-f]{{{length}}}", block[key]),
+                        f"{label}/{name}.{key} must be a {length}-character lowercase hex digest")
+
+
+def _variant_directory(root, entry):
+    root = Path(root).resolve()
+    directory = paths.resolve_under(root, entry["logical_dir"]).resolve()
+    require(directory.is_relative_to(root), "Variant directory resolves outside the artifact root")
+    return directory
 
 
 def pins_digest(document):
@@ -100,57 +109,67 @@ def git_blob_sha1(path):
     return digest.hexdigest()
 
 
-def _observe(path, block):
-    """Digests of one file, for the digest kinds the pin declares. Cached by stat."""
-    stat = path.stat()
-    key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns)
-    cached = _VERIFIED.setdefault(key, {})
-    if "sha256" in block and "sha256" not in cached:
-        cached["sha256"] = paths.sha256_file(path)
-    if "git_blob_sha1" in block and "git_blob_sha1" not in cached:
-        cached["git_blob_sha1"] = git_blob_sha1(path)
-    return {name: cached[name] for name in DIGEST_KEYS if name in block}
+def _inspect_file(directory, name, block):
+    """Report the bytes read on this verification. Retain SHA-256 for the manifest."""
+    target = directory / name
+    row = {"file": name, "path": str(target), "expected_bytes": block["bytes"], "present": False}
+    path = target.resolve()
+    if not path.is_relative_to(directory):
+        return row, [f"{name}: outside the variant directory"]
+    if not path.is_file():
+        return row, [f"{name}: absent under {directory}"]
+    row["present"] = True
+    size = path.stat().st_size
+    row["observed_bytes"] = size
+    if size != block["bytes"]:
+        return row, [f"{name}: {size} bytes, pinned {block['bytes']}"]
+    digest = hashlib.sha256()
+    blob = hashlib.sha1(f"blob {size}\0".encode("ascii")) if "git_blob_sha1" in block else None
+    with path.open("rb") as stream:
+        for piece in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(piece)
+            if blob is not None:
+                blob.update(piece)
+    observed = {"sha256": digest.hexdigest()}
+    if blob is not None:
+        observed["git_blob_sha1"] = blob.hexdigest()
+    row["observed"] = observed
+    problems = [f"{name}: {kind} {observed[kind]}, pinned {block[kind]}"
+                for kind in DIGEST_KEYS if kind in block and observed[kind] != block[kind]]
+    return row, problems
 
 
 def verification_report(directory, entry):
-    """Compare the files under ``directory`` with the pins. Read-only, never raises.
+    """Compare the files under ``directory`` with the pins. Invalid pins are reported.
 
     ``ok`` is true only when every pinned file is present, has the pinned size and matches
     every digest the pin declares. Each file row carries the observed digests, so a pin
     that has to be corrected is one command away.
     """
-    directory = Path(directory)
+    directory = Path(directory).resolve()
     rows, problems = [], []
+    report = {"directory": str(directory), "revision": None, "repo": None,
+              "files": rows, "problems": problems, "ok": False}
+    try:
+        _validate_entry(entry, "variant")
+    except ValueError as exc:
+        problems.append(str(exc))
+        return report
+    report.update(revision=entry["revision"], repo=entry["repo"])
     for name in FILES:
-        block = entry["files"][name]
-        target = directory / name
-        row = {"file": name, "path": str(target), "expected_bytes": int(block["bytes"]),
-               "present": target.is_file()}
-        if not row["present"]:
-            problems.append(f"{name}: absent under {directory}")
-            rows.append(row)
-            continue
-        row["observed_bytes"] = target.stat().st_size
-        if row["observed_bytes"] != int(block["bytes"]):
-            problems.append(f"{name}: {row['observed_bytes']} bytes, pinned {block['bytes']}")
-            rows.append(row)
-            continue
-        observed = _observe(target, block)
-        row["observed"] = observed
-        for kind, value in observed.items():
-            if value != block[kind]:
-                problems.append(f"{name}: {kind} {value}, pinned {block[kind]}")
+        row, issues = _inspect_file(directory, name, entry["files"][name])
+        problems.extend(issues)
         rows.append(row)
-    return {"directory": str(directory), "revision": entry["revision"], "repo": entry["repo"],
-            "files": rows, "problems": problems, "ok": not problems}
+    report["ok"] = not problems
+    return report
 
 
 def verify_variant_files(directory, entry):
     """Like :func:`verification_report` but refusing. Used by the loader."""
     report = verification_report(directory, entry)
     require(report["ok"],
-            f"DPLM files under {directory} do not match the pins for {entry['repo']}@"
-            f"{entry['revision']}: {report['problems']}. Nothing is downloaded or repaired here; "
+            f"DPLM files under {directory} do not match the pins: {report['problems']}. "
+            "Nothing is downloaded or repaired here; "
             "see docs/DPLM-usage.md for the acquisition command.")
     return report
 
@@ -164,16 +183,16 @@ def build_manifest(artifact_root, document, variants, *, retrieved_utc=None):
     hashed too), so the freeze compares the same kind of digest for every file.
     """
     root = Path(artifact_root)
+    validate_pins(document)
     files, pins_block = [], {}
     for variant in variants:
         entry = variant_entry(document, variant)
-        directory = root / entry["logical_dir"]
-        verify_variant_files(directory, entry)
-        for name in FILES:
-            target = directory / name
-            files.append({"path": f"{entry['logical_dir']}/{name}",
-                          "sha256": paths.sha256_file(target),
-                          "bytes": int(target.stat().st_size),
+        directory = _variant_directory(root, entry)
+        report = verify_variant_files(directory, entry)
+        for row in report["files"]:
+            files.append({"path": f"{entry['logical_dir']}/{row['file']}",
+                          "sha256": row["observed"]["sha256"],
+                          "bytes": row["observed_bytes"],
                           "repo": entry["repo"], "revision": entry["revision"]})
         pins_block[variant] = {"repo": entry["repo"], "revision": entry["revision"]}
     require(files, "No DPLM variant was named, so there is nothing to describe")
@@ -196,40 +215,63 @@ def fetch_variant(destination_root, entry, *, opener=None, chunk=1 << 20):
     Explicit and never implicit: the caller names the destination, an existing file is
     never overwritten, each file is streamed to a ``.part`` name and renamed only after
     its size and digests match the pin, and a mismatch deletes the partial and raises.
+    A partial set can be resumed after its existing files are reverified.
+    A complete destination still refuses a new acquisition.
     ``opener`` is injectable so the tests exercise this without a network.
     """
     import urllib.request
     opener = opener or urllib.request.urlopen
-    directory = Path(destination_root) / entry["logical_dir"]
+    _validate_entry(entry, "variant")
+    require(type(chunk) is int and chunk > 0, "chunk must be a positive integer")
+    directory = _variant_directory(destination_root, entry)
     directory.mkdir(parents=True, exist_ok=True)
+    existing = {name for name in FILES if (directory / name).exists()}
+    require(len(existing) < len(FILES),
+            f"{directory} already exists with all variant files. Verify the completed download.")
+    verified = {}
+    for name in sorted(existing):
+        row, issues = _inspect_file(directory, name, entry["files"][name])
+        require(not issues, f"Existing {name} cannot be reused: {issues}")
+        verified[name] = {"file": name, "path": row["path"], "bytes": row["observed_bytes"],
+                          **row["observed"]}
     done = []
     for name in FILES:
+        if name in verified:
+            done.append(verified[name])
+            continue
         block = entry["files"][name]
         target = directory / name
         require(not target.exists(),
                 f"{target} already exists. A fetch never overwrites; verify it with "
                 "scripts/her2_routes_verify_dplm.py or remove it deliberately.")
-        partial = directory / (name + ".part")
         sha256, sha1 = hashlib.sha256(), hashlib.sha1()
         size = 0
-        sha1.update(f"blob {int(block['bytes'])}\0".encode("ascii"))
-        with opener(fetch_url(entry, name)) as response, partial.open("wb") as stream:
-            for piece in iter(lambda: response.read(chunk), b""):
-                stream.write(piece)
-                sha256.update(piece)
-                sha1.update(piece)
-                size += len(piece)
-        observed = {"sha256": sha256.hexdigest(), "git_blob_sha1": sha1.hexdigest()}
-        problems = []
-        if size != int(block["bytes"]):
-            problems.append(f"{size} bytes, pinned {block['bytes']}")
-        for kind in DIGEST_KEYS:
-            if kind in block and observed[kind] != block[kind]:
-                problems.append(f"{kind} {observed[kind]}, pinned {block[kind]}")
-        if problems:
-            partial.unlink(missing_ok=True)
-            require(False, f"{name} from {fetch_url(entry, name)} did not match the pin: "
-                           f"{problems}. The partial file was removed.")
-        partial.replace(target)
+        # The git header precedes the bytes. Accept its digest only after verifying the
+        # observed length equals this header, avoiding a second pass over a large file.
+        sha1.update(f"blob {block['bytes']}\0".encode("ascii"))
+        with opener(fetch_url(entry, name)) as response:
+            stream = tempfile.NamedTemporaryFile(dir=directory, prefix=name + ".",
+                                                  suffix=".part", delete=False)
+            partial = Path(stream.name)
+            try:
+                with stream:
+                    for piece in iter(lambda: response.read(chunk), b""):
+                        size += len(piece)
+                        require(size <= block["bytes"], f"{name} exceeds its pinned byte size")
+                        stream.write(piece)
+                        sha256.update(piece)
+                        sha1.update(piece)
+                require(size == block["bytes"], f"{name}: {size} bytes, pinned {block['bytes']}")
+                observed = {"sha256": sha256.hexdigest(), "git_blob_sha1": sha1.hexdigest()}
+                for kind in DIGEST_KEYS:
+                    if kind in block:
+                        require(observed[kind] == block[kind], f"{name}: wrong {kind} digest")
+                # Publish a verified file without replacing an existing concurrent download.
+                if os.name == "nt":
+                    partial.rename(target)
+                else:
+                    os.link(partial, target)
+            finally:
+                partial.unlink(missing_ok=True)
         done.append({"file": name, "path": str(target), "bytes": size, **observed})
     return {"repo": entry["repo"], "revision": entry["revision"], "files": done}

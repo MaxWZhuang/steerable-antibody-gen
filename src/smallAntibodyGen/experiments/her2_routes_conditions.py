@@ -7,6 +7,7 @@ reproducible without relying on global RNG state.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite, isnan
 
 from .her2_runtime import require
 
@@ -150,6 +151,7 @@ class BinThresholds:
     scale: str
     direction: str
     parent: str = PARENT_ANY
+    quantile_method: str | None = None
 
     @property
     def population(self):
@@ -159,7 +161,8 @@ class BinThresholds:
         return {"family": self.family, "assay": self.assay, "parent": self.parent,
                 "population": self.population, "lower": float(self.lower),
                 "upper": float(self.upper), "support": int(self.support), "scale": self.scale,
-                "direction": self.direction}
+                "direction": self.direction,
+                **({"quantile_method": self.quantile_method} if self.quantile_method else {})}
 
 
 def fit_bin_thresholds(values, *, family, assay, scale, direction="higher_is_better",
@@ -190,7 +193,25 @@ def fit_bin_thresholds(values, *, family, assay, scale, direction="higher_is_bet
     finite = finite[np.isfinite(finite)]
     if finite.size < int(minimum_support):
         return None
-    lower, upper = (float(np.quantile(finite, 1.0 / 3.0)), float(np.quantile(finite, 2.0 / 3.0)))
+    # The enrolled affinity studies already use pKD and its historical linear
+    # quantiles. For raw concentration units, interpolate on that same log
+    # scale. The molar unit offset cancels when converting cut points back.
+    method = "linear_in_assay_units"
+    if (family == FAMILY_AFFINITY and direction == "lower_is_better"
+            and str(scale).strip() in {"M", "mM", "uM", "µM", "μM", "nM", "pM", "fM"}):
+        require((finite > 0).all(), "A measured KD concentration must be positive")
+        sorted_kd = np.sort(finite)
+        log_kd = np.log10(sorted_kd)
+        cuts = []
+        for q in np.quantile(log_kd, [1/3, 2/3]):
+            i = int(np.searchsorted(log_kd, q))
+            # Retain exact equality with an observed cut, even if 10**log10(x)
+            # rounds to an adjacent float.
+            cuts.append(sorted_kd[i] if log_kd[i] == q else 10.0 ** q)
+        lower, upper = map(float, cuts)
+        method = "linear_in_log_concentration"
+    else:
+        lower, upper = map(float, np.quantile(finite, [1/3, 2/3]))
     require(lower <= upper, "Quantile order inverted")
     if lower == upper:
         # A degenerate distribution has no thirds. Reporting that is the answer;
@@ -198,7 +219,7 @@ def fit_bin_thresholds(values, *, family, assay, scale, direction="higher_is_bet
         return None
     return BinThresholds(family=family, assay=assay, parent=str(parent), lower=lower,
                          upper=upper, support=int(finite.size), scale=str(scale),
-                         direction=direction)
+                         direction=direction, quantile_method=method)
 
 
 def assign_bin(thresholds, *, value=None, interval=None):
@@ -210,15 +231,19 @@ def assign_bin(thresholds, *, value=None, interval=None):
     cut is genuinely ambiguous and returns ``None`` -- it still trains the
     observation likelihood and the null-conditioned reconstruction.
     """
-    if thresholds is None:
+    if thresholds is None or (interval is None and (value is None or not isfinite(float(value)))):
         return None
     low, high = (float(value), float(value)) if interval is None else (
         float("-inf") if interval[0] is None else float(interval[0]),
         float("inf") if interval[1] is None else float(interval[1]))
+    if isnan(low) or isnan(high):
+        return None
     require(low <= high, f"Inverted interval [{low}, {high}]")
-    names = ((BIN_LOW, BIN_MID, BIN_HIGH) if thresholds.direction == "higher_is_better"
-             else (BIN_HIGH, BIN_MID, BIN_LOW))
+    names = (BIN_LOW, BIN_MID, BIN_HIGH)
     edges = (thresholds.lower, thresholds.upper)
+    if thresholds.direction == "lower_is_better":
+        low, high = -high, -low
+        edges = (-thresholds.upper, -thresholds.lower)
     band_of = lambda x: 0 if x <= edges[0] else (1 if x <= edges[1] else 2)
     if band_of(low) != band_of(high):
         return None

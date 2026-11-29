@@ -33,7 +33,7 @@ from .her2_nf_contract import NF_SCHEMA, index_hashes
 from .her2_policy import compare_sum_log_probabilities
 from .her2_replay_streams import HISTORICAL_SEED_BAND, require_disjoint_seeds
 from .her2_runtime import require
-from .her2_support_paths import array_digest, sha256_text
+from .her2_support_paths import array_digest, canonical_json, sha256_text
 
 #: This flight's seed band. Every derived draw seed lands inside it, and it sits
 #: entirely above the historical guarded band, so no derived literal can collide.
@@ -223,6 +223,8 @@ def require_may_influence_selection(role, *, freeze_record=None, where):
     require(named,
             f"{where}: the supplied freeze record names no checkpoints, so it does not establish "
             "that the choice was made before this bank was scored")
+    require(freeze_record.get("provisional") is False,
+            f"{where}: audit access requires an explicitly final, non-provisional freeze")
     return True
 
 
@@ -287,7 +289,8 @@ class NfBank:
 
 def draw_bank(policy, *, role, parent_id, parent_state_sha256, seed_lineage_record,
               rows=None, temperature=1.0, batch_size=256, retain_conditionals=False,
-              conditional_batch=64, atol=None, rtol=None, lineage_parent_state_sha256=None):
+              conditional_batch=64, atol=None, rtol=None, lineage_parent_state_sha256=None,
+              freeze_record=None):
     """Draw one bank and prove the sampler and the scorer agree on it.
 
     Parity is re-established per bank rather than assumed from a global probe:
@@ -296,6 +299,8 @@ def draw_bank(policy, *, role, parent_id, parent_state_sha256, seed_lineage_reco
     would be invisible in every downstream number.
     """
     require(role in BANK_ROLES, f"Unknown bank role {role!r}")
+    if role in ("final_preservation", "q_generation_finalist"):
+        require_may_influence_selection(role, freeze_record=freeze_record, where="drawing bank")
     spec = BANK_ROLES[role]
     count = int(rows if rows is not None else spec.rows)
     require(count > 0, "A bank needs a positive row count")
@@ -336,6 +341,8 @@ def draw_bank(policy, *, role, parent_id, parent_state_sha256, seed_lineage_reco
                            "conditional_seconds": conditional_seconds})
     document = bank.document()
     document["parity"] = parity
+    if role in ("final_preservation", "q_generation_finalist"):
+        document["finalist_freeze_sha256"] = sha256_text(canonical_json(freeze_record))
     return bank, document
 
 
@@ -369,7 +376,7 @@ def save_bank(path, bank, document):
             "arrays": sorted(arrays)}
 
 
-def load_bank(path, *, role, parent_id, parent_state_sha256, draw_seed=None):
+def load_bank(path, *, role, parent_id, parent_state_sha256, draw_seed=None, freeze_record=None):
     """Reload a persisted bank, refusing a wrong parent, role, policy or seed.
 
     Every refusal here is the same failure in a different disguise: a bank drawn
@@ -379,11 +386,16 @@ def load_bank(path, *, role, parent_id, parent_state_sha256, draw_seed=None):
     """
     from . import her2_support_paths as paths
 
+    if role in ("final_preservation", "q_generation_finalist"):
+        require_may_influence_selection(role, freeze_record=freeze_record, where="loading bank")
     target = Path(path)
     sidecar = target.with_suffix(".json")
     if not (target.is_file() and sidecar.is_file()):
         return None
     document = paths.read_json(sidecar)
+    if role in ("final_preservation", "q_generation_finalist"):
+        require(document.get("finalist_freeze_sha256") == sha256_text(canonical_json(freeze_record)),
+                f"{target}: protected bank is not bound to this final freeze")
     require(document.get("role") == str(role),
             f"{target}: this bank's role is {document.get('role')!r} and {role!r} was requested. "
             "Bank roles carry different selection permissions and are not interchangeable.")

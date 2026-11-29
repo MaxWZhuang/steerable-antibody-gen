@@ -202,7 +202,10 @@ def select_lambda(entries, *, parent_macro_ap, criteria=None):
 
 def select_beta(per_beta, *, tie=AP_TIE):
     """Compare feasible betas by macro-AP, then Y@10k, then Y@1M, then the smaller beta."""
-    feasible = [block for block in per_beta if block.get("selected")]
+    per_beta = list(per_beta)
+    feasible = [block for block in per_beta if block.get("selected")
+                and block.get("macro_average_precision") is not None
+                and math.isfinite(float(block["macro_average_precision"]))]
     if not feasible:
         return {"selected_beta": None, "outcome": "no feasible DPO beta",
                 "considered": list(per_beta)}
@@ -211,14 +214,13 @@ def select_beta(per_beta, *, tie=AP_TIE):
             if best - float(block["macro_average_precision"]) <= float(tie)]
     if len(tied) > 1:
         tie_rule = "Y@10k"
-        best_yield = max(float(block.get("yield_10k") or -math.inf) for block in tied)
-        narrowed = [block for block in tied
-                    if float(block.get("yield_10k") or -math.inf) == best_yield]
+        narrowed = _best_finite(tied, "yield_10k")
         if len(narrowed) > 1:
             tie_rule = "Y@1M"
-            best_million = max(float(block.get("yield_1m") or -math.inf) for block in narrowed)
-            narrowed = [block for block in narrowed
-                        if float(block.get("yield_1m") or -math.inf) == best_million]
+            narrowed = _best_finite(narrowed, "yield_1m")
+        if not narrowed:
+            return {"selected_beta": None, "outcome": f"no finite {tie_rule} for tied betas",
+                    "considered": per_beta}
         if len(narrowed) > 1:
             tie_rule = "smaller beta"
             narrowed = [min(narrowed, key=lambda block: float(block["beta"]))]
@@ -233,6 +235,15 @@ def select_beta(per_beta, *, tie=AP_TIE):
             "rule": ("macro-AP, with a .001 absolute AP difference treated as an engineering tie "
                      "broken by Y@10k, then Y@1M, then the smaller beta. This is a reproducible "
                      "calibration heuristic, not a universal utility function.")}
+
+
+def _best_finite(blocks, metric):
+    usable = [block for block in blocks if block.get(metric) is not None
+              and math.isfinite(float(block[metric]))]
+    if not usable:
+        return []
+    maximum = max(float(block[metric]) for block in usable)
+    return [block for block in usable if float(block[metric]) == maximum]
 
 
 def non_dominated(entries):
@@ -403,7 +414,7 @@ class CalibrationLedger:
         if self._persist is not None:
             self._persist(self.document())
 
-    def request_expansion(self, *, family, coefficient, reason):
+    def request_expansion(self, *, family, coefficient, reason, updates=PILOT_UPDATES):
         for record in self.expansions:
             if record["family"] == family and record["coefficient"] == str(coefficient):
                 return record
@@ -413,7 +424,7 @@ class CalibrationLedger:
                                f"{self.max_bracket_expansions} bracket expansions is spent. No "
                                "unbounded rescue search follows a spent allowance.")}
         record = {"granted": True, "family": family, "coefficient": str(coefficient),
-                  "reason": str(reason), "updates": PILOT_UPDATES,
+                  "reason": str(reason), "updates": int(updates),
                   "index": len(self.expansions) + 1,
                   "policy": ("a bounded rescue for a ladder that is infeasible or effectively "
                              "prevents learning. Not a default reason to extend a quiet tail "
@@ -441,13 +452,14 @@ class CalibrationLedger:
         return record
 
     def document(self):
+        parent_updates = {e.entry_id: e.completed_updates for e in self.entries}
         return {"schema_version": NF_SCHEMA, "record_kind": "calibration_ledger",
                 "entries": [entry.document() for entry in self.entries],
                 "allocated_updates": sum(max(0, int(entry.allocated_updates)
-                                               - (PILOT_UPDATES if entry.resumed_from else 0))
+                                               - parent_updates.get(entry.resumed_from, 0))
                                          for entry in self.entries),
                 "completed_updates": sum(max(0, int(entry.completed_updates)
-                                               - (PILOT_UPDATES if entry.resumed_from else 0))
+                                               - parent_updates.get(entry.resumed_from, 0))
                                          for entry in self.entries),
                 "measured_gpu_seconds": self.measured_gpu_seconds,
                 "uncertainty_debit_seconds": self.uncertainty_debit_seconds,
@@ -483,7 +495,10 @@ def extension_of(entry_id):
     return text[len(EXTENSION_PREFIX):] if text.startswith(EXTENSION_PREFIX) else None
 
 
-def run_calibration(runner, *, parent_macro_ap, ledger=None, simpo=False, criteria=None):
+def run_calibration(runner, *, parent_macro_ap, ledger=None, simpo=False, criteria=None,
+                    dpo_betas=DPO_BETAS, fkl_lambdas=FKL_LAMBDAS, tail_lambdas=TAIL_LAMBDAS,
+                    pilot_updates=PILOT_UPDATES, extended_updates=EXTENDED_UPDATES,
+                    ap_tie=AP_TIE, ipo_tau=.1):
     """Execute the declared ladders inside the cap. ``runner`` measures one pilot.
 
     ``runner(entry, resume_from=..., budget_seconds=...)`` must return
@@ -500,6 +515,8 @@ def run_calibration(runner, *, parent_macro_ap, ledger=None, simpo=False, criter
     """
     ledger = ledger or CalibrationLedger()
     criteria = dict(criteria or POINT_RATE_CRITERIA)
+    require(0 < pilot_updates < extended_updates and 0 < ipo_tau and 0 <= ap_tie,
+            "Calibration needs increasing positive horizons, a positive IPO tau and a nonnegative AP tie")
 
     def execute(entry, *, resume_from=None):
         done = ledger.completed(entry.entry_id)
@@ -522,13 +539,13 @@ def run_calibration(runner, *, parent_macro_ap, ledger=None, simpo=False, criter
         entry.resumed_from = resume_from
         return ledger.record(entry)
 
-    stage_one = ladder_entries(stage="L1", task="dpo", preservation="fkl", lambdas=FKL_LAMBDAS,
-                               betas=DPO_BETAS)
+    stage_one = ladder_entries(stage="L1", task="dpo", preservation="fkl", lambdas=fkl_lambdas,
+                               betas=dpo_betas, updates=pilot_updates)
     for entry in stage_one:
         execute(entry)
     stage_one = [ledger.completed(entry.entry_id) or entry for entry in stage_one]
     per_beta = []
-    for beta in DPO_BETAS:
+    for beta in dpo_betas:
         subset = [entry for entry in stage_one if float(entry.coefficients["beta"]) == float(beta)]
         choice = select_lambda(subset, parent_macro_ap=parent_macro_ap, criteria=criteria)
         block = {"beta": float(beta), **choice}
@@ -540,10 +557,10 @@ def run_calibration(runner, *, parent_macro_ap, ledger=None, simpo=False, criter
         else:
             _maybe_expand(ledger, execute, family=f"dpo_fkl_beta{beta:g}", entries=subset,
                           task="dpo", preservation="fkl", fixed={"beta": float(beta)},
-                          lambdas=FKL_LAMBDAS, parent_macro_ap=parent_macro_ap,
+                          lambdas=fkl_lambdas, parent_macro_ap=parent_macro_ap,
                           criteria=criteria, block=block)
         per_beta.append(block)
-    beta_choice = select_beta(per_beta)
+    beta_choice = select_beta(per_beta, tie=ap_tie)
     ledger.note({"decision": "dpo_beta", **beta_choice})
 
     outcomes = {"dpo_fkl": {"beta": beta_choice["selected_beta"],
@@ -560,12 +577,12 @@ def run_calibration(runner, *, parent_macro_ap, ledger=None, simpo=False, criter
                                      "reported, not silently replaced.")})
 
     tail_ladders = {"ipo_tail": ladder_entries(stage="L2", task="ipo", preservation="tail",
-                                               lambdas=TAIL_LAMBDAS, fixed={"tau": 0.1})}
-    tail_fixed = {"ipo_tail": {"tau": 0.1}}
+                                               lambdas=tail_lambdas, fixed={"tau": ipo_tau}, updates=pilot_updates)}
+    tail_fixed = {"ipo_tail": {"tau": ipo_tau}}
     if beta_choice["selected_beta"] is not None:
         tail_ladders["dpo_tail"] = ladder_entries(
-            stage="L2", task="dpo", preservation="tail", lambdas=TAIL_LAMBDAS,
-            betas=(beta_choice["selected_beta"],))
+            stage="L2", task="dpo", preservation="tail", lambdas=tail_lambdas,
+            betas=(beta_choice["selected_beta"],), updates=pilot_updates)
         tail_fixed["dpo_tail"] = {"beta": float(beta_choice["selected_beta"])}
     else:
         ledger.note({"decision": "dpo_tail_ladder", "outcome": "not run",
@@ -579,7 +596,7 @@ def run_calibration(runner, *, parent_macro_ap, ledger=None, simpo=False, criter
         if not outcomes[name]["selected"]:
             _maybe_expand(ledger, execute, family=name, entries=entries,
                           task=("ipo" if name == "ipo_tail" else "dpo"), preservation="tail",
-                          fixed=tail_fixed[name], lambdas=TAIL_LAMBDAS,
+                          fixed=tail_fixed[name], lambdas=tail_lambdas,
                           parent_macro_ap=parent_macro_ap, criteria=criteria,
                           block=outcomes[name])
         ledger.note({"decision": name, **outcomes[name]})
@@ -592,12 +609,13 @@ def run_calibration(runner, *, parent_macro_ap, ledger=None, simpo=False, criter
         candidates = _extension_candidates(selection)
         if not candidates:
             extensions[name] = {
-                "outcome": "no qualified 500-update candidate to extend",
+                "outcome": f"no qualified {pilot_updates}-update candidate to extend",
                 "consequence": ("no qualified calibrated configuration is recorded for this "
                                 "family. That is a result, not a reason to invent a coefficient.")}
             continue
         extensions[name] = _extend_family(name, candidates, ledger=ledger, execute=execute,
-                                          parent_macro_ap=parent_macro_ap, criteria=criteria)
+                                          parent_macro_ap=parent_macro_ap, criteria=criteria,
+                                          extended_updates=extended_updates)
     if simpo:
         ledger.note({"decision": "simpo",
                      "allowance": {"objective_pilots": SIMPO_OBJECTIVE_PILOTS,
@@ -609,7 +627,7 @@ def run_calibration(runner, *, parent_macro_ap, ledger=None, simpo=False, criter
             "beta_choice": beta_choice, "family_outcomes": outcomes, "extensions": extensions,
             "ledger": ledger.document(),
             "frozen": _frozen_coefficients(outcomes, beta_choice, extensions),
-            "freeze_rule": ("a family freezes only on an entry that COMPLETED 1,000 updates with "
+            "freeze_rule": (f"a family freezes only on an entry that COMPLETED {extended_updates:,} updates with "
                             "finite, feasible metrics and macro-AP above the parent. Anything "
                             "else is recorded as no qualified calibrated configuration."),
             "cap_note": ("the stage stops at the measured GPU-hour cap. Settings that were never "
@@ -626,7 +644,8 @@ def _extension_candidates(selection):
     return []
 
 
-def _extend_family(name, candidates, *, ledger, execute, parent_macro_ap, criteria):
+def _extend_family(name, candidates, *, ledger, execute, parent_macro_ap, criteria,
+                   extended_updates=EXTENDED_UPDATES):
     """Continue the best qualified pilot to 1,000, with at most one ranked fallback.
 
     Each attempt CONTINUES its own 500-update trajectory rather than restarting,
@@ -642,7 +661,7 @@ def _extend_family(name, candidates, *, ledger, execute, parent_macro_ap, criter
             fallback = ledger.request_fallback(
                 family=name,
                 candidate=entry_id,
-                reason=(f"{candidates[position - 1]} completed 1,000 updates but did not meet "
+                reason=(f"{candidates[position - 1]} failed to qualify at {extended_updates:,} updates under "
                         "the provisional criteria"))
             attempts.append({"fallback_request": fallback})
             if not fallback["granted"]:
@@ -655,25 +674,26 @@ def _extend_family(name, candidates, *, ledger, execute, parent_macro_ap, criter
         extended = CalibrationEntry(
             entry_id=f"{EXTENSION_PREFIX}{entry_id}", family=source.family, task=source.task,
             preservation=source.preservation, coefficients=dict(source.coefficients),
-            allocated_updates=EXTENDED_UPDATES)
+            allocated_updates=extended_updates)
         execute(extended, resume_from=entry_id)
         extended = ledger.completed(extended.entry_id) or extended
         verdict = qualifies(extended, parent_macro_ap=parent_macro_ap, criteria=criteria)
-        reached = int(extended.completed_updates) >= EXTENDED_UPDATES
+        reached = int(extended.completed_updates) >= extended_updates
         attempts.append({"entry_id": extended.entry_id, "continued_from": entry_id,
                          "status": extended.status,
                          "completed_updates": int(extended.completed_updates),
-                         "reached_1000": bool(reached),
+                         "reached_1000": int(extended.completed_updates) >= 1000,
+                         "required_updates": extended_updates, "reached_required_updates": reached,
                          "verdict": verdict,
                          "qualified": bool(verdict["qualified"] and reached)})
         if verdict["qualified"] and reached:
             return {"attempts": attempts, "frozen_entry": extended.entry_id,
                     "coefficients": dict(extended.coefficients),
                     "macro_average_precision": verdict["macro_average_precision"],
-                    "outcome": "qualified at 1,000 updates",
-                    "basis": ("continued from the 500-update pilot on the same stream identity, "
-                              "completed 1,000 updates, finite and feasible metrics, macro-AP "
-                              "above the parent")}
+                    "outcome": f"qualified at {extended_updates:,} updates",
+                    "basis": (f"continued from the {source.allocated_updates}-update pilot on the same "
+                              f"stream, completed {extended_updates:,} updates with finite, feasible metrics "
+                              "and macro-AP above the parent")}
         if extended.status not in ("completed", "stopped_by_gate"):
             break                      # budget exhaustion cannot spend another continuation
     return {"attempts": attempts, "frozen_entry": None, "coefficients": None,
@@ -693,14 +713,15 @@ def _maybe_expand(ledger, execute, *, family, entries, task, preservation, fixed
     indicated direction, capped globally at two expansions across the stage.
     """
     completed = [entry for entry in entries if entry.status == "completed"]
-    if not completed:
+    stopped = [entry for entry in entries if entry.status == "stopped_by_gate"]
+    if len(completed) + len(stopped) != len(entries) or not entries:
         block["expansion"] = {"granted": False,
                               "reason": "no rung completed, so the bracket is not the problem"}
         return block
     verdicts = [qualifies(entry, parent_macro_ap=parent_macro_ap, criteria=criteria)
                 for entry in completed]
     all_infeasible = all(not verdict["feasible"] for verdict in verdicts)
-    none_improves = all(not verdict["improves_on_parent"] for verdict in verdicts)
+    none_improves = (not stopped and all(v["feasible"] and not v["improves_on_parent"] for v in verdicts))
     if all_infeasible:
         direction, value = "stronger preservation", max(float(v) for v in lambdas) * 10.0
         reason = "every rung of the declared ladder is infeasible on the development bank"
@@ -715,12 +736,12 @@ def _maybe_expand(ledger, execute, *, family, entries, task, preservation, fixed
                                          "stands as measured")}
         return block
     grant = ledger.request_expansion(family=family, coefficient=f"lambda -> {value:g}",
-                                     reason=reason)
+                                     reason=reason, updates=entries[0].allocated_updates)
     block["expansion"] = dict(grant, direction=direction, lambda_value=value)
     if not grant.get("granted"):
         return block
     extra = ladder_entries(stage="X1", task=task, preservation=preservation, lambdas=(value,),
-                           fixed=dict(fixed))
+                           fixed=dict(fixed), updates=entries[0].allocated_updates)
     for entry in extra:
         execute(entry)
     extra = [ledger.completed(entry.entry_id) or entry for entry in extra]
@@ -764,7 +785,7 @@ def _frozen_coefficients(outcomes, beta_choice, extensions):
             continue
         frozen[name] = {"entry_id": entry_id, "coefficients": dict(coefficients),
                         "outcome": "qualified",
-                        "basis": "a completed 1,000-update continuation of a qualified pilot"}
+                        "basis": "a completed continuation of a qualified pilot at the declared horizon"}
     # Beta is chosen at the 500-update ladder and then held fixed across none /
     # FKL / tail, which is the declared order: it is not a product of the
     # 1,000-update lambda continuation and does not fall with it.
@@ -774,8 +795,8 @@ def _frozen_coefficients(outcomes, beta_choice, extensions):
     frozen["block_b_dpo"] = {"family": alternative,
                              "outcome": "qualified" if alternative else "unavailable",
                              "reason": "FKL preferred; qualified tail fallback fixed before B/E"}
-    frozen["dpo_beta_basis"] = ("selected on the 500-update DPO+FKL ladder by macro-AP with the "
-                                ".001 engineering tie rule, then held fixed across the three "
+    frozen["dpo_beta_basis"] = ("selected on the DPO+FKL pilot ladder by macro-AP with its "
+                                "declared tie rule, then held fixed across the three "
                                 "preservation conditions")
     frozen["transfer_rule"] = ("Block B transfers these coefficients unchanged. Retuning per "
                                "regime would confound the proximity comparison; realized "

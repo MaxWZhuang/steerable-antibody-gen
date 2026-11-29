@@ -293,9 +293,6 @@ def test_equal_budget_equal_metric_selection_is_independent_of_record_order():
 
 
 @pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -float("inf")])
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="select_within_budget currently accepts nonfinite validation metrics.")
 def test_nonfinite_validation_metric_cannot_be_promoted_to_a_checkpoint_winner(invalid):
     # None already means unavailable. NaN/Infinity instead mean invalid evidence;
     # Rejecting the input or explicitly excluding the invalid record are both

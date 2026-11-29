@@ -139,7 +139,7 @@ def _native_to_canonical_table():
 NATIVE_TO_CANONICAL = _native_to_canonical_table()
 
 
-def ablang_to_dplm(tokens):
+def ablang_to_dplm(tokens, *, table=None):
     """Translate public (AbLang-id) tokens to native DPLM ids. **The** boundary conversion.
 
     Called exactly once per public call, inside :class:`ConditionedDPLM`. Pad ``21`` becomes
@@ -151,7 +151,8 @@ def ablang_to_dplm(tokens):
         require(int(tokens.min()) >= 0 and int(tokens.max()) < ABLANG_VOCAB_SIZE,
                 f"Public token ids must lie in [0, {ABLANG_VOCAB_SIZE}); saw "
                 f"[{int(tokens.min())}, {int(tokens.max())}]")
-    table = torch.tensor(PUBLIC_TO_NATIVE, dtype=torch.long, device=tokens.device)
+    if table is None:
+        table = torch.tensor(PUBLIC_TO_NATIVE, dtype=torch.long, device=tokens.device)
     native = table[tokens]
     require(bool((native >= 0).all()),
             "A public token has no native DPLM meaning (the AbLang unknown id 24). Nothing is "
@@ -379,14 +380,16 @@ class DPLMLinear(nn.Linear):
         self.lora_dropout = nn.Dropout(float(dropout))
 
     def forward(self, x):
-        weight = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
-        bias = self.bias
-        if bias is not None and bias.dtype != x.dtype:
-            bias = bias.to(x.dtype)
+        # Let AMP cast the stored weight directly to its kernel dtype.
+        autocast = torch.is_autocast_enabled(x.device.type)
+        weight = self.weight if autocast else self.weight.to(x.dtype)
+        bias = self.bias if autocast or self.bias is None else self.bias.to(x.dtype)
         out = F.linear(x, weight, bias)
         if self.lora_A is not None and self.lora_enabled:
             branch = self.lora_dropout(x)
-            branch = F.linear(F.linear(branch, self.lora_A.to(x.dtype)), self.lora_B.to(x.dtype))
+            a = self.lora_A if autocast else self.lora_A.to(x.dtype)
+            b = self.lora_B if autocast else self.lora_B.to(x.dtype)
+            branch = F.linear(F.linear(branch, a), b)
             out = out + branch * self.lora_scaling
         return out
 
@@ -618,8 +621,11 @@ class DPLMEncoder(nn.Module):
             is_mask = ids.eq(self.config.mask_token_id)
             embeddings = embeddings.masked_fill(is_mask.unsqueeze(-1), 0.0)
             observed = is_mask.sum(-1).float() / attention.sum(-1).float()
+            # An all-masked row has zero residue embeddings. Keep that zero
+            # finite, preserving upstream scaling at all other mask fractions.
+            remaining = torch.where(observed == 1, 1.0, 1.0 - observed)
             embeddings = (embeddings * (1.0 - TOKEN_DROPOUT_MASK_RATIO_TRAIN)
-                          / (1.0 - observed)[:, None, None])
+                          / remaining[:, None, None])
         weight = attention.unsqueeze(-1).to(embeddings.dtype)
         hidden = embeddings * weight
         if condition is not None:
@@ -723,6 +729,9 @@ def validated_rotary_inv_freq(state, config, *, inv_freq_rtol=1e-5):
         worst = max(worst, relative)
         if bool(torch.equal(stored, rounded)):
             encodings.add("fp16-rounded-analytical")
+        elif state[key].dtype == torch.bfloat16 and torch.equal(
+                stored, analytical.to(torch.bfloat16).float()):
+            encodings.add("bf16-rounded-analytical")
         elif relative <= float(inv_freq_rtol):
             encodings.add("analytical")
         else:
@@ -1063,9 +1072,12 @@ class DecodeResult:
     steps: int
     strategy: str
     history: list = field(default_factory=list)
+    temperature: float = 1.0
+    confidence: str = "upstream"
 
     def document(self):
         return {"strategy": self.strategy, "steps": int(self.steps),
+                "temperature": self.temperature, "remasking_confidence": self.confidence,
                 "denoiser_forward_calls": int(self.forward_calls),
                 "canonical_only": True, "immutable_scaffold_verified": True,
                 "trajectory_logprob": None,
@@ -1077,7 +1089,8 @@ class DecodeResult:
 
 @torch.no_grad()
 def iterative_reparam_decode(logits_fn, tokens, immutable, *, steps, strategy, generator=None,
-                             canonical_ids, keep_history=False):
+                             canonical_ids, keep_history=False, temperature=1.0,
+                             confidence="upstream"):
     """Upstream ``generate`` with ``partial_masks``, restricted to the canonical residues.
 
     ``tokens`` are native ids whose scaffold positions hold real residues; ``immutable`` is
@@ -1087,6 +1100,8 @@ def iterative_reparam_decode(logits_fn, tokens, immutable, *, steps, strategy, g
     """
     require(_STRATEGY.match(strategy) is not None, f"Unsupported decoding strategy {strategy!r}")
     require(int(steps) >= 1, "Decoding needs at least one step")
+    require(math.isfinite(temperature) and temperature > 0, "Temperature must be positive and finite")
+    require(confidence in ("upstream", "model"), "Unknown remasking confidence")
     design = non_special_mask(tokens, immutable=immutable)
     require(bool(design.any(dim=1).all()), "A row has no design position to decode")
     vocabulary = tokens.new_zeros(DPLM_VOCAB_SIZE, dtype=torch.bool)
@@ -1099,8 +1114,10 @@ def iterative_reparam_decode(logits_fn, tokens, immutable, *, steps, strategy, g
         logits = logits_fn(prev_tokens).to(torch.float32)
         forwards += 1
         logits = logits.masked_fill(~vocabulary, -math.inf)
-        noisy = logits + _gumbel(logits.shape, logits.device, generator)
+        noisy = logits + temperature * _gumbel(logits.shape, logits.device, generator)
         cur_scores, cur_tokens = torch.log_softmax(noisy, dim=-1).max(dim=-1)
+        if confidence == "model":
+            cur_scores = logits.log_softmax(dim=-1).gather(-1, cur_tokens.unsqueeze(-1)).squeeze(-1)
         new_tokens = torch.where(design, cur_tokens, prev_tokens)
         new_scores = torch.where(design, cur_scores, prev_scores)
         prev_masks, prev_tokens, prev_scores = _reparam_step(
@@ -1116,7 +1133,7 @@ def iterative_reparam_decode(logits_fn, tokens, immutable, *, steps, strategy, g
             "Decoding left a <mask> or a non-canonical token in a design position")
     return DecodeResult(native_tokens=prev_tokens, canonical=None, design=design,
                         forward_calls=forwards, steps=int(steps), strategy=strategy,
-                        history=history)
+                        history=history, temperature=float(temperature), confidence=confidence)
 
 
 # ---------------------------------------------------------------------------
@@ -1159,7 +1176,7 @@ class ConditionedDPLM(nn.Module):
     are never called by the services.
     """
 
-    def __init__(self, native, condition_spec, *, lora=None, activation_checkpointing=False,
+    def __init__(self, native, condition_spec=None, *, lora=None, activation_checkpointing=False,
                  diffusion=None):
         super().__init__()
         self.native = native.model
@@ -1182,7 +1199,8 @@ class ConditionedDPLM(nn.Module):
         else:
             self.lora_names = []
         hidden = int(self.config.hidden_size)
-        sizes = condition_spec.sizes
+        sizes = (condition_spec.sizes if condition_spec is not None else
+                 {"family": 0, "bin": 0, "assay": 0})
         device = self.native.esm.embeddings.word_embeddings.weight.device
         self.condition_family = nn.Embedding(sizes["family"], hidden, dtype=torch.float32,
                                              device=device)
@@ -1192,7 +1210,9 @@ class ConditionedDPLM(nn.Module):
                                             device=device)
         for table in self._tables():
             nn.init.zeros_(table.weight)
-        self.use_conditions = True
+        self.use_conditions = condition_spec is not None
+        self.register_buffer("_translation", torch.tensor(PUBLIC_TO_NATIVE, device=device),
+                             persistent=False)
         self.register_buffer("_canonical_native",
                              torch.tensor(DPLM_CANONICAL_IDS, dtype=torch.long, device=device),
                              persistent=False)
@@ -1243,7 +1263,7 @@ class ConditionedDPLM(nn.Module):
     def _public(self, tokens):
         tokens = torch.as_tensor(tokens, dtype=torch.long, device=self._device())
         require(tokens.dim() == 2, f"Tokens must be (B, T), got {tuple(tokens.shape)}")
-        return ablang_to_dplm(tokens)
+        return ablang_to_dplm(tokens, table=self._translation)
 
     def canonical_log_probs(self, tokens, query_slots, *, condition_indices=None):
         """``(B, k, 20)`` log probabilities over the canonical residues at the queries."""
@@ -1336,7 +1356,8 @@ class ConditionedDPLM(nn.Module):
 
     @torch.no_grad()
     def iterative_decode(self, tokens, query_slots, *, condition_indices=None, generator=None,
-                         steps=None, strategy=None, keep_history=False):
+                         steps=None, strategy=None, keep_history=False, temperature=1.0,
+                         confidence="upstream"):
         """Reparameterized iterative decoding of the query slots; every other position fixed.
 
         ``tokens`` are public ids with ``<mask>`` (23) at the design slots. Returns a
@@ -1368,9 +1389,10 @@ class ConditionedDPLM(nn.Module):
         self.eval()
         try:
             result = iterative_reparam_decode(
-                logits_fn, native, immutable, steps=int(steps or self.diffusion.decode_steps),
+                logits_fn, native, immutable, steps=self.diffusion.decode_steps if steps is None else steps,
                 strategy=strategy or self.diffusion.decoding_strategy, generator=generator,
-                canonical_ids=self._canonical_native, keep_history=keep_history)
+                canonical_ids=self._canonical_native, keep_history=keep_history,
+                temperature=temperature, confidence=confidence)
         finally:
             for module, flag in modes:
                 module.training = flag
@@ -1450,6 +1472,20 @@ class ConditionedDPLM(nn.Module):
         return reference
 
     @torch.no_grad()
+    def merge_lora(self):
+        """Return an independent fp32 inference model with active LoRA updates folded in."""
+        require(self.is_lora, "Only a LoRA model has adapters to merge")
+        merged = copy.deepcopy(self).float().eval()
+        for layer in merged.native.lora_modules().values():
+            if layer.lora_enabled:
+                layer.weight.addmm_(layer.lora_B, layer.lora_A, alpha=layer.lora_scaling)
+            layer.lora_A = layer.lora_B = None
+            layer.lora_dropout = None
+        merged.lora_settings = None
+        merged.lora_names = []
+        return merged.requires_grad_(False)
+
+    @torch.no_grad()
     def reference_parity(self, other, tokens, *, condition_indices=None, tolerance=0.0):
         mine = self.logits_native_ids(self._public(tokens), condition_indices=condition_indices)
         theirs = other.logits_native_ids(other._public(tokens),
@@ -1513,7 +1549,7 @@ class ConditionedDPLM(nn.Module):
                  "lora": self.lora_settings.document(), "diffusion": self.diffusion.document(),
                  "expected_keys": len(keys)})
 
-    def load_checkpoint_state(self, state, meta, *, strict=True):
+    def load_checkpoint_state(self, state, meta, *, strict=True, for_inference=False):
         require(strict, "DPLM checkpoints are loaded strictly; a partial restore is refused")
         require(isinstance(meta, dict) and "format" in meta,
                 "The checkpoint carries no model_format block, so its base identity cannot be "
@@ -1529,7 +1565,14 @@ class ConditionedDPLM(nn.Module):
             require(meta.get("lora") == self.lora_settings.document(),
                     f"LoRA settings differ: checkpoint {meta.get('lora')}, model "
                     f"{self.lora_settings.document()}")
-        require(meta.get("diffusion") == self.diffusion.document(),
+        saved_diffusion = meta.get("diffusion")
+        expected_diffusion = self.diffusion.document()
+        if for_inference and isinstance(saved_diffusion, dict):
+            DiffusionSettings.from_block({k: v for k, v in saved_diffusion.items() if k != "sampling"})
+            for key in ("decode_steps", "decoding_strategy"):
+                if key in saved_diffusion:
+                    expected_diffusion[key] = saved_diffusion[key]
+        require(saved_diffusion == expected_diffusion,
                 f"Diffusion settings differ: checkpoint {meta.get('diffusion')}, model "
                 f"{self.diffusion.document()}")
         before = self.dtype_policy()

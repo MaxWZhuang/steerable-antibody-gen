@@ -516,8 +516,18 @@ def runtime_forecast(profile, *, queue, banks_plan, reserve_hours=4.0, target_ho
         "storage_io": per["storage_io"] * (draws + scored_rows),
         "profiling_compute": profile.measurements["profiling_compute"]["seconds"]}
     family_cost = profile.measurements["optimizer_update"]["detail"].get("seconds_per_update_by_family")
+    proxy_families = {}
     if family_cost:
-        seconds["optimizer_update"] = sum(max(row.endpoints) * family_cost[f"{row.task}_{row.preservation}"]
+        costs = dict(family_cost)
+        if "simpo_fkl" not in costs and any(row.task == "simpo" and row.preservation == "fkl"
+                                             for row in counted):
+            # Older profiles measured six families. Their slowest measured
+            # update is a planning proxy, not a timing or upper bound for SimPO.
+            costs["simpo_fkl"] = max(family_cost.values())
+            proxy_families["simpo_fkl"] = costs["simpo_fkl"]
+        required = {f"{row.task}_{row.preservation}" for row in counted}
+        require(required <= costs.keys(), f"Unprofiled update families {sorted(required - costs.keys())}")
+        seconds["optimizer_update"] = sum(max(row.endpoints) * costs[f"{row.task}_{row.preservation}"]
                                           for row in counted)
     gate_detail = profile.measurements["full_gate"]["detail"]
     if "block_b_seconds" in gate_detail:
@@ -561,6 +571,7 @@ def runtime_forecast(profile, *, queue, banks_plan, reserve_hours=4.0, target_ho
                                    "and one CNN epoch), times the number of sets and the row "
                                    "ratio to the real populations")},
             "total_seconds": total, "total_hours": total / 3600.0,
+            "unmeasured_family_proxy_seconds_per_update": proxy_families,
             "reserve_hours": float(reserve_hours),
             "with_reserve_hours": total / 3600.0 + float(reserve_hours),
             "target_hours": float(target_hours),
@@ -715,6 +726,9 @@ def stage_mixtures(context, services, **_):
 
 def stage_profile(context, services, **_):
     """Measure every cost category on this box, then write the forecast from it."""
+    geometry = read_stage_record(context.run_root, "geometry") or {}
+    if geometry.get("status") != "completed":
+        raise FeasibilityGate("Profiling the Block B gate needs a completed geometry stage")
     profile = services.profile()
     paths.write_json(context.path(PROFILE_JSON), profile.document())
     # Shape only: the forecast counts updates, and calibration has not frozen a
@@ -723,8 +737,7 @@ def stage_profile(context, services, **_):
     queue = build_queue(context.config, require_frozen=False,
                         reuse_verified=bool(preflight.get("reuse_verified")))
     forecast = runtime_forecast(profile, queue=queue,
-                                banks_plan=banks_plan(context.config,
-                                    geometry=read_stage_record(context.run_root, "geometry")),
+                                banks_plan=banks_plan(context.config, geometry=geometry),
                                 reserve_hours=float(context.config["runtime"]["reserve_hours"]),
                                 target_hours=float(context.config["runtime"]["target_hours"]),
                                 config_monitor=context.config["monitor"])
@@ -895,7 +908,7 @@ STAGE_FUNCTIONS = {
 #: Which stages a failed stage blocks. The rest still run, and their independence
 #: is the reason a feasibility failure is not a whole-flight failure.
 DEPENDENTS = {
-    "geometry": ("production", "audit", "couple", "report", "verify"),
+    "geometry": ("profile", "calibrate", "freeze", "production", "audit", "couple", "report", "verify"),
     "calibrate": ("production", "audit", "couple", "report", "verify"),
     "profile": ("calibrate", "freeze", "production", "audit", "couple", "report", "verify"),
     "preflight": tuple(STAGES[2:]),
@@ -1007,11 +1020,8 @@ def run_stage(context, stage, services, reuse=True, **kwargs):
 def run_all(context, services, *, stages=STAGES, heartbeat=None, **kwargs):
     """Advance deterministically through the whole flight. One command, no follow-ups.
 
-    A stage that produced PARTIAL production work does not block the audit: the
-    endpoints that exist are real, and refusing to audit them because the queue
-    is not finished loses the only scientific output an interrupted flight has.
-    The stage list still records ``partial`` and the completion check still
-    refuses to call that complete.
+    Partial production retains development evidence and defers protected evaluation
+    until the entire production queue has reached its registered conclusion.
     """
     blocked, records = {}, {}
     for stage in stages:
@@ -1026,14 +1036,6 @@ def run_all(context, services, *, stages=STAGES, heartbeat=None, **kwargs):
             continue
         record = run_stage(context, stage, services, heartbeat=heartbeat, **kwargs)
         records[stage] = record
-        partial_but_usable = (stage == "production" and record["status"] == "partial"
-                              and record.get("any_terminal"))
-        if partial_but_usable:
-            records[stage] = dict(record, downstream=(
-                "some trajectories reached a terminal status, so the audit, coupling and report "
-                "stages run on what exists. The queue is still incomplete and the completion "
-                "check says so."))
-            continue
         if record["status"].startswith("blocked") or record["status"] in ("failed", "partial"):
             for dependent in DEPENDENTS.get(stage, ()):  # only the dependents stop
                 blocked.setdefault(dependent, f"blocked by {stage}: {record.get('reason')}")
@@ -1043,8 +1045,10 @@ def run_all(context, services, *, stages=STAGES, heartbeat=None, **kwargs):
                 "completed_stages": completed,
                 "blocked": blocked,
                 "required_stages": list(REQUIRED_STAGES),
-                "all_required_completed": all(records.get(name, {}).get("status") == "completed"
-                                              for name in REQUIRED_STAGES if name in stages),
+                "all_required_completed": all((records.get(name) or
+                                               read_stage_record(context.run_root, name) or {}
+                                               ).get("status") == "completed"
+                                              for name in REQUIRED_STAGES),
                 "claim": ("a stage list with statuses. Completion of the FLIGHT is asserted only "
                           "by the verify stage against the required stage list; a launch, a "
                           "running worker and a partial stage list are all different facts."),
@@ -1081,7 +1085,7 @@ def supervise(context, services, *, stages=STAGES, heartbeat_seconds=15.0, owner
                 # twenty-hour production stage.
                 document = run_all(context, services, stages=stages, heartbeat=beat, **kwargs)
                 break
-            except BaseException as error:                      # noqa: BLE001 - recorded, re-raised
+            except Exception as error:                          # noqa: BLE001 - recorded, re-raised
                 failure = f"{type(error).__name__}: {error}"
                 paths.write_json(context.path("supervisor_failure.json"), {
                     "schema_version": CAMPAIGN_SCHEMA, "record_kind": "supervisor_failure",

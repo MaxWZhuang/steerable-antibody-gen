@@ -92,6 +92,19 @@ class Harness:
             stream_digests=self.stream.document())
 
 
+def test_nonfinite_scalar_with_finite_derivative_cannot_take_an_optimizer_step(tmp_path):
+    harness = Harness(tmp_path, updates=2)
+    before = state_digest(harness.policy)
+    def invalid(chosen, rejected):
+        value = harness.policy.sequence_log_probs(harness.cores[chosen]).mean()
+        return value + float("inf"), {}
+    harness.task_batch = invalid
+    with pytest.raises(ValueError, match="Nonfinite task loss before backward"):
+        harness.run()
+    assert state_digest(harness.policy) == before
+    assert not harness.optimizer.state and trajectory.durable_progress(tmp_path)["updates"] == 0
+
+
 def test_a_completed_run_reports_its_endpoints_and_exposures(tmp_path):
     harness = Harness(tmp_path, updates=6, batch_rows=8)
     document = harness.run()

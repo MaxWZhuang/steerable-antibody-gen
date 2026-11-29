@@ -441,6 +441,11 @@ class LeakageLine:
 #: the honest answer, and deliberately more expensive than being listed.
 CLAIM_REDUCTION: Mapping[str, str] = {
     "opaque_upstream_pretraining": "closed-book unseen-broader-group",
+    # On a target evaluating genuinely unseen sequences, missing evidence for
+    # either stage rules out an unseen claim. A measured within-archive delta
+    # can still be described. These keys are supplied only when unsupported.
+    "upstream_uniref50_exposure": "descriptive-only",
+    "midtraining_decontaminated": "descriptive-only",
     "unassessed_structural_equivalence": "closed-book unseen-broader-group",
     "antibody_axis_not_held_out": "record-random",
     "adaptive_reuse_unbudgeted": "descriptive-only",

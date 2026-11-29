@@ -504,7 +504,9 @@ def test_outcome_classification_never_guesses(value, expected):
 def test_assay_cohort_excludes_library_overlap_and_unsupported_scaffolds(raw_root):
     scaffold = data.load_scaffold(raw_root)
     train = data.load_split(raw_root, "train", expect_counts=False)
-    cohort = data.assay_cohort(raw_root, scaffold, set(train.seq))
+    # The primary design list and the positive control both overlap the
+    # library. Only the design can appear in the design-overlap inventory.
+    cohort = data.assay_cohort(raw_root, scaffold, set(train.seq) | {data.WT_CORE})
     counts = cohort["counts"]
     assert counts["unsupported_scaffold_rows"] == 1
     assert counts["library_overlap_rows"] == 1

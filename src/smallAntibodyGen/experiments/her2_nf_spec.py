@@ -42,6 +42,7 @@ RESOLVED_PROTOCOL = "resolved_protocol.json"
 RECOVERED_FACTS = "recovered_facts.json"
 DISCREPANCIES = "discrepancies.json"
 SNAPSHOT_DIR = "source_snapshot"
+EXTERNAL_CONFIG = "_flight_inputs/selected-config.json"
 
 #: Fields a stage may never override once the protocol is frozen.
 IMMUTABLE_FIELDS = ("probability_event", "block_a", "block_b", "objectives", "preservation",
@@ -84,6 +85,19 @@ class FlightContext:
     def repository(self, logical):
         return paths.resolve_under(self.repository_root, str(logical))
 
+    @property
+    def config_logical(self):
+        selected = self.config_path.resolve()
+        root = self.repository_root.resolve()
+        return selected.relative_to(root).as_posix() if selected.is_relative_to(root) else EXTERNAL_CONFIG
+
+    def snapshot_source(self, logical):
+        # Only the configuration explicitly selected by the caller can be a
+        # source outside the repository. Manifest paths never grant file access.
+        if logical == EXTERNAL_CONFIG and self.config_logical == EXTERNAL_CONFIG:
+            return self.config_path
+        return self.repository(logical)
+
     def artifact_root(self, name):
         """A configured artifact root, resolved against the repository.
 
@@ -107,7 +121,7 @@ def resolve_context(repository_root, *, config_path, run_root=None):
     repository_root = Path(repository_root)
     config = load_config(config_path)
     root = Path(run_root) if run_root is not None else repository_root / config["run_root"]
-    return FlightContext(repository_root=repository_root, run_root=root, config=config,
+    return FlightContext(repository_root=repository_root, run_root=root.resolve(), config=config,
                          config_path=Path(config_path)).ensure()
 
 
@@ -137,7 +151,11 @@ def source_snapshot(context, *, extra_files=()):
     for extra in list(extra_files) + list(context.config["source"].get("extra_files") or []):
         if extra not in logicals:
             logicals.append(str(extra))
-    config_logical = str(context.config["config_path"])
+    config_logical = context.config_logical
+    external_config = not context.config_path.resolve().is_relative_to(context.repository_root.resolve())
+    if external_config:
+        require(EXTERNAL_CONFIG not in logicals and not context.repository(EXTERNAL_CONFIG).exists(),
+                "The external configuration archive name collides with a repository input")
     if config_logical not in logicals:
         logicals.append(config_logical)
     logicals = sorted(set(logicals))
@@ -150,7 +168,7 @@ def source_snapshot(context, *, extra_files=()):
             "recursively deleted to make room: move it aside deliberately.")
     files = {}
     for logical in logicals:
-        source = context.repository(logical)
+        source = context.snapshot_source(logical)
         require(source.is_file(), f"{logical} is in the source closure but missing from the tree")
         target = paths.resolve_under(snapshot_root, logical)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -158,6 +176,10 @@ def source_snapshot(context, *, extra_files=()):
         digest = paths.sha256_file(source)
         copied = paths.sha256_file(target)
         require(digest == copied, f"{logical}: the snapshot copy does not match its source bytes")
+        if external_config and logical == EXTERNAL_CONFIG:
+            files[logical] = {"sha256": digest, "head_sha256": None,
+                              "tracked": False, "classification": "selected_external_config"}
+            continue
         head = support.head_blob_sha256(context.repository_root, logical)
         tracked = support.git_tracked(context.repository_root, logical)
         files[logical] = {
@@ -209,7 +231,7 @@ def _verify_existing_snapshot(context, document):
             archived.append({"file": logical, "where": "archive",
                              "frozen_sha256": block["sha256"],
                              "observed_sha256": paths.sha256_file(copy)})
-        target = context.repository(logical)
+        target = context.snapshot_source(logical)
         if not target.is_file():
             missing.append({"file": logical, "where": "worktree"})
         elif paths.sha256_file(target) != block["sha256"]:
@@ -222,10 +244,10 @@ def _verify_existing_snapshot(context, document):
             f"{FREEZE_MARKER}: the recorded per-file digests aggregate to {aggregate} and the "
             f"marker claims {document['snapshot_sha256']}. The identity of this flight is that "
             "aggregate, so a marker that disagrees with its own file table is refused.")
-    config_logical = str(context.config["config_path"])
+    config_logical = context.config_logical
     recorded_config = (document["files"].get(config_logical) or {}).get("sha256")
     observed_config = paths.sha256_file(context.config_path)
-    require(recorded_config is None or recorded_config == observed_config,
+    require(recorded_config == observed_config,
             f"the configured configuration file now hashes {observed_config} and the freeze "
             f"recorded {recorded_config}. The coefficients, bank sizes and endpoints this flight "
             "runs under are in that file; a changed one is a new protocol version.")
@@ -302,7 +324,7 @@ def verify_source_snapshot(context, *, label="stage", check_runtime_closure=None
     document = paths.read_json(marker)
     changed, missing = [], []
     for logical, block in sorted(document["files"].items()):
-        for where, target in (("worktree", context.repository(logical)),
+        for where, target in (("source", context.snapshot_source(logical)),
                               ("archive", paths.resolve_under(context.path(SNAPSHOT_DIR),
                                                               logical))):
             if not target.is_file():

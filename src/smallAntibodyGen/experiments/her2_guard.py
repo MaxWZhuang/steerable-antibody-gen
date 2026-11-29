@@ -626,7 +626,7 @@ def recompute_gate_verdict(directory, verdict, reference, *, gate, atol=GATE_REC
             f"{stored['path']}: the journal records D={journalled} and these vectors give "
             f"D={recomputed['D']} (difference {difference}). The recorded number is not the "
             "measurement.")
-    require(bool(verdict.get("passed")) is bool(recomputed["passed"]),
+    require(isinstance(verdict.get("passed"), bool) and verdict["passed"] is bool(recomputed["passed"]),
             f"{stored['path']}: the journal records passed={verdict.get('passed')} and the "
             f"declared gate applied to these vectors gives passed={recomputed['passed']} at "
             f"D={recomputed['D']} against {gate.threshold_nats_per_sequence} nats/sequence")

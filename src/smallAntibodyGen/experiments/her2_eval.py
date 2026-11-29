@@ -572,7 +572,8 @@ def select_within_budget(records, *, budgets, metric="val_average_precision"):
     for budget in budgets:
         candidates = [(name, record) for name, record in records.items()
                       if record["budget_seconds"] <= budget + 1e-9
-                      and record.get("eligible") and record.get(metric) is not None]
+                      and record.get("eligible") and record.get(metric) is not None
+                      and np.isfinite(float(record[metric]))]
         if not candidates:
             considered = [name for name, record in records.items()
                           if record["budget_seconds"] <= budget + 1e-9]

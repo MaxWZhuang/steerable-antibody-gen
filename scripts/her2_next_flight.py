@@ -32,7 +32,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from smallAntibodyGen.experiments import her2_nf_campaign as campaign  # noqa: E402
-from smallAntibodyGen.experiments import her2_nf_report as report_lib  # noqa: E402
 from smallAntibodyGen.experiments import her2_nf_spec as spec  # noqa: E402
 from smallAntibodyGen.experiments import her2_support_paths as paths  # noqa: E402
 
@@ -49,7 +48,7 @@ def build_parser():
                         help="flight configuration (default: %(default)s)")
     parser.add_argument("--output", default=None,
                         help="run-root override; defaults to the config's run_root")
-    parser.add_argument("--device", default="cuda", choices=("cuda", "cpu"),
+    parser.add_argument("--device", default="cuda",
                         help="inference/training device (default: %(default)s)")
     parser.add_argument("--max-trajectories", type=int, default=None,
                         help="operational bound on how many queued trajectories one production "
@@ -108,9 +107,6 @@ def main(argv=None):
                                     max_trajectories=args.max_trajectories)
     print(paths.canonical_json({k: v for k, v in record.items()
                                 if k in ("stage", "status", "reason")}))
-    if args.stage == "verify":
-        document = report_lib.verify(context)
-        return 0 if document["passed"] else 2
     return 0 if record["status"] == "completed" else 2
 
 

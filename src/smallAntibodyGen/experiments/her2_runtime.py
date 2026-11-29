@@ -27,6 +27,18 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def seed_torch_rng(seed, device):
+    """Seed the CPU and selected accelerator generators without touching other devices."""
+    import torch
+    device = torch.device(device)
+    torch.default_generator.manual_seed(int(seed))
+    if device.type == "cuda":
+        with torch.cuda.device(device):
+            torch.cuda.manual_seed(int(seed))
+    elif device.type == "mps":
+        torch.mps.manual_seed(int(seed))
+
+
 def sha256(path):
     digest = hashlib.sha256()
     with Path(path).open("rb") as stream:
@@ -274,24 +286,31 @@ class _BudgetSegment:
         self.start = None
         self.end = None
         self.seconds = None
+        self.stream = None
 
     def __enter__(self):
         if self.budget.clock is None:
             import torch
+            self.stream = torch.cuda.current_stream(self.budget.device)
             self.start = torch.cuda.Event(enable_timing=True)
             self.end = torch.cuda.Event(enable_timing=True)
-            self.start.record()
+            self.start.record(self.stream)
         else:
             self.start = self.budget.clock()
         return self
 
     def __exit__(self, exception_type, exception, traceback):
-        if self.budget.clock is None:
-            self.end.record()
-            self.end.synchronize()
-            self.seconds = self.start.elapsed_time(self.end) / 1000.0
-        else:
-            self.seconds = self.budget.clock() - self.start
+        try:
+            if self.budget.clock is None:
+                self.end.record(self.stream)
+                self.end.synchronize()
+                self.seconds = self.start.elapsed_time(self.end) / 1000.0
+            else:
+                self.seconds = self.budget.clock() - self.start
+        except Exception:
+            if exception is not None:
+                return False  # Preserve the original failure when CUDA timing also fails.
+            raise
         self.budget._charge(self.seconds)
         return False
 

@@ -133,8 +133,6 @@ class _ReferenceConventionAccepted(AssertionError):
     """The preserved loader admitted reference values in incompatible units."""
 
 
-@pytest.mark.xfail(strict=True, raises=_ReferenceConventionAccepted,
-                   reason="Preserved NF reference loader ignores the recorded probability convention")
 def test_reference_cache_refuses_mean_scores_when_sum_scores_are_required(reference_artifact):
     """A per-residue reference changes ten-position preference margins by 10x.
 

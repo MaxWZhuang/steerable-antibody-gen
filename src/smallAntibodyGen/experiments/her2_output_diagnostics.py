@@ -497,16 +497,14 @@ def frequency_delta(counts_a, counts_b):
 
 def hamming_matrix_mean(windows):
     """Mean Hamming distance over all unordered pairs of DISTINCT windows; ``None`` below two."""
-    unique = sorted(set(windows))
+    unique = set(windows)
     if len(unique) < 2:
         return None
-    codes = np.asarray([[RESIDUE_INDEX[r] for r in window] for window in unique], dtype=np.int16)
-    total, pairs = 0, 0
-    for index in range(len(unique) - 1):
-        differing = (codes[index + 1:] != codes[index]).sum(axis=1)
-        total += int(differing.sum())
-        pairs += int(differing.size)
-    return total / pairs
+    width = len(next(iter(unique)))
+    counts = position_counts(unique, width=width)
+    pairs = len(unique) * (len(unique) - 1) // 2
+    agreements = int((counts * (counts - 1) // 2).sum())
+    return (width * pairs - agreements) / pairs
 
 
 def diversity_profile(windows):
@@ -616,6 +614,10 @@ def paired_bootstrap_mean_difference(matrix_a, matrix_b, *, keys_a, keys_b, seed
     rng = np.random.default_rng(int(seed))
     pieces = []
     remaining = int(draws)
+    require(remaining > 0 and int(chunk) > 0, "Bootstrap draws and chunk must be positive")
+    # Bound the index array and its gathered float64 feature rows together.
+    bytes_per_draw = pairs * (8 + difference.shape[1] * difference.itemsize)
+    chunk = min(int(chunk), max(1, (16 * 1024**2) // bytes_per_draw))
     while remaining > 0:
         take = min(int(chunk), remaining)
         picked = rng.integers(0, pairs, (take, pairs))

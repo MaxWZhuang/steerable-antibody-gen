@@ -170,8 +170,10 @@ def pack_codes(index, drop_positions=()):
     for. Deleted sites contribute zero, which is exactly the "ignore this
     position" semantics the neighbour search needs.
     """
-    values = np.asarray(index, dtype=np.int64)
+    values = np.asarray(index)
     require(values.ndim == 2 and values.shape[1] == CORE_LENGTH, "Expected (N, 10) core indices")
+    require(np.issubdtype(values.dtype, np.integer) and np.all((values >= 0) & (values < len(CANONICAL))),
+            "A packed core requires integer indices of canonical residues")
     weights = _CODE_WEIGHTS.copy()
     for position in drop_positions:
         require(0 <= position < CORE_LENGTH, "Deletion position outside the core")
@@ -204,6 +206,7 @@ class NeighbourLookup:
     neighbour_count: np.ndarray   # how many training rows sit at that exact distance
     label_mean: np.ndarray        # mean label over ALL nearest neighbours; NaN if none
     prior: float
+    max_distance: int = 2
 
     @property
     def score(self):
@@ -212,8 +215,8 @@ class NeighbourLookup:
                         self.prior)
 
     def strata(self):
-        """Labels ``0``/``1``/``2``/``>=3`` for proximity-stratified reporting."""
-        return np.where(self.distance < 0, ">=3", self.distance.astype(str))
+        """Report exact distances or the first distance beyond the search radius."""
+        return np.where(self.distance < 0, f">={self.max_distance + 1}", self.distance.astype(str))
 
 
 def nearest_training_labels(query_index, train_index, train_labels, *, max_distance=2, prior=None):
@@ -267,7 +270,8 @@ def nearest_training_labels(query_index, train_index, train_labels, *, max_dista
         counts[rows] = hit_count[found]
         means[rows] = hit_sum[found] / hit_count[found]
         pending = pending[~found]
-    return NeighbourLookup(distance=distance, neighbour_count=counts, label_mean=means, prior=prior)
+    return NeighbourLookup(distance=distance, neighbour_count=counts, label_mean=means, prior=prior,
+                           max_distance=max_distance)
 
 
 def mean_pairwise_hamming(index):
@@ -807,7 +811,7 @@ def assay_cohort(root, scaffold, library_cores, *, unlock=None, include_outcome=
                                         .value_counts().items()},
         "design_method_rows": int((merged.same_scaffold & merged.is_design_method).sum()),
         "library_overlap_rows": int((merged.in_library & merged.is_design_method).sum()),
-        "library_overlap_cores": sorted(set(merged.loc[merged.in_library, "core"])),
+        "library_overlap_cores": sorted(set(merged.loc[merged.in_library & merged.is_design_method, "core"])),
         "primary_rows": int(len(primary)),
         "primary_unique_cores": int(len(deduped)),
         "primary_duplicate_rows": int(len(primary) - len(deduped)),

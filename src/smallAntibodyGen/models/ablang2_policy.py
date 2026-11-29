@@ -43,11 +43,13 @@ has to keep re-establishing. Five decisions carry the scientific weight:
 """
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.machinery
 import itertools
 import math
 import sys
+import threading
 import types
 from dataclasses import dataclass
 from pathlib import Path
@@ -109,42 +111,30 @@ def _synthetic_package(name, directory):
     return module
 
 
-def load_native_modules(package_root):
-    """Import the pinned AbLang2 model modules without running any ``__init__.py``.
+_NATIVE_IMPORT_LOCK = threading.RLock()
 
-    ``ablang.py`` uses a relative import (``from .encoderblock import ...``), so a
-    bare ``spec_from_file_location`` is not enough -- it needs a package context.
-    The three parent packages are therefore registered as synthetic modules whose
-    ``__path__`` points at the pinned directories. The real ``__init__.py`` files
-    are hashed (they are part of the frozen identity) and never executed, which is
-    what makes "no default fetch" a property of the loader rather than a promise.
-    """
-    base = Path(package_root)
-    inner = base / "ablang2"
-    require(inner.is_dir(),
-            f"{inner} is not a directory. ``package_root`` is the directory that CONTAINS the "
-            "``ablang2`` package, i.e. ``<artifact root>/upstream/ablang2``.")
-    hierarchy = (("ablang2", inner), ("ablang2.models", inner / "models"),
-                 ("ablang2.models.ablang2", inner / "models" / "ablang2"))
-    created = []
-    for name, directory in hierarchy:
-        require(directory.is_dir(), f"Pinned native package directory {directory} is missing")
-        existing = sys.modules.get(name)
-        if existing is not None:
-            require(getattr(existing, "__path__", None) is not None
-                    and str(directory) in list(existing.__path__),
-                    f"{name} is already imported from {getattr(existing, '__path__', None)}, not "
-                    f"from the pinned {directory}. Two AbLang2 packages in one process would make "
-                    "the loaded weights ambiguous.")
-            continue
-        sys.modules[name] = _synthetic_package(name, directory)
-        created.append(name)
-    ablang = importlib.import_module("ablang2.models.ablang2.ablang")
-    encoderblock = importlib.import_module("ablang2.models.ablang2.encoderblock")
-    tokenizers = importlib.import_module("ablang2.models.ablang2.tokenizers")
-    return {"AbLang": ablang.AbLang, "modules": {"ablang": ablang, "encoderblock": encoderblock,
-                                                 "tokenizers": tokenizers},
-            "synthetic_packages": created,
+
+def load_native_modules(package_root):
+    """Resolve relative imports under a private name without running package initializers."""
+    directory = (Path(package_root) / "ablang2" / "models" / "ablang2").resolve()
+    require(directory.is_dir(), f"Pinned native package directory {directory} is missing")
+    alias = "_smallantibodygen_ablang2_" + hashlib.sha256(str(directory).encode()).hexdigest()
+    with _NATIVE_IMPORT_LOCK:
+        created = alias not in sys.modules
+        if created:
+            sys.modules[alias] = _synthetic_package(alias, directory)
+        try:
+            modules = {part: importlib.import_module(f"{alias}.{part}")
+                       for part in ("ablang", "encoderblock", "tokenizers")}
+            constructor = modules["ablang"].AbLang
+        except BaseException:
+            if created:
+                for name in tuple(sys.modules):
+                    if name == alias or name.startswith(alias + "."):
+                        del sys.modules[name]
+            raise
+    return {"AbLang": constructor, "modules": modules,
+            "synthetic_packages": [alias] if created else [],
             "note": ("the package __init__.py files are hashed as part of the frozen identity and "
                      "are deliberately not executed")}
 
@@ -427,7 +417,6 @@ class ConditionedAbLang2(torch.nn.Module):
     def enable_conditioning(self):
         if self._handle is not None:
             return self._handle
-        self._slot = f"_her2_condition_injection_{next(_INJECTION_SLOTS)}"
         self._set_injection(None)
         self._handle = self._hooked_block.register_forward_pre_hook(
             _ConditionInjection(self._slot), with_kwargs=True)
@@ -458,9 +447,16 @@ class ConditionedAbLang2(torch.nn.Module):
                  if key not in ("_handle", "_compiled_call_impl")}
         object.__setattr__(clone, "__dict__", {key: copy_lib.deepcopy(value, memo)
                                                for key, value in state.items()})
+        # The module copy already has our pre-hook under the original handle id.
+        # Remove only our registration, preserving every third-party hook.
+        if self._handle is not None:
+            block = clone._hooked_block
+            block._forward_pre_hooks.pop(self._handle.id)
+            block._forward_pre_hooks_with_kwargs.pop(self._handle.id, None)
         clone._handle = None
         clone._set_injection(None)
-        clone.enable_conditioning()
+        if self._handle is not None:
+            clone.enable_conditioning()
         return clone
 
     def frozen_reference(self, *, strict=True):
@@ -534,6 +530,8 @@ class ConditionedAbLang2(torch.nn.Module):
                 "Conditioning was requested but the injection hook is detached, so the condition "
                 "would be silently ignored and the run would report an unconditioned model as a "
                 "conditioned one.")
+        if injection is not None:
+            injection = injection * tokens.ne(ABLANG_PAD_ID).unsqueeze(-1)
         self._set_injection(injection)
         try:
             logits = self.native(tokens)
@@ -571,11 +569,13 @@ class ConditionedAbLang2(torch.nn.Module):
         state = captured["state"]
         require(state.dim() == 3,
                 f"Expected (B, T, hidden) from the final block, got {tuple(state.shape)}")
-        if attention_mask is None:
-            return state.mean(dim=1)
-        weights = torch.as_tensor(attention_mask, dtype=state.dtype,
-                                  device=state.device).unsqueeze(-1)
-        return (state * weights).sum(dim=1) / torch.clamp(weights.sum(dim=1), min=1.0)
+        real = torch.as_tensor(tokens, device=state.device).ne(ABLANG_PAD_ID)
+        if attention_mask is not None:
+            requested = torch.as_tensor(attention_mask, device=state.device)
+            require(requested.shape == real.shape, "Attention mask must match the token batch")
+            real = real & requested.bool()
+        require(bool(real.any(dim=1).all()), "Cannot pool a row without real tokens")
+        return state.masked_fill(~real.unsqueeze(-1), 0).sum(dim=1) / real.sum(dim=1, keepdim=True)
 
     def assert_device_consistency(self, *, label="ConditionedAbLang2"):
         """Every parameter and buffer on one device. Measured, not assumed."""
@@ -611,14 +611,15 @@ class ConditionedAbLang2(torch.nn.Module):
         """
         with torch.no_grad():
             conditioned = self.forward(tokens, condition_indices=condition_indices)
-            handle, self._handle = self._handle, None
+            was_enabled = self._handle is not None
+            if was_enabled:
+                self.disable_conditioning()
             try:
-                if handle is not None:
-                    handle.remove()
-                reference = self.native(torch.as_tensor(
-                    tokens, dtype=torch.long, device=conditioned.device))
+                reference = self.native(torch.as_tensor(tokens, dtype=torch.long,
+                                                        device=conditioned.device))
             finally:
-                self.enable_conditioning()
+                if was_enabled:
+                    self.enable_conditioning()
             difference = (conditioned.double() - reference.double()).abs()
         tables_zero = all(bool(torch.all(table.weight == 0)) for table in
                           (self.condition_family, self.condition_bin, self.condition_assay,

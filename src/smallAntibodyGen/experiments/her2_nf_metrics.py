@@ -310,17 +310,21 @@ def paired_t(values, *, confidence=0.95):
     array = np.asarray(values, dtype=np.float64)
     require(array.ndim == 1 and array.size >= 2, "A paired t interval needs at least two pairs")
     degrees = int(array.size - 1)
-    require(degrees in T_CRITICAL_95 or confidence != 0.95,
-            f"No tabulated 95% critical value for df={degrees}")
-    critical = T_CRITICAL_95[degrees]
+    require(np.isfinite(array).all() and 0 < confidence < 1,
+            "A paired t interval needs finite differences and confidence strictly between 0 and 1")
+    if confidence == .95 and degrees in T_CRITICAL_95:
+        critical = T_CRITICAL_95[degrees]  # Preserve the published small-sample reference values.
+    else:
+        from scipy.stats import t
+        critical = float(t.isf((1 - confidence) / 2, degrees))
     center = float(array.mean())
     half = critical * float(array.std(ddof=1)) / math.sqrt(array.size)
     return {"raw_differences": [float(value) for value in array],
             "mean": center, "lower": center - half, "upper": center + half,
-            "degrees_of_freedom": degrees, "t_critical": critical,
+            "degrees_of_freedom": degrees, "t_critical": critical, "confidence": confidence,
             "excludes_zero": bool((center - half) * (center + half) > 0),
-            "power_note": ("three trained seeds give df = 2. Failure to exclude zero is not "
-                           "equivalence, and this interval is not a familywise statement.")}
+            "power_note": (f"{array.size} paired differences give df = {degrees}. "
+                           "Failure to exclude zero is not equivalence.")}
 
 
 def paired_bootstrap(values_a, values_b, *, draws=2000, seed, confidence=0.95):

@@ -98,13 +98,16 @@ class PreferencePopulation:
                 "rejected_class": "low only; mid is never treated as a non-binder"}
 
 
-def build_population(frame, split, *, positive_class="high", negative_class="low"):
+def build_population(frame, split, *, positive_class="high", negative_class="low",
+                     retain_reference_order=True):
     """Split a labelled frame into chosen/rejected rows that can actually be paired.
 
     A high-bin row at a distance where the split has **no** low-bin row cannot be
     matched without breaking the distance-matching rule, so it is dropped and the
     drop is counted by distance. Silently pairing it against some other distance
-    would reintroduce exactly the confound the matching removes.
+    would reintroduce exactly the confound the matching removes. Historical reference
+    arrays include all rejected rows, even at distances the sampler never chooses.
+    New cohorts can omit these rows when computing coverage and fitting fresh references.
     """
     index = encode_cores(frame.seq)
     distance = hamming_to(index, encode_cores([WT_CORE])[0])
@@ -115,6 +118,8 @@ def build_population(frame, split, *, positive_class="high", negative_class="low
     dropped = distance[chosen_mask & ~matchable]
     excluded = {int(d): int(c) for d, c in zip(*np.unique(dropped, return_counts=True))}
     keep = chosen_mask & matchable
+    if not retain_reference_order:
+        rejected_mask = rejected_mask & np.isin(distance, np.unique(distance[keep]))
     return PreferencePopulation(
         split=split, chosen_index=index[keep], chosen_distance=distance[keep],
         rejected_index=index[rejected_mask], rejected_distance=distance[rejected_mask],
@@ -229,7 +234,7 @@ class ReferenceCache:
         # wrapping a read-only buffer in a tensor is exactly how an "immutable"
         # cache acquires an in-place write later.
         values = np.array(self.lookup(rows), dtype=np.float64)
-        return torch.as_tensor(values, device=device).to(dtype)
+        return torch.as_tensor(values, dtype=dtype).to(device)
 
     def document(self):
         return {"identity": self.identity, "rows": int(self.values.size),

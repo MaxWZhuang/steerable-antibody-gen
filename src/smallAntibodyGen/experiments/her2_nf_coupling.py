@@ -489,7 +489,7 @@ def fit_interaction_classifier(train_index, train_classes, *, development_index,
     attempts = []
     best = None
     for strength in regularization_grid:
-        model = LogisticRegression(penalty="l2", C=float(strength), solver="saga",
+        model = LogisticRegression(C=float(strength), solver="saga",
                                    max_iter=int(max_iterations), tol=1e-4, random_state=int(seed))
         model.fit(train_x, train_y)
         probabilities = model.predict_proba(development_x)

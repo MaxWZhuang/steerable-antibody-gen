@@ -11,11 +11,11 @@ from . import her2_nf_storage as storage
 from . import her2_nf_trajectory as trajectory
 from . import her2_policy
 from . import her2_support_paths as paths
-from .her2_runtime import require
+from .her2_runtime import require, seed_torch_rng
 
 
 def fit(policy, *, index, seed, directory, plan_config, optimization, selection_index,
-        selection_labels, source_sha256=None, after_update=None):
+        selection_labels, source_sha256=None, after_update=None, score_batch_size=256):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     batch = int(plan_config["batch_size"])
@@ -45,7 +45,8 @@ def fit(policy, *, index, seed, directory, plan_config, optimization, selection_
     optimizer.zero_grad(set_to_none=True)
     random.seed(int(seed))
     np.random.seed(int(seed) % (2 ** 32))
-    torch.manual_seed(int(seed))
+    device = next(policy.model.parameters()).device
+    seed_torch_rng(seed, device)
     state_path = directory / "stage1_state.pt"
     progress = {"epoch": 1, "next_start": 0, "updates": 0, "epoch_loss": 0.0,
                 "seen": 0, "history": [], "checkpoints": {}}
@@ -64,7 +65,7 @@ def fit(policy, *, index, seed, directory, plan_config, optimization, selection_
                    "state_schema": trajectory.state_schema(tensors),
                    "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
                    "scaler": None, "scaler_reason": trajectory.NO_SCALER_REASON,
-                   "rng": trajectory.capture_rng_state(), "progress": dict(progress),
+                   "rng": trajectory.capture_rng_state(device), "progress": dict(progress),
                    "stream_digests": {"population": identity["population_sha256"]}}
         payload["payload_sha256"] = trajectory._payload_digest(payload)
         storage.atomic_torch_save(payload, state_path, verify=verify)
@@ -72,13 +73,14 @@ def fit(policy, *, index, seed, directory, plan_config, optimization, selection_
     if state_path.is_file():
         payload = storage.load_cpu(state_path)
         verify(payload)
+        trajectory.validate_rng_device(payload["rng"], device)
         policy.model.load_state_dict(payload["state"], strict=True)
         optimizer.load_state_dict(payload["optimizer"])
         scheduler.load_state_dict(payload["scheduler"])
-        trajectory.restore_rng_state(payload["rng"])
+        trajectory.restore_rng_state(payload["rng"], device)
         require(storage.state_digest(policy.model) == payload["state_sha256"], "Stage-1 restore changed weights")
         restored = dict(payload, optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(),
-                        rng=trajectory.capture_rng_state())
+                        rng=trajectory.capture_rng_state(device, like=payload["rng"]))
         require(trajectory._payload_digest(restored) == payload["payload_sha256"],
                 "Stage-1 restore changed optimizer or RNG")
         progress = dict(payload["progress"])
@@ -116,9 +118,11 @@ def fit(policy, *, index, seed, directory, plan_config, optimization, selection_
             target = directory / f"epoch_{epoch}.pt"
             digest = storage.save_checkpoint(target, policy, {"epoch": epoch, "seed": int(seed),
                                                                "identity": identity})
-            rng = trajectory.capture_rng_state()
-            scored = policy.score(np.asarray(selection_index)[positives])["mean_log_probability"]
-            trajectory.restore_rng_state(rng)
+            rng = trajectory.capture_rng_state(device)
+            try:
+                scored = policy.score(np.asarray(selection_index)[positives], batch_size=score_batch_size)["mean_log_probability"]
+            finally:
+                trajectory.restore_rng_state(rng, device)
             nll = float(-np.asarray(scored).mean())
             require(np.isfinite(nll), "Nonfinite high-C selection NLL")
             progress["checkpoints"][epoch] = {"path": str(target), "state_sha256": digest,

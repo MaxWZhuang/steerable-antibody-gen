@@ -52,6 +52,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -203,6 +204,32 @@ class SourceManifest:
     candidate_source_url: str | None = None
     notes: str = ""
 
+    def __post_init__(self) -> None:
+        for key in ("dataset_name", "release_version", "source_url", "license"):
+            value = getattr(self, key)
+            _require_str(value, key, ManifestValidationError)
+            if value != value.strip():
+                raise ManifestValidationError(f"{key} must not carry surrounding whitespace")
+        if not isinstance(self.retrieval_date, str) or not _ISO_DATE_RE.fullmatch(self.retrieval_date):
+            raise ManifestValidationError(
+                f"retrieval_date must be an ISO YYYY-MM-DD string: {self.retrieval_date!r}"
+            )
+        try:
+            date.fromisoformat(self.retrieval_date)
+        except ValueError as exc:
+            raise ManifestValidationError(
+                f"retrieval_date is not a real date: {self.retrieval_date!r}"
+            ) from exc
+        if not self.files:
+            raise ManifestValidationError("an approved manifest must list at least one file")
+        if not isinstance(self.files, tuple) or not all(
+            isinstance(entry, FileEntry) for entry in self.files
+        ):
+            raise ManifestValidationError("files must be a tuple of FileEntry values")
+        paths = [entry.relative_path.casefold() for entry in self.files]
+        if len(set(paths)) != len(paths):
+            raise ManifestValidationError("duplicate relative_path entries")
+
     def file_by_path(self, relative_path: str) -> FileEntry | None:
         for entry in self.files:
             if entry.relative_path == relative_path:
@@ -222,6 +249,9 @@ def _validate_relative_path(value: Any) -> str:
     parts = value.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise ManifestValidationError(f"relative_path must not traverse or repeat: {value!r}")
+    if any(":" in part or part.rstrip(". ") != part or any(ord(ch) < 32 for ch in part)
+           for part in parts):
+        raise ManifestValidationError(f"relative_path must be a portable relative name: {value!r}")
     return value
 
 
@@ -371,26 +401,6 @@ def validate_source_manifest(document: Any) -> SourceManifest:
             "manifest lists unsupplied owner decisions: " + ", ".join(sorted(pending))
         )
 
-    for key in ("dataset_name", "release_version", "source_url", "license"):
-        _require_str(doc[key], key, ManifestValidationError)
-        if doc[key] != doc[key].strip():
-            raise ManifestValidationError(f"{key} must not carry surrounding whitespace")
-
-    retrieval_date = doc["retrieval_date"]
-    if not isinstance(retrieval_date, str) or not _ISO_DATE_RE.match(retrieval_date):
-        raise ManifestValidationError(
-            f"retrieval_date must be an ISO YYYY-MM-DD string, got {retrieval_date!r}"
-        )
-    year, month, day = (int(part) for part in retrieval_date.split("-"))
-    if not (1 <= month <= 12 and 1 <= day <= 31):
-        raise ManifestValidationError(f"retrieval_date is not a real date: {retrieval_date!r}")
-
-    if not doc["files"]:
-        raise ManifestValidationError(
-            "an approved manifest must list at least one file; an empty list means "
-            "nobody has computed the hashes yet"
-        )
-
     entries = tuple(
         FileEntry(
             relative_path=entry["relative_path"],
@@ -399,17 +409,12 @@ def validate_source_manifest(document: Any) -> SourceManifest:
         )
         for entry in doc["files"]
     )
-    paths = [entry.relative_path for entry in entries]
-    if len(set(paths)) != len(paths):
-        duplicates = sorted({p for p in paths if paths.count(p) > 1})
-        raise ManifestValidationError(f"duplicate relative_path entries: {duplicates}")
-
     return SourceManifest(
         dataset_name=doc["dataset_name"],
         release_version=doc["release_version"],
         source_url=doc["source_url"],
         license=doc["license"],
-        retrieval_date=retrieval_date,
+        retrieval_date=doc["retrieval_date"],
         files=entries,
         candidate_source_url=doc["candidate_source_url"],
         notes=doc["notes"],
@@ -418,7 +423,7 @@ def validate_source_manifest(document: Any) -> SourceManifest:
 
 def dumps_manifest(document: Any) -> str:
     """Canonical JSON text: sorted keys, two-space indent, trailing newline."""
-    return json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    return json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -444,6 +449,9 @@ def file_entry_for(root: Path | str, path: Path | str) -> FileEntry:
     root = Path(root)
     path = Path(path)
     relative = path.relative_to(root).as_posix()
+    _validate_relative_path(relative)
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ManifestValidationError(f"file is outside the source root: {relative}")
     return FileEntry(
         relative_path=relative,
         size_bytes=path.stat().st_size,
@@ -453,10 +461,13 @@ def file_entry_for(root: Path | str, path: Path | str) -> FileEntry:
 
 def verify_manifest_files(manifest: SourceManifest, root: Path | str) -> tuple[str, ...]:
     """Return one human-readable problem string per mismatched or missing file."""
-    root = Path(root)
+    root = Path(root).resolve()
     problems: list[str] = []
     for entry in manifest.files:
-        target = root / entry.relative_path
+        target = (root / entry.relative_path).resolve()
+        if not target.is_relative_to(root):
+            problems.append(f"{entry.relative_path}: outside the source root")
+            continue
         if not target.is_file():
             problems.append(f"{entry.relative_path}: missing under {root}")
             continue

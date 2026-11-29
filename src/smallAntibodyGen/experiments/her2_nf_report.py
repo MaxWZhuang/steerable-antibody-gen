@@ -720,18 +720,17 @@ def verify(context):
     report = _read_optional(context, REPORT_JSON)
     checks["report_present"] = _check(report is not None, "the report document exists on disk")
     checks["every_queued_row_in_matrix"] = _check(
-        report is not None and len({row["trajectory"] for row in report["checkpoint_matrix"]
-                                    if row["kind"] == "preference_cell"})
-        == len({row["trajectory"] for row in state["rows"]}),
+        report is not None and {row["trajectory"] for row in report["checkpoint_matrix"]
+                                if row["kind"] == "preference_cell"}
+        == {row["trajectory"] for row in state["rows"]},
         "every queued trajectory appears in the checkpoint matrix")
     # ``verify`` is excluded because it is the stage currently running: its own
     # record is written after this function returns, and demanding it here would
     # make the check unsatisfiable rather than strict.
     checks["stage_records_present"] = _check(
-        all(campaign.read_stage_record(context.run_root, stage) is not None
+        all((campaign.read_stage_record(context.run_root, stage) or {}).get("status") == "completed"
             for stage in campaign.REQUIRED_STAGES if stage != "verify"),
-        "each required stage other than verify itself wrote a record, even if that record is a "
-        "blocked gate")
+        "each required stage other than verify itself completed")
 
     manifest = _read_optional(context, ARTIFACT_MANIFEST)
     missing = []
@@ -746,19 +745,23 @@ def verify(context):
 
     certificate = _read_optional(context, "neighbor_certificate.json")
     checks["neighbor_certificate_zero_violations"] = _check(
-        certificate is not None and bool(certificate.get("zero_violations")),
+        certificate is not None and certificate.get("zero_violations") is True,
         "the purge certificate reports zero prohibited cross-boundary pairs")
 
     calibration = _read_optional(context, "calibration_ledger.json")
+    entries = (calibration or {}).get("entries") or []
     checks["calibration_ledger_complete"] = _check(
-        calibration is not None and calibration["attempted"] >= calibration["completed"],
-        "the calibration ledger lists attempts, not only survivors")
+        bool(entries) and len({entry["entry_id"] for entry in entries}) == len(entries)
+        and calibration.get("attempted") == len(entries)
+        and all(calibration.get(status) == sum(e.get("status") == status for e in entries)
+                for status in ("completed", "failed", "not_started")),
+        "ledger counts reconcile to its uniquely named attempts")
 
     snapshot = _read_optional(context, "source_snapshot.json")
     drift = []
     if snapshot:
         for logical, block in snapshot["files"].items():
-            for where, target in (("worktree", context.repository(logical)),
+            for where, target in (("source", context.snapshot_source(logical)),
                                   ("archive", paths.resolve_under(
                                       context.path("source_snapshot"), logical))):
                 if not target.is_file() or paths.sha256_file(target) != block["sha256"]:
@@ -782,22 +785,32 @@ def verify(context):
 
     freeze = _read_optional(context, "finalist_freeze.json")
     audit = _read_optional(context, "preservation_audit.json")
+    production_digest = campaign.production_outcome_digest(context.run_root)
+    checks["final_freeze_matches_production"] = _check(
+        bool(freeze and freeze.get("provisional") is False and production_digest
+             and (campaign.read_stage_record(context.run_root, "production") or {}).get("status") == "completed"
+             and freeze.get("production_outcome_sha256") == production_digest),
+        "the named final freeze matches the completed production outcome")
     unaudited = []
     if freeze and audit:
         audited = {block["model"] for block in audit["models"]}
         unaudited = [entry["name"] for entry in freeze["named_checkpoints"]
                      if entry["name"] not in audited]
     checks["every_named_checkpoint_audited"] = _check(
-        freeze is None or audit is None or not unaudited,
+        bool(freeze and freeze.get("provisional") is False and freeze.get("named_checkpoints")
+             and audit and audit.get("models")) and not unaudited,
         "every checkpoint named in the finalist freeze was scored on a final audit bank",
         detail=unaudited[:10])
 
     banks_before_freeze = None
     if freeze and audit:
+        freeze_sha256 = paths.sha256_text(paths.canonical_json(freeze))
         banks_before_freeze = [block for block in audit["banks"]
-                               if block.get("role") not in (None, "final_preservation")]
+                               if block.get("role") != "final_preservation"
+                               or block.get("finalist_freeze_sha256") != freeze_sha256]
     checks["audit_banks_carry_the_audit_role"] = _check(
-        audit is None or not banks_before_freeze,
+        bool(freeze and freeze.get("provisional") is False and audit and audit.get("banks"))
+        and not banks_before_freeze,
         "every audit bank carries the final-preservation role, which refuses to inform a "
         "selection before the freeze record exists",
         detail=(banks_before_freeze or [])[:3])
@@ -830,6 +843,25 @@ def verify(context):
     def stage_completed(name):
         return (campaign.read_stage_record(context.run_root, name) or {}).get("status") == "completed"
 
+    preflight = campaign.read_stage_record(context.run_root, "preflight") or {}
+    parity_passed = (preflight.get("update_kernel_parity") or {}).get("passed")
+    streams_match = (preflight.get("historical_streams") or {}).get("all_match")
+    checks["preflight_evidence_present"] = _check(
+        preflight.get("status") == "completed" and bool(preflight.get("contract"))
+        and (preflight.get("capacity") or {}).get("sufficient") is True
+        and isinstance(parity_passed, bool) and isinstance(streams_match, bool)
+        and preflight.get("reuse_verified") is (parity_passed and streams_match),
+        "preflight measured capacity, scoring parity and historical reuse eligibility")
+    challenge = _read_optional(context, "challenge_evaluation.json") or {}
+    comparators = _read_optional(context, "comparators.json") or {}
+    checks["challenge_evidence_present"] = _check(
+        challenge.get("record_kind") == "challenge_evaluation" and bool(challenge.get("records"))
+        and challenge.get("panel_rows", 0) > 0, "the held-out challenge recorded measured panel scores")
+    checks["comparator_evidence_present"] = _check(
+        comparators.get("record_kind") == "comparators" and
+        all((comparators.get("regimes") or {}).get(regime)
+            for regime in ("original_split", *context.config["block_b"]["regimes"])),
+        "the original-split and challenge comparator records are present")
     if stage_completed("production"):
         checks["production_evidence_present"] = _check(
             registry_block is not None and registry_streams is not None and bool(seeds),
@@ -843,8 +875,9 @@ def verify(context):
             "completed audit requires named checkpoints, actual model results and banks")
         checks["final_preservation_bank_sizes"] = _check(
             bool(audit and audit.get("banks")) and all(
-                block.get("role") == "final_preservation" and int(block.get("rows", 0)) == 50000
-                for block in audit["banks"]), "every final preservation bank has 50000 draws")
+                block.get("role") == "final_preservation"
+                and int(block.get("rows", 0)) == int(context.config["banks"]["final_preservation_rows"])
+                for block in audit["banks"]), "each final preservation bank has its registered draw count")
     if stage_completed("couple"):
         coupled = _read_optional(context, "coupling.json") or {}
         screens = coupled.get("screens") or []
@@ -865,12 +898,17 @@ def verify(context):
             "every frozen screen and finalist has a coupling result")
         checks["coupling_bank_sizes"] = _check(
             bool(screens and finalists)
-            and all(len(entry["banks"]) == 1 and int(entry["banks"][0]["rows"]) == 10000 for entry in screens)
-            and all(len(entry["banks"]) == 2 and all(int(bank["rows"]) == 50000 for bank in entry["banks"])
-                    for entry in finalists), "10000 per screen and two independent 50000 banks per finalist")
+            and all(len(entry["banks"]) == 1 and int(entry["banks"][0]["rows"]) ==
+                    int(context.config["banks"]["screen_rows"]) for entry in screens)
+            and all(len(entry["banks"]) == int(context.config["banks"]["finalist_banks_per_model"])
+                    and all(int(bank["rows"]) == int(context.config["banks"]["finalist_rows"])
+                            for bank in entry["banks"]) for entry in finalists),
+            "screen and finalist bank counts and sizes match the registered configuration")
         checks["tc_bootstrap_present"] = _check(
-            bool(finalists) and all(block.get("total_correlation_bootstrap")
-                                    for entry in finalists for block in entry.get("repeats", [])),
+            bool(finalists) and all(len(entry.get("repeats", [])) ==
+                                    int(context.config["banks"]["finalist_banks_per_model"])
+                                    and all(block.get("total_correlation_bootstrap")
+                                            for block in entry["repeats"]) for entry in finalists),
             "actual TC has a whole-trajectory bootstrap on every finalist repeat")
         checks["primary_mixture_diagnostics"] = _check(
             len(coupled.get("mixture_diagnostics") or []) >= 3,
@@ -881,7 +919,8 @@ def verify(context):
                  and (report.get("coupling") or {}).get("entries")),
             "completed report has ranking, yield, mass and coupling results")
         checks["six_primary_contrasts"] = _check(
-            bool(report) and len(report.get("primary_contrasts") or []) == 6,
+            bool(report) and len(report.get("primary_contrasts") or []) ==
+            len(context.config["analysis"]["primary_contrasts"]),
             "all six prespecified primary contrasts appear, including explicit unavailable results")
     if calibration is not None:
         checks["calibration_budget_respected"] = _check(

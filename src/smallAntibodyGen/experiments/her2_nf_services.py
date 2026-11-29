@@ -46,7 +46,7 @@ from . import her2_preferences as preferences
 from . import her2_replay as replay_lib
 from . import her2_replay_streams as streams_lib
 from . import her2_support_paths as paths
-from .her2_runtime import require
+from .her2_runtime import require, seed_torch_rng
 
 
 class FlightServices:
@@ -67,6 +67,11 @@ class FlightServices:
                         f"stream provenance changed for {name}")
         self.reuse = {}
 
+    def _cuda_sync(self):
+        import torch
+        device = torch.device(self.device)
+        return (lambda: torch.cuda.synchronize(device)) if device.type == "cuda" else None
+
     def stream_seed(self, **descriptor):
         """One spawned, domain-separated, collision-checked stream."""
         lineage = self.streams.stream(**descriptor)
@@ -75,7 +80,8 @@ class FlightServices:
 
     def release_transient(self):
         """Keep input tables, but release parent-specific banks between model jobs."""
-        transient = ("replay:", "development:", "dev_bank:", "reference:", "pair_reference:", "loaded:")
+        transient = ("replay:", "development:", "dev_bank:", "reference:", "pair_reference:", "loaded:",
+                     "comparators:")
         for key in list(self._cache):
             if key.startswith(transient):
                 del self._cache[key]
@@ -383,7 +389,8 @@ class FlightServices:
         if preservation != "none":
             parent_policy = self.policy(checkpoint)
             replay_bank = self._replay_bank(parent_policy, seed, "original_split",
-                                            teacher_rows=int(batch_rows * updates))
+                                            teacher_rows=(int(np.max(order[:batch_rows * updates])) + 1
+                                                          if preservation == "fkl" else None))
             preservation_batch = self._preservation_batch(policy, replay_bank, preservation)
         losses = []
         policy.model.train()
@@ -679,7 +686,7 @@ class FlightServices:
         from . import her2_nf_campaign as campaign
         settings = dict(self.config["profile"])
         import torch
-        sync = torch.cuda.synchronize if self.device == "cuda" else lambda: None
+        sync = self._cuda_sync() or (lambda: None)
         profile = campaign.Profile()
         stage_started = time.perf_counter()
         seed = int(self.config["block_a"]["parent_seeds"][0])
@@ -766,14 +773,15 @@ class FlightServices:
         policy.model.eval()
         pairs = self.validation_pairs()
         started = time.perf_counter()
-        preferences.score_sequences(policy, pairs["chosen_index"], progress_every=0)
-        preferences.score_sequences(policy, pairs["rejected_index"], progress_every=0)
+        score_batch = int(self.config["inference"]["score_batch_size"])
+        preferences.score_sequences(policy, pairs["chosen_index"], progress_every=0, batch_size=score_batch)
+        preferences.score_sequences(policy, pairs["rejected_index"], progress_every=0, batch_size=score_batch)
         full_gate_seconds = time.perf_counter() - started
         populations = self.load_populations()
         calibration_index = self.index("val")[populations["calibration_rows"]]
         high_c = (self.split("val")["class"].to_numpy()[populations["calibration_rows"]] == "high")
         started = time.perf_counter()
-        policy.score(calibration_index[high_c])
+        policy.score(calibration_index[high_c], batch_size=score_batch)
         b_gate_seconds = time.perf_counter() - started
         profile.record("full_gate", seconds=full_gate_seconds, units=1,
                        detail={"pairs": int(pairs["pairs"]), "sides": 2,
@@ -786,10 +794,10 @@ class FlightServices:
         # BOTH pair halves plus the parent draws: that is what a sentinel
         # actually costs. Timing the chosen half alone understated it by about
         # a third and would have understated the whole monitoring budget.
-        preferences.score_sequences(policy, pairs["chosen_index"][:take], progress_every=0)
-        preferences.score_sequences(policy, pairs["rejected_index"][:take], progress_every=0)
+        preferences.score_sequences(policy, pairs["chosen_index"][:take], progress_every=0, batch_size=score_batch)
+        preferences.score_sequences(policy, pairs["rejected_index"][:take], progress_every=0, batch_size=score_batch)
         preferences.score_sequences(policy, bank["index"][:monitor_lib.SENTINEL_PARENT_DRAWS],
-                                    progress_every=0)
+                                    progress_every=0, batch_size=score_batch)
         profile.record("sentinel", seconds=time.perf_counter() - started, units=1,
                        detail={"pairs": take, "sides": 2,
                                "parent_draws": monitor_lib.SENTINEL_PARENT_DRAWS,
@@ -1019,7 +1027,7 @@ class FlightServices:
             self.context.path("calibration", "budgets", "parent_baseline.json"),
             identity=identity,
             limit_seconds=ledger.remaining_seconds() + ledger.overhead_charged_seconds,
-            synchronize=torch.cuda.synchronize if self.device == "cuda" else None)
+            synchronize=self._cuda_sync())
         if baseline_path.is_file():
             baseline = paths.read_json(baseline_path)
             require(baseline["identity"] == identity, "Calibration baseline identity changed")
@@ -1038,6 +1046,10 @@ class FlightServices:
                 entry, seed=seed, resume_from=resume_from, budget_seconds=budget_seconds),
             parent_macro_ap=parent_ap, ledger=ledger,
             criteria=dict(settings.get("criteria") or {}),
+            dpo_betas=settings["dpo_betas"], fkl_lambdas=settings["fkl_lambdas"],
+            tail_lambdas=settings["tail_lambdas"], pilot_updates=settings["pilot_updates"],
+            extended_updates=settings["extended_updates"], ap_tie=settings["ap_tie"],
+            ipo_tau=self.config["objectives"]["ipo"]["tau"],
             simpo=bool(settings.get("include_simpo")))
 
     def _parent_development_metrics(self, seed):
@@ -1063,7 +1075,8 @@ class FlightServices:
                                                 categories=proximity.ORIGINAL_STRATA)
         bank = self._development_bank(seed, parent_policy)
         drop = metrics.drop_block(bank["parent_scores"],
-                                  policy.score(bank["index"])["sum_log_probability"])
+                                  policy.score(bank["index"], batch_size=int(
+                                      self.config["inference"]["score_batch_size"]))["sum_log_probability"])
         return {"macro_average_precision": ranking["macro_average_precision"],
                 "pooled_average_precision": ranking["pooled"]["average_precision"],
                 "tenfold_rate": drop["tails"]["events"]["tenfold"]["rate"],
@@ -1144,12 +1157,6 @@ class FlightServices:
         block["teacher_log_probabilities"] = torch.from_numpy(log_probabilities)
         return block
 
-    #: Every pilot at one parent resolves its stream at this horizon, so a
-    #: 500-update pilot and its 1,000-update continuation are prefixes of ONE
-    #: stream and the continuation resumes in place. Restarting from the parent
-    #: instead spent 10,500 updates against a nominal 7,500.
-    CALIBRATION_HORIZON = calibration_lib.EXTENDED_UPDATES
-
     def _pilot_directory(self, entry_id):
         """One directory per SETTING, shared by a pilot and its continuation."""
         base = calibration_lib.extension_of(entry_id) or entry_id
@@ -1185,7 +1192,7 @@ class FlightServices:
             identity={"entry_id": entry.entry_id, "seed": seed,
                       "coefficients": entry.coefficients, "source": self._snapshot_digest()},
             limit_seconds=(float(budget_seconds) if budget_seconds is not None else 10800.0),
-            synchronize=torch.cuda.synchronize if self.device == "cuda" else None)
+            synchronize=self._cuda_sync())
         archived = None
         if resume_from is not None:
             require(directory.is_dir(),
@@ -1203,7 +1210,8 @@ class FlightServices:
                 block="calibration", regime="original_split", seed=seed, task=entry.task,
                 preservation=entry.preservation, coefficients=entry.coefficients,
                 updates=allocated, endpoints=(allocated,), checkpoints=(), parent_seed=seed,
-                pairing_seed=stream_seed, max_horizon=int(self.CALIBRATION_HORIZON), budget=budget)
+                pairing_seed=stream_seed,
+                max_horizon=int(self.config["calibration"]["extended_updates"]), budget=budget)
             if outcome["status"] == trajectory_lib.STATUS_COMPLETED:
                 with budget.unit("development_scoring", reserve_seconds=180.0):
                     block = self._development_metrics(outcome["policy"], seed=seed,
@@ -1338,7 +1346,7 @@ class FlightServices:
         start_seed = int(pairing_seed if pairing_seed is not None else seed) % (2 ** 32)
         random.seed(start_seed)
         np.random.seed(start_seed)
-        torch.manual_seed(start_seed)
+        seed_torch_rng(start_seed, self.device)
         directory = Path(directory)
         with (budget.unit("preparation", reserve_seconds=300.0)
               if budget is not None else nullcontext()):
@@ -1406,7 +1414,7 @@ class FlightServices:
             optimizer.zero_grad(set_to_none=True)
             random.seed(start_seed)
             np.random.seed(start_seed)
-            torch.manual_seed(start_seed)
+            seed_torch_rng(start_seed, self.device)
         document = trajectory_lib.run_trajectory(
             row=row, directory=directory, policy=policy, optimizer=optimizer,
             scheduler=scheduler, stream=stream, replay_order=order, plan=plan,
@@ -1483,6 +1491,7 @@ class FlightServices:
 
     def _population_for(self, block, regime, parent_seed):
         if block != "B":
+            require(regime == "original_split", f"Unknown original training regime {regime!r}")
             checkpoint, entry = self.parent_checkpoint(parent_seed)
             population = preferences.build_population(self.split("train"), "train")
             entry = dict(entry)
@@ -1490,11 +1499,12 @@ class FlightServices:
                              if Path(checkpoint).is_file() else None)
             return population, self.policy(checkpoint), checkpoint, entry
         block_data = self.load_populations()
+        require(regime in ("purge", "matched"), f"Unknown challenge regime {regime!r}")
         rows = block_data["purge_rows" if regime == "purge" else "match_rows"]
         frame = self.split("train").iloc[np.asarray(rows)].reset_index(drop=True)
         forbidden = self.forbidden_evaluation_rows()
         forbidden.check(frame.seq, where=f"Block B {regime} training population")
-        population = preferences.build_population(frame, f"train_{regime}")
+        population = preferences.build_population(frame, f"train_{regime}", retain_reference_order=False)
         checkpoint = self._challenge_parent(regime, parent_seed, frame)
         return population, self.policy(checkpoint), checkpoint, {}
 
@@ -1536,6 +1546,7 @@ class FlightServices:
             self.policy(), index=index, seed=seed, directory=directory,
             plan_config=plan_config, optimization=optimization,
             selection_index=selection_index, selection_labels=selection_labels,
+            score_batch_size=int(self.config["inference"]["score_batch_size"]),
             source_sha256=self._snapshot_digest(), after_update=after_update)
 
     def _replay_bank(self, parent_policy, seed, regime, *, teacher_rows=None, rows=None,
@@ -1638,6 +1649,7 @@ class FlightServices:
                 "teacher_log_probabilities": None, "teacher_rows": 0, "source": "drawn"}
 
     def _preservation_batch(self, policy, replay_bank, preservation):
+        require(preservation in ("none", "fkl", "tail"), f"Unknown preservation family {preservation!r}")
         if preservation == "none":
             return None
         import torch
@@ -1671,7 +1683,7 @@ class FlightServices:
                                               coefficients=coefficients,
                                               chosen_rows=chosen_rows,
                                               rejected_rows=rejected_rows)[0],
-                lambda: preservation_batch(preservation_rows)[0])
+                lambda: float(coefficients["lambda"]) * preservation_batch(preservation_rows)[0])
         return diagnostic
 
     def _gates(self, block, parent_policy, development):
@@ -1693,33 +1705,36 @@ class FlightServices:
             # trajectory is a minute of GPU time that measures nothing new.
             key = f"pair_reference:{_state_digest(parent_policy)}"
             if key not in self._cache:
-                self._cache[key] = _pair_reference(parent_policy, pairs, identity)
+                self._cache[key] = _pair_reference(parent_policy, pairs, identity,
+                                                   batch_size=int(self.config["inference"]["score_batch_size"]))
             reference = self._cache[key]
             take = min(int(monitor_lib.SENTINEL_PAIRS), int(pairs["pairs"]))
-            gate = monitor_lib.FullPairGate(reference)
+            gate = monitor_lib.FullPairGate(reference, batch_size=int(self.config["inference"]["score_batch_size"]))
             sentinel = monitor_lib.SentinelGate(
                 chosen_index=pairs["chosen_index"][:take],
                 parent_chosen=np.asarray(reference.chosen)[:take],
                 rejected_index=pairs["rejected_index"][:take],
                 parent_rejected=np.asarray(reference.rejected)[:take],
                 parent_index=development["index"][:draws],
-                parent_log_probability=development["parent_scores"][:draws])
+                parent_log_probability=development["parent_scores"][:draws],
+                batch_size=int(self.config["inference"]["score_batch_size"]))
             return {"kind": "pairs", "gate": gate, "pairs": pairs}, sentinel
         block_data = self.load_populations()
         val_frame = self.split("val")
         rows = np.asarray(block_data["calibration_rows"])
         high = rows[(val_frame["class"].to_numpy()[rows] == "high")]
         high_index = self.index("val")[high]
-        parent_scores = preferences.score_sequences(parent_policy, high_index, progress_every=0)
+        score_batch = int(self.config["inference"]["score_batch_size"])
+        parent_scores = preferences.score_sequences(parent_policy, high_index, progress_every=0, batch_size=score_batch)
         gate = monitor_lib.HighRowGate(row_index=high_index,
                                        parent_log_probability=parent_scores,
-                                       label="all high C rows")
+                                       label="all high C rows", batch_size=score_batch)
         take = min(int(monitor_lib.SENTINEL_PAIRS), int(high_index.shape[0]))
         sentinel = monitor_lib.SentinelGate(
             chosen_index=high_index[:take],
             parent_chosen=np.asarray(parent_scores)[:take],
             parent_index=development["index"][:draws],
-            parent_log_probability=development["parent_scores"][:draws])
+            parent_log_probability=development["parent_scores"][:draws], batch_size=score_batch)
         return {"kind": "high_rows", "gate": gate}, sentinel
 
     #: When the in-fit preservation diagnostic runs. The GATE -- the only check
@@ -1728,7 +1743,7 @@ class FlightServices:
     #: modest cadence: the first update, every endpoint, every checkpoint, the
     #: final state, and whenever a sentinel asked for a look.
     PRESERVATION_REASONS = ("first_update", "exposure_endpoint", "checkpoint", "final_state",
-                            "sentinel_request")
+                            "sentinel_request", "full_interval")
 
     def _full_check(self, gate, policy, development, *, update, reason, exposures):
         """The authoritative gate, plus preservation on the INDEPENDENT bank at cadence."""
@@ -1742,19 +1757,18 @@ class FlightServices:
                 parent_log_probability=development["parent_scores"],
                 teacher_probabilities=development.get("teacher_probabilities"),
                 teacher_log_probabilities=development.get("teacher_log_probabilities"),
+                batch_size=int(self.config["inference"]["score_batch_size"]),
                 conditional_batch=int(self.config["inference"]["conditional_batch_size"]),
                 label="development preservation bank")
+            if not verdict["preservation"]["available"]:
+                verdict.update(passed=False, stop_reason=verdict["preservation"]["reason"])
         else:
             verdict["preservation"] = {
                 "available": False, "reason": "not scheduled at this check",
                 "cadence": list(self.PRESERVATION_REASONS)}
         verdict["preservation_population"] = ("the independent development bank, which the arm "
                                               "does not train on")
-        verdict["preservation_cadence"] = ("the gate runs at every full check; the 10k-row "
-                                           "preservation diagnostic runs at the first update, "
-                                           "every endpoint and checkpoint, the final state and "
-                                           "any sentinel request. That is a declared cadence, "
-                                           "not a silent sampling of it.")
+        verdict["preservation_cadence"] = "the development bank is evaluated at every full check"
         return verdict
 
     def _endpoint(self, policy, directory, identity, *, update, exposures, gate, preservation,
@@ -1837,13 +1851,15 @@ class FlightServices:
             if entry.get("parent_checkpoint") is None:
                 continue
             parent_policy = self.policy(Path(entry["parent_checkpoint"]))
-            bank = self._final_bank(parent_policy, entry["parent_id"])
+            require(_state_digest(parent_policy) == entry["parent_state_sha256"],
+                    "Audit parent weights differ from the finalist freeze")
+            bank = self._final_bank(parent_policy, entry["parent_id"], freeze=freeze)
             if entry["parent_id"] not in seen:
                 banks.append(bank["document"])
                 seen.add(entry["parent_id"])
-            nf_banks.require_may_influence_selection("final_preservation", freeze_record=freeze,
-                                                     where="final preservation audit")
             policy = self.policy(Path(entry["checkpoint"]))
+            require(_state_digest(policy) == entry["state_sha256"],
+                    "Audit model weights differ from the finalist freeze")
             scores = np.asarray(policy.score(
                 bank["index"],
                 batch_size=int(self.config["inference"]["score_batch_size"])
@@ -1903,8 +1919,10 @@ class FlightServices:
         record["chunk_rows"] = chunk
         return record
 
-    def _final_bank(self, parent_policy, parent_id):
-        key = f"final:{parent_id}"
+    def _final_bank(self, parent_policy, parent_id, *, freeze):
+        nf_banks.require_may_influence_selection("final_preservation", freeze_record=freeze,
+                                                 where="final preservation audit")
+        key = f"final:{parent_id}:{paths.sha256_text(paths.canonical_json(freeze))}"
         if key in self._cache:
             return self._cache[key]
         digest = _state_digest(parent_policy)
@@ -1912,13 +1930,14 @@ class FlightServices:
                                    parent=str(parent_id), model=digest[:16])
         target = self.context.path("banks", f"final_{_slug(parent_id)}.npz")
         existing = nf_banks.load_bank(target, role="final_preservation", parent_id=parent_id,
-                                      parent_state_sha256=digest, draw_seed=lineage["seed"])
+                                      parent_state_sha256=digest, draw_seed=lineage["seed"],
+                                      freeze_record=freeze)
         if existing is not None:
             block = {"index": existing["index"], "parent_scores": existing["parent_scores"],
                      "document": existing["document"]}
         else:
             bank, document = nf_banks.draw_bank(
-                parent_policy, role="final_preservation", parent_id=parent_id,
+                parent_policy, role="final_preservation", parent_id=parent_id, freeze_record=freeze,
                 parent_state_sha256=digest, seed_lineage_record=lineage,
                 rows=int(self.config["banks"]["final_preservation_rows"]),
                 batch_size=int(self.config["inference"]["sample_batch_size"]))
@@ -1934,7 +1953,15 @@ class FlightServices:
                 f"{target} is absent. The finalist choice and the reported checkpoint names are "
                 "frozen BEFORE any final audit bank is scored; without that record the audit "
                 "bank would be a development bank.")
-        return paths.read_json(target)
+        freeze = paths.read_json(target)
+        nf_banks.require_may_influence_selection("final_preservation", freeze_record=freeze,
+                                                 where="opening final evaluation")
+        from . import her2_nf_campaign as campaign
+        production = campaign.read_stage_record(self.context.run_root, "production") or {}
+        require(production.get("status") == "completed" and
+                freeze.get("production_outcome_sha256") == campaign.production_outcome_digest(self.context.run_root),
+                "The final freeze must identify the current, completed production outcome")
+        return freeze
 
     def freeze_finalists(self):
         """Choose the tail family on three-seed DEVELOPMENT results and name the checkpoints.
@@ -2042,8 +2069,6 @@ class FlightServices:
         with an outcome -- ``present``, ``missing`` or ``not_applicable`` -- and
         the finalist list is built from this and nothing else.
         """
-        if "registry" in self._cache:
-            return self._cache["registry"]
         from . import her2_nf_campaign as campaign
         entries, expected = {}, []
         block_a = self.config["block_a"]
@@ -2140,7 +2165,6 @@ class FlightServices:
                     "rule": ("one registry for new and reused weights. A missing entry is an "
                              "outcome with a reason, never an omitted row, and no checkpoint is "
                              "reconstructed to fill one.")}
-        self._cache["registry"] = document
         return document
 
     def _missing_checkpoint_reason(self, trajectory):
@@ -2201,7 +2225,7 @@ class FlightServices:
             self.release_transient()
         for entry in freeze.get("coupling_finalists") or []:
             finalists.append(self._coupling_block(policy=self.policy(Path(entry["checkpoint"])),
-                                                  entry=entry, role="q_generation_finalist",
+                                                  entry=entry, role="q_generation_finalist", freeze=freeze,
                                                   repeats=int(self.config["banks"]
                                                               ["finalist_banks_per_model"])))
             self.release_transient()
@@ -2227,17 +2251,19 @@ class FlightServices:
                                 "bootstrap describes Monte Carlo sensitivity. Neither is an extra "
                                 "training seed and the raw three-seed contrasts are reported.")}
 
-    def _coupling_block(self, policy, entry, *, role, repeats):
+    def _coupling_block(self, policy, entry, *, role, repeats, freeze=None):
         blocks, banks = [], []
+        require(_state_digest(policy) == entry["state_sha256"], "Coupling checkpoint differs from freeze")
         for repeat in range(int(repeats)):
             lineage = self.stream_seed(domain=role, role=role, regime=entry.get("regime"),
                                        parent=entry.get("parent_id"), model=entry["name"],
                                        repeat=repeat)
             bank, document = nf_banks.draw_bank(
-                policy, role=role, parent_id=entry.get("parent_id", entry["name"]),
+                policy, role=role, parent_id=entry.get("parent_id", entry["name"]), freeze_record=freeze,
                 # The CHECKPOINT drew these rows; its lineage parent did not.
                 parent_state_sha256=_state_digest(policy),
                 lineage_parent_state_sha256=entry.get("parent_state_sha256"),
+                rows=int(self.config["banks"]["finalist_rows" if role == "q_generation_finalist" else "screen_rows"]),
                 seed_lineage_record=lineage, retain_conditionals=True,
                 batch_size=int(self.config["inference"]["sample_batch_size"]),
                 conditional_batch=int(self.config["inference"]["conditional_batch_size"]))
@@ -2255,7 +2281,8 @@ class FlightServices:
                 bank.conditionals, sizes=sizes,
                 seed=self.stream_seed(domain="bootstrap", role="bank_size", model=entry["name"],
                                       repeat=repeat)["seed"]) if sizes else None
-            diversity = dict(_diversity_block(bank.index), known_panel=self._panel_coverage(bank.index))
+            diversity = dict(_diversity_block(bank.index), known_panel=self._panel_coverage(
+                bank.index, regime=entry.get("regime")))
             # The bootstrap runs on the FINALIST banks only. It is a resampling of
             # one bank and costs a full 45-pair pass per draw, so spending it on
             # every exploratory screen would buy Monte Carlo error bars on
@@ -2303,12 +2330,17 @@ class FlightServices:
                                  "float64 derived marginals are hashed; the precision choice is "
                                  "declared, not silent.")}
 
-    def _panel_coverage(self, index):
-        if "panel_membership" not in self._cache:
-            train = set(self.split("train").seq.tolist())
-            known = train | set(self.split("val").seq.tolist())
-            self._cache["panel_membership"] = train, known
-        train, known = self._cache["panel_membership"]
+    def _panel_coverage(self, index, *, regime=None):
+        key = f"panel_membership:{regime or 'original_split'}"
+        if key not in self._cache:
+            frame = self.split("train")
+            known = set(frame.seq) | set(self.split("val").seq)
+            if regime not in (None, "original_split"):
+                require(regime in ("purge", "matched"), f"Unknown challenge regime {regime!r}")
+                rows = self.load_populations()["purge_rows" if regime == "purge" else "match_rows"]
+                frame = frame.iloc[np.asarray(rows)]
+            self._cache[key] = set(frame.seq), known
+        train, known = self._cache[key]
         cores = data_lib.decode_cores(index)
         n = len(cores)
         train_hits = sum(core in train for core in cores)
@@ -2333,7 +2365,7 @@ class FlightServices:
         alpha = float(mixture_lib.PRIMARY_ALPHA)
         parent_policy = self.policy(Path(entry["parent_checkpoint"]))
         policy = self.policy(Path(entry["checkpoint"]))
-        rows = int(nf_banks.BANK_ROLES["q_generation_screen"].rows)
+        rows = int(self.config["banks"]["screen_rows"])
         lineage = self.stream_seed(domain="mixture_component", role="mixture",
                                    parent=entry.get("parent_id"), model=entry["name"])
         parent_seed = self.stream_seed(domain="mixture_component", role="mixture_parent",
@@ -2372,7 +2404,7 @@ class FlightServices:
                 "pairwise_mi_sum": pairwise["sum"],
                 "per_pair": pairwise["per_pair"], "permutation_floor": floor,
                 "diversity": dict(_diversity_block(drawn["index"]),
-                                  known_panel=self._panel_coverage(drawn["index"])),
+                                  known_panel=self._panel_coverage(drawn["index"], regime=entry.get("regime"))),
                 "total_correlation": {k: v for k, v in total.items() if k != "log_marginals"},
                 "floor": mixture_lib.floor_record(alpha),
                 "row_scores": str(target.relative_to(self.context.run_root).as_posix()),
@@ -2394,6 +2426,7 @@ class FlightServices:
         and none of these is ever treated as a generative probability.
         """
         from . import her2_baselines as baselines
+        self._finalist_freeze()  # Original-split comparator development includes E.
         record = self.context.path("comparators.json")
         if record.is_file():
             document = paths.read_json(record)
@@ -2416,9 +2449,14 @@ class FlightServices:
                                           self.index("val"),
                                           np.asarray(val_frame["class"]))}
         for regime in self.config["block_b"]["regimes"]:
+            require(regime in ("purge", "matched"), f"Unknown challenge regime {regime!r}")
+            rows = np.asarray(block_data["purge_rows" if regime == "purge" else "match_rows"])
+            self.forbidden_evaluation_rows().check(train_frame.iloc[rows].seq,
+                                                  where=f"Block B {regime} comparator training")
+            self.forbidden_evaluation_rows().check(val_frame.iloc[calibration_rows].seq,
+                                                  where=f"Block B {regime} comparator selection")
             populations[regime] = (
-                np.asarray(block_data["purge_rows" if regime == "purge" else "match_rows"]),
-                calibration_index, calibration_classes)
+                rows, calibration_index, calibration_classes)
         for regime, (rows, development_index, development_classes) in populations.items():
             index = self.index("train")[rows]
             classes = np.asarray(train_frame["class"])[rows]
@@ -2477,19 +2515,18 @@ class FlightServices:
             else:
                 fitted, record = baselines.train_cnn(
                     index, targets, development_index, development_targets, settings,
-                    seed=int(seed), device=self.device, directory=directory)
+                    seed=int(seed), device=self.device, directory=directory / f"seed{seed}")
                 model = fitted
                 history = {"seed": int(seed), "source": "fitted",
                            **{k: v for k, v in record.items() if k != "history"}}
-            torch.save({"schema_version": contract.NF_SCHEMA, "state": model.state_dict(),
-                        "record": history}, target)
+            _publish_comparator(target, model.state_dict(), history, nested=True)
             models.append(model.to(self.device))
             seeds.append(history)
         additive, additive_record = baselines.fit_additive_linear(
             index, targets, ridge=float(self.config["comparators"]["additive_ridge"]))
-        torch.save({"schema_version": contract.NF_SCHEMA, "weight": additive.weight,
-                    "bias": additive.bias, "record": additive_record},
-                   directory / "additive.pt")
+        _publish_comparator(directory / "additive.pt",
+                            {"weight": additive.weight, "bias": additive.bias},
+                            additive_record, nested=False)
         classifier = dict(self.config["coupling"]["classifier"])
         pairwise = coupling.fit_interaction_classifier(
             index, classes, development_index=development_index,
@@ -2609,20 +2646,24 @@ class FlightServices:
                               ["original_train_distance"])
         bins = np.where(original < 0, ">=3", original.astype(str))
         endpoint = int(self.config["block_b"]["endpoint_updates"][0])
+        frozen = {entry["name"]: entry for entry in freeze["named_checkpoints"]}
         records, per_arm, mixture_curves, decompositions = [], {}, [], []
         for regime in self.config["block_b"]["regimes"]:
             for seed in self.config["block_b"]["parent_seeds"]:
-                parent = self._challenge_parent_if_fitted(regime, seed)
+                parent_entry = frozen.get(f"B_{regime}_parent_seed{seed}")
+                parent = parent_entry["checkpoint"] if parent_entry else None
                 parent_density = None
                 parent_marginals = self._screen_marginals(f"screen_B_{regime}_parent_seed{seed}")
-                entries = [("parent", parent, 0)] if parent else []
+                entries = [("parent", parent_entry, 0)] if parent else []
                 for arm in arms:
-                    checkpoint = self._endpoint_checkpoint(
-                        f"B_{regime}_{arm['id']}_seed{seed}", endpoint)
-                    if checkpoint is not None:
-                        entries.append((arm["id"], checkpoint, endpoint))
-                for name, checkpoint, update in entries:
-                    scored = self.policy(checkpoint).score(
+                    entry = frozen.get(f"B_{regime}_{arm['id']}@u{endpoint}_seed{seed}")
+                    if entry is not None:
+                        entries.append((arm["id"], entry, endpoint))
+                for name, entry, update in entries:
+                    checkpoint = entry["checkpoint"]
+                    policy = self.policy(checkpoint)
+                    require(_state_digest(policy) == entry["state_sha256"], "Challenge checkpoint differs from freeze")
+                    scored = policy.score(
                         index, batch_size=int(self.config["inference"]["score_batch_size"]))
                     if name == "parent":
                         parent_density = np.asarray(scored["sum_log_probability"], dtype=np.float64)
@@ -2632,7 +2673,7 @@ class FlightServices:
                         "row_id": contract.index_hashes(index).astype("S64"),
                         "source_split": np.asarray("val:E"), "class": classes.astype("S4"),
                         "model": np.asarray(f"B_{regime}_{name}_seed{seed}@u{update}"),
-                        "model_state_sha256": np.asarray(nf_reuse.checkpoint_metadata(checkpoint)["state_sha256"]),
+                        "model_state_sha256": np.asarray(entry["state_sha256"]),
                         "evaluation_rows": rows,
                         "sum_log_probability": np.asarray(scored["sum_log_probability"],
                                                           dtype=np.float64),
@@ -2748,6 +2789,7 @@ class FlightServices:
         over the declared assayed panel, and the coupling decomposition runs from
         the generated-bank marginals that the coupling stage retained.
         """
+        self._finalist_freeze()  # Original validation scores include the challenge rows.
         registry = self.checkpoint_registry()
         evidence = {"metric_records": {}, "yield_curves": {}, "coupling": [],
                     "decomposition": [], "class_mass": {}, "challenge": None,
@@ -2978,6 +3020,7 @@ class FlightServices:
                   "Nothing here is deleted for you.")
         seed = int(self.config["block_a"]["parent_seeds"][0])
         updates = int(self.config["smoke"]["updates"])
+        require(updates >= 3, "Smoke needs distinct interim checkpoint, interruption and final updates")
         half = max(1, updates // 2)
         small = {"bank_rows": int(self.config["smoke"].get("bank_rows", 256)),
                  "monitor_rows": int(self.config["smoke"].get("monitor_rows", 128)),
@@ -2992,13 +3035,12 @@ class FlightServices:
         reference_dir = root / "reference"
         first = self.run_one_trajectory(trajectory=f"{space}_reference", directory=reference_dir,
                                         updates=updates, endpoints=(half, updates),
-                                        checkpoints=(half,), **arm, **small)
+                                        checkpoints=(updates - 1,), **arm, **small)
         record("end_to_end_completes", first["status"] == "completed", first["status"])
         progress = trajectory_lib.durable_progress(reference_dir)
         record("journals_agree_with_loop", progress["updates"] == updates, progress["updates"])
         record("intermediate_checkpoint_written",
-               (reference_dir / f"endpoint_update{half}.pt").is_file()
-               or (reference_dir / f"checkpoint_update{half}.pt").is_file(),
+               (reference_dir / f"checkpoint_update{updates - 1}.pt").is_file(),
                sorted(p.name for p in reference_dir.glob("*.pt")))
         record("every_declared_endpoint_published",
                sorted(int(v) for v in progress["endpoints_reached_updates"]) == [half, updates],
@@ -3074,7 +3116,7 @@ class FlightServices:
         try:
             self.run_one_trajectory(trajectory=f"{space}_interrupted", directory=directory,
                                     updates=updates, endpoints=(half, updates),
-                                    checkpoints=(half,), **arm, **small)
+                                    checkpoints=(updates - 1,), **arm, **small)
             record("interruption_actually_fired", False, "the injected failure did not raise")
         except RuntimeError as error:
             record("interruption_actually_fired", "injected interruption" in str(error),
@@ -3090,7 +3132,7 @@ class FlightServices:
         (directory / trajectory_lib.STATUS_JSON).unlink(missing_ok=True)
         resumed = self.run_one_trajectory(trajectory=f"{space}_interrupted", directory=directory,
                                           updates=updates, endpoints=(half, updates),
-                                          checkpoints=(half,), **arm, **small)
+                                          checkpoints=(updates - 1,), **arm, **small)
         document = resumed["document"]
         reference_weights = storage.load_cpu(root / "reference" / f"endpoint_update{updates}.pt",
                                              weights_only=True)
@@ -3187,8 +3229,10 @@ class FlightServices:
     def _smoke_analysis(self, root, space, first, record):
         """Score, decompose, screen and report -- the analysis half, at smoke size."""
         rows = int(self.config["smoke"].get("analysis_rows", 256))
-        val_frame, val_index = self.split("val"), self.index("val")[:rows]
-        classes = np.asarray(val_frame["class"])[:rows]
+        selected = np.asarray(self.load_populations()["calibration_rows"])[:rows]
+        rows = len(selected)
+        val_frame, val_index = self.split("val"), self.index("val")[selected]
+        classes = np.asarray(val_frame["class"])[selected]
         positive = classes == "high"
         policy = first["policy"]
         scored = policy.score(val_index,
@@ -3203,7 +3247,8 @@ class FlightServices:
                bool(np.isfinite(summed).all()) and summed.size == rows, int(summed.size))
         ranking_block = metrics.rank_block(ranking, positive)
         record("ranking_metric_is_a_number",
-               isinstance(ranking_block.get("average_precision"), float),
+               ranking_block.get("average_precision") is not None
+               and np.isfinite(ranking_block["average_precision"]),
                ranking_block.get("average_precision"))
         mass = _class_mass(summed, classes)
         record("class_mass_is_exact_and_positive",
@@ -3399,7 +3444,7 @@ def _parent_ap_contrasts(per_arm):
     return contrasts
 
 
-def _pair_reference(parent_policy, pairs, identity):
+def _pair_reference(parent_policy, pairs, identity, *, batch_size=256):
     from . import her2_guard as guard
     return guard.build_parent_reference(
         parent_policy, pairs,
@@ -3408,7 +3453,7 @@ def _pair_reference(parent_policy, pairs, identity):
             parent_state_sha256=_state_digest(parent_policy),
             config_sha256=identity.get("config_sha256", "unrecorded"),
             scaffold_prefix=identity.get("scaffold_prefix", ""),
-            chosen_index=pairs["chosen_index"], rejected_index=pairs["rejected_index"]))
+            chosen_index=pairs["chosen_index"], rejected_index=pairs["rejected_index"]), batch_size=batch_size)
 
 
 def _freeze_still_stands(record, *, production_outcome_sha256):
@@ -3471,6 +3516,18 @@ def _choose_tail_family(families, *, criteria=None, tie=0.001, declared_seeds=()
                                "reason": "no development results for this family"}
             continue
         missing = [seed for seed in required if seed not in per_seed]
+        needed = ("macro_average_precision", "yield_10k", "yield_1m",
+                  *(f"{name}_rate" for name in table))
+        invalid = [seed for seed, block in per_seed.items()
+                   if any(block.get(field) is None or not np.isfinite(float(block[field]))
+                          for field in needed)]
+        if missing or invalid:
+            summary[family] = {"seeds": len(per_seed), "declared_seeds": required, "feasible": False,
+                               "all_seed_results": False, "missing_seeds": missing,
+                               "invalid_seeds": invalid,
+                               "reason": ("incomplete development evidence; missing seeds can be "
+                                          "stops or failures and stay visible in the result")}
+            continue
         feasible = (not missing) and all(
             calibration_rules.is_feasible(block, criteria=table)["feasible"]
             for block in per_seed.values())
@@ -3493,11 +3550,11 @@ def _choose_tail_family(families, *, criteria=None, tie=0.001, declared_seeds=()
     usable = [name for name, block in summary.items() if block.get("feasible")]
     fallback = False
     if not usable:
-        usable = [name for name, block in summary.items() if block.get("seeds")]
+        usable = [name for name, block in summary.items() if block.get("all_seed_results")]
         fallback = True
     if not usable:
-        return {"family": None, "family_arm": None, "summary": summary,
-                "outcome": "no tail family has development results; neither is audited"}
+        return {"family": None, "family_arm": None, "feasible": False, "summary": summary,
+                "outcome": "no tail family has complete finite development evidence; neither is audited"}
     if fallback:
         best = min(summary[name]["max_normalized_tail_violation"] for name in usable)
         usable = [name for name in usable
@@ -3616,6 +3673,23 @@ def _bank_bootstrap(index, *, seed, draws=200):
             "status": ("whole-bank resampling of ONE bank. Monte Carlo sensitivity, not training "
                        "variation and not a bias correction; the independent repeat bank answers "
                        "the repeat question and the three trained seeds answer the seed one.")}
+
+
+def _publish_comparator(path, tensors, record, *, nested):
+    """Retain the existing CNN and additive formats, verifying the staged state before rename."""
+    expected = storage.state_dict_digest(tensors)
+    payload = {"schema_version": contract.NF_SCHEMA, "record": record,
+               **({"state": tensors} if nested else tensors)}
+
+    def verify(restored):
+        require(set(restored) == set(payload) and restored["schema_version"] == contract.NF_SCHEMA
+                and restored["record"] == record, "Comparator checkpoint metadata changed")
+        state = restored["state"] if nested else {key: restored[key] for key in tensors}
+        require(set(state) == set(tensors) and all(state[k].dtype == t.dtype
+                and state[k].shape == t.shape for k, t in tensors.items())
+                and storage.state_dict_digest(state) == expected, "Comparator checkpoint state changed")
+
+    storage.atomic_torch_save(payload, path, verify=verify)
 
 
 def _save_sklearn(path, fit):

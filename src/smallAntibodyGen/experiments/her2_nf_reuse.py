@@ -35,7 +35,7 @@ from . import her2_support_paths as paths
 from .her2_nf_contract import NF_SCHEMA
 from .her2_policy import POLICY_SCHEMA
 from .her2_nf_storage import load_cpu, state_digest, state_dict_digest
-from .her2_preferences import array_digest as reference_values_digest, core_digest
+from .her2_preferences import PROBABILITY_CONVENTION, array_digest as reference_values_digest, core_digest
 from .her2_runtime import require
 
 #: Checkpoint schemas this flight knows how to load, and what each one is.
@@ -248,7 +248,10 @@ def load_reference_cache(historical_root, seed, *, population, scaffold_prefix,
     require(document.get("schema_version") == REFERENCE_CACHE_SCHEMA,
             f"{sidecar}: unsupported reference-cache schema {document.get('schema_version')!r}")
     identity = dict(document["identity"])
+    require(identity.get("probability_convention") == PROBABILITY_CONVENTION,
+            "Reference cache must contain sums of log probabilities in the registered convention")
     values = np.load(array_path)
+    require(np.isfinite(values).all(), "Nonfinite saved reference log probabilities")
     # Version 1 hashes contiguous float64 score bytes. Shard-array hashes also
     # frame dtype and shape, and are a different digest convention.
     require(reference_values_digest(values) == identity.get("values_sha256"),
