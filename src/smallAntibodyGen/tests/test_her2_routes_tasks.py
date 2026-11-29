@@ -21,6 +21,8 @@ because what is under test is the wiring rather than the backbone.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 import torch
@@ -34,7 +36,7 @@ from smallAntibodyGen.experiments.her2_routes_conditions import (
     Condition,
     ConditionSpec,
 )
-from smallAntibodyGen.models.her2_routes_heads import ObservationHeads
+from smallAntibodyGen.models.her2_routes_heads import KIND_INTERVAL, ObservationHeads
 
 ASSAY = "synthetic:affinity:target"
 HEAVY = "ACDEFGHIKLMNPQRSTVWY" * 2
@@ -550,3 +552,43 @@ def test_gradient_fractions_report_each_task_share_of_the_gradient(pieces):
     assert set(block["fractions"]) == {data_lib.TASK_WHOLE, data_lib.TASK_LOCAL}
     assert sum(value for value in block["fractions"].values()) == pytest.approx(1.0)
     assert "not teaching" in block["reading"]
+
+
+def test_bf16_trunk_preserves_a_narrow_reported_interval_through_collation(pieces):
+    # At 7.0 the bfloat16 ULP is 0.03125. Both bin endpoints round to 7 if
+    # the collated assay payload is passed through the encoder's arithmetic dtype.
+    services, model, heads = pieces
+    model = model.to(dtype=torch.bfloat16)
+    heads = heads.to(dtype=torch.bfloat16)
+    with torch.no_grad():
+        heads.score.weight.zero_()
+        heads.score.bias.fill_(7.0)
+        heads.log_scale.zero_()
+    width = 0.005
+    row = summary(HEAVY, region=(("H", 3),), kind=KIND_INTERVAL,
+                  value=7.0 + width / 2.0, interval=(7.0, 7.0 + width))
+    batch = head_batch(services, [row])
+    assert services.representation("ablang2_masked_editor", model, batch).dtype == torch.bfloat16
+    result = tasks_lib.head_outcome(services, "ablang2_masked_editor", model, heads, batch)
+    expected = -math.log(0.5 * math.erf(width / math.sqrt(2.0)))  # N(7,1) mass in the bin
+    assert result.terms["interval"] == pytest.approx(expected, abs=1e-9)
+    assert result.diagnostics["eligible_rows"][KIND_INTERVAL] == 1
+    result.loss.backward()
+    assert heads.score.bias.grad.item() < 0  # The center of the observed bin is above mu.
+
+
+def test_gradient_fractions_measure_norms_without_mutating_accumulated_training_gradients():
+    # One task has gradient (3, 4), norm 5; the other (0, 12), norm 12.
+    # Squared norms, L1 norms or equal task shares all give different answers.
+    shared = torch.nn.Parameter(torch.tensor([2., -1.], dtype=torch.float64))
+    unused = torch.nn.Parameter(torch.tensor([9.], dtype=torch.float64))
+    shared.grad = torch.tensor([7., 11.], dtype=torch.float64)
+    first = 3 * shared[0] + 4 * shared[1]
+    second = 12 * shared[1]
+    result = tasks_lib.gradient_fractions({"first": first, "second": second}, [shared, unused])
+    assert result["fractions"] == pytest.approx({"first": 5 / 17, "second": 12 / 17})
+    torch.testing.assert_close(shared.grad, torch.tensor([7., 11.], dtype=torch.float64))
+    assert unused.grad is None
+    # Diagnostics must leave the graph available for the actual training step.
+    (first + second).backward()
+    torch.testing.assert_close(shared.grad, torch.tensor([10., 27.], dtype=torch.float64))

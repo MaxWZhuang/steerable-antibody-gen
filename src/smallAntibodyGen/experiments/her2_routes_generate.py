@@ -265,6 +265,8 @@ def fill_batch(services, route, model, *, draws, sites, condition, strategy, see
         for row in range(count):
             filled = her2_construct(scaffold, base, record_id="draw")
             order = tuple(row_orders[row])
+            require(len(order) == len(sites) and set(order) == set(sites),
+                    "Decoded positions must match the requested edit sites")
             filled = filled.with_residues(order, "".join(revealed[row][s] for s in order))
             windows.append(filled.residues(sites))
             log_probabilities.append(float(totals[row]))

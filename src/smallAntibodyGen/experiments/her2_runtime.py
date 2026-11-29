@@ -27,6 +27,18 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def seed_torch_rng(seed, device):
+    """Seed the CPU and selected accelerator generators without touching other devices."""
+    import torch
+    device = torch.device(device)
+    torch.default_generator.manual_seed(int(seed))
+    if device.type == "cuda":
+        with torch.cuda.device(device):
+            torch.cuda.manual_seed(int(seed))
+    elif device.type == "mps":
+        torch.mps.manual_seed(int(seed))
+
+
 def sha256(path):
     digest = hashlib.sha256()
     with Path(path).open("rb") as stream:

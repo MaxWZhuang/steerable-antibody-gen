@@ -55,7 +55,7 @@ from .her2_routes_serial import (
     PIGGEN_MASK_ID,
     her2_core_edit_map,
 )
-from .her2_runtime import require
+from .her2_runtime import require, seed_torch_rng
 from .her2_vram import memory_signals, signals_accepted, vram_reading
 
 ROUTE_MASKED = "ablang2_masked_editor"
@@ -602,7 +602,7 @@ class FlightServices:
     # -- construction ------------------------------------------------------
     def build_route(self, route, *, seed=0):
         require(route in KNOWN_ROUTES, f"Unknown route {route!r}")
-        torch.manual_seed(int(seed))
+        seed_torch_rng(seed, self.device)
         if route in DPLM_ROUTES:
             return self._build_dplm(route)
         if route == ROUTE_MASKED:
@@ -4000,8 +4000,10 @@ class FlightServices:
         return metric
 
     def _rng_devices(self):
-        return ([torch.cuda.current_device()]
-                if self.device.startswith("cuda") and torch.cuda.is_available() else [])
+        device = torch.device(self.device)
+        if device.type != "cuda":
+            return []
+        return [device.index if device.index is not None else torch.cuda.current_device()]
 
     def hr17_selection_terms(self, route, model, heads, panel, *, batch_size=4):
         """Per-row fixed-path mean log probability of the window under BIN_HIGH and BIN_NULL.
@@ -4129,7 +4131,7 @@ class FlightServices:
             require(present, absent)
             payload = torch.load(str(checkpoint), map_location="cpu", weights_only=False)
             binding = energy_contract.inference_binding(payload, path=checkpoint, arm=arm)
-        with torch.random.fork_rng():
+        with torch.random.fork_rng(devices=self._rng_devices()):
             model = self.build_route(route, seed=seed)
             heads = self.build_heads(route, model)
         record = {"checkpoint": None if checkpoint is None else str(checkpoint),

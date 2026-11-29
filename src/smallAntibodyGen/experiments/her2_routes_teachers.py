@@ -143,8 +143,8 @@ def fit_functional_teacher(windows, values, *, seed=20260927, updates=400, learn
     require(train_rows.size >= 4, "Too few rows remain after the teacher holdout")
     features = torch.as_tensor(design, dtype=torch.float32)
     targets = torch.as_tensor(outcomes, dtype=torch.float32)
-    with torch.random.fork_rng():
-        torch.manual_seed(int(seed))
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(int(seed))
         model = FunctionalTeacher(features.shape[1], rank=int(rank))
     optimizer = torch.optim.Adam(model.parameters(), lr=float(learning_rate))
     train_index = torch.as_tensor(train_rows, dtype=torch.long)

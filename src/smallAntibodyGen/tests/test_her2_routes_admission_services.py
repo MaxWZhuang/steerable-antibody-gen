@@ -227,8 +227,11 @@ def test_admitting_twice_is_idempotent(world):
 # loading
 # ---------------------------------------------------------------------------
 
-def test_the_admitted_checkpoint_loads_under_its_foreign_identity(world):
+def test_the_admitted_checkpoint_loads_under_its_foreign_identity(world, monkeypatch):
     admit(world)
+    # A CUDA-capable host running this CPU policy must remain eligible for strict CPU evaluation.
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_rng_state", lambda *a: pytest.fail("CPU loader opened a CUDA generator"))
     model, heads, record = world.services.load_for_scoring(ROUTE, admitted_path(world))
     assert record["trained"] is True and record["step"] == world.pin["checkpoint_step"]
     assert not model.training and heads is not None

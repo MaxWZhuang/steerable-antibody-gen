@@ -649,6 +649,8 @@ def head_outcome(services, route, model, heads, batch, *, accumulator=None,
             "embedding rather than the representation, and the check on the Condition objects "
             "in collate_heads does not cover the encoded array the model actually reads.")
     representation = services.representation(route, model, batch)
+    require(torch.isfinite(representation).all(),
+            "Nonfinite encoder representation in an observation-head batch")
     measurement = batch.measurement
     device = representation.device
     kinds = np.asarray(measurement.kind)
@@ -673,30 +675,46 @@ def head_outcome(services, route, model, heads, batch, *, accumulator=None,
                       + measurement.kind_mask(KIND_POINT))
     replicate_mask = interval_kinds[replicate_rows].astype(np.float64) * np.asarray(
         measurement.replicate_weight, dtype=np.float64)
-    if replicate_rows.size and float(replicate_mask.sum()) > 0:
+    # Eligibility is a property of the CONSTRUCT, counted from identities (the batch rows the
+    # positive-weight replicates point at) -- never from the float sum of the replicate weights,
+    # which is a loss weight: twelve weights of 1/12 sum to 0.99999988 in float32 and an int()
+    # of that is 0, so a lone eligible construct used to vanish.
+    eligible_constructs = int(np.unique(replicate_rows[replicate_mask > 0]).size)
+    if eligible_constructs:
         rows = torch.as_tensor(replicate_rows, dtype=torch.long, device=device)
         expanded = representation.index_select(0, rows)
+        # Keep the assay's float64 observations and construct weights independent of the
+        # encoder dtype. Rounding bounds to bf16 can convert a finite bin into a point.
+        measurement_dtype = torch.float64
+        if device.type == "mps":
+            measurement_dtype = torch.float32
+            lower = np.asarray(measurement.replicate_lower)
+            upper = np.asarray(measurement.replicate_upper)
+            finite_bin = (np.asarray(measurement.replicate_finite_lower, dtype=bool)
+                          & np.asarray(measurement.replicate_finite_upper, dtype=bool)
+                          & (lower < upper) & (replicate_mask > 0))
+            require(np.all(lower[finite_bin].astype(np.float32) < upper[finite_bin].astype(np.float32)),
+                    "An assay interval requires float64 precision. Use CPU or CUDA for this batch.")
         if measurement.replicate_uncertainty is None:
-            reported = torch.as_tensor(measurement.uncertainty, dtype=representation.dtype,
+            reported = torch.as_tensor(measurement.uncertainty, dtype=measurement_dtype,
                                        device=device).index_select(0, rows)
         else:
             reported = torch.as_tensor(measurement.replicate_uncertainty,
-                                       dtype=representation.dtype, device=device)
-        interval_loss, interval_rows = heads.interval_loss(
+                                       dtype=measurement_dtype, device=device)
+        interval_loss, _ = heads.interval_loss(
             expanded,
-            torch.as_tensor(measurement.replicate_lower, dtype=representation.dtype,
+            torch.as_tensor(measurement.replicate_lower, dtype=measurement_dtype,
                             device=device),
-            torch.as_tensor(measurement.replicate_upper, dtype=representation.dtype,
+            torch.as_tensor(measurement.replicate_upper, dtype=measurement_dtype,
                             device=device),
             torch.as_tensor(measurement.replicate_finite_lower, device=device),
             torch.as_tensor(measurement.replicate_finite_upper, device=device),
             assay_indices.index_select(0, rows),
-            torch.as_tensor(replicate_mask, dtype=representation.dtype, device=device),
+            torch.as_tensor(replicate_mask, dtype=measurement_dtype, device=device),
             reported=reported)
-        if interval_rows:
-            total = total + interval_loss
-            terms["interval"] = float(interval_loss.detach())
-        counts[KIND_INTERVAL] = int(interval_rows)
+        total = total + interval_loss
+        terms["interval"] = float(interval_loss.detach())
+        counts[KIND_INTERVAL] = eligible_constructs
         counts["replicate_rows"] = int(replicate_rows.size)
         counts["censored_replicates"] = int(np.asarray(measurement.replicate_censored).sum())
     else:

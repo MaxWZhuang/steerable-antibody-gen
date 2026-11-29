@@ -38,6 +38,7 @@ easy-to-miss steps, and both have tests:
 """
 from __future__ import annotations
 
+import contextlib
 import math
 
 import torch
@@ -70,7 +71,29 @@ def differentiable_zero(reference):
 
 
 def _log_ndtr(value):
-    return torch.special.log_ndtr(value)
+    # PyTorch's log_ndtr backward subtracts two nearly equal squared-tail
+    # terms. Evaluate the Mills expansion directly where its omitted term is
+    # below 1e-10 and the cancellation can dominate the location gradient.
+    tail = value < -32
+    result = torch.empty_like(value)
+    result[~tail] = torch.special.log_ndtr(value[~tail])
+    z = -value[tail]
+    inv = z.reciprocal().square()
+    correction = inv * (-1 + inv * (3 + inv * (-15 + 105 * inv)))
+    result[tail] = -0.5 * z.square() - z.log() - 0.5 * math.log(2*math.pi) + correction.log1p()
+    return result
+
+
+def _full_precision_scope(device):
+    """Disable autocast on ``device`` for the enclosed block.
+
+    The ordinal log-probabilities are tails of a sigmoid: in fp16 ``sigmoid(-12)``
+    is already subnormal, so a half-precision pass would reintroduce exactly the
+    rounding the log-space formulation exists to avoid.
+    """
+    if device.type in ("cuda", "cpu"):
+        return torch.autocast(device_type=device.type, enabled=False)
+    return contextlib.nullcontext()
 
 
 def interval_log_probability(mu, scale, lower, upper, *, finite_lower, finite_upper):
@@ -84,38 +107,52 @@ def interval_log_probability(mu, scale, lower, upper, *, finite_lower, finite_up
     * ``lower`` infinite -- left-censored, ``log_ndtr(b)``;
     * bounds equal -- a point observation, the Gaussian log density.
 
-    Two numerical decisions, both load-bearing:
-
-    * **the two-sided case is computed in whichever tail has precision.** With
-      ``a = 20, b = 21`` both ``Phi(a)`` and ``Phi(b)`` round to 1 and the naive
-      difference loses every significant digit -- it would report about ``-16``
-      where the answer is about ``-207``. So when ``a >= 0`` the identity
-      ``Phi(b) - Phi(a) = Phi(-a) - Phi(-b)`` is used instead, where both terms are
-      small and ``log_ndtr`` is accurate.
-    * **infinite bounds are replaced by finite sentinels before any arithmetic.**
-      ``torch.where`` evaluates both branches, so an ``inf`` in an unselected branch
-      produces a NaN gradient even though the forward value is correct. The
-      sentinels sit ten scales from the mean, which is beyond any branch that reads
-      them.
+    Open, point and interval rows are evaluated separately so an undefined
+    derivative in a discarded branch cannot contaminate a point or tail.
     """
-    scale = torch.clamp(scale, min=MIN_OBSERVATION_SCALE)
-    # Finite sentinels first: an unselected branch must not see an infinity.
-    safe_lower = torch.where(finite_lower, lower, mu - 10.0 * scale)
-    safe_upper = torch.where(finite_upper, upper, mu + 10.0 * scale)
-    a = (safe_lower - mu) / scale
-    b = (safe_upper - mu) / scale
-    # Work in the tail that carries precision. ``big`` is always the larger log.
-    upper_tail = a >= 0
-    big = torch.where(upper_tail, _log_ndtr(-a), _log_ndtr(b))
-    small = torch.where(upper_tail, _log_ndtr(-b), _log_ndtr(a))
-    ratio = torch.clamp(small - big, max=-1e-12)
-    both = big + torch.log1p(-torch.exp(ratio))
-    right = _log_ndtr(-a)
-    left = _log_ndtr(b)
-    point = (-0.5 * a ** 2 - torch.log(scale) - 0.5 * math.log(2.0 * math.pi))
-    is_point = finite_lower & finite_upper & (safe_upper <= safe_lower)
-    out = torch.where(finite_upper, torch.where(finite_lower, both, left), right)
-    return torch.where(is_point, point, out)
+    dtype = torch.float32
+    for tensor in (mu, scale, lower, upper):
+        dtype = torch.promote_types(dtype, tensor.dtype)
+    with _full_precision_scope(mu.device):
+        # Subtracting two log-CDFs in the same extreme tail can discard a
+        # representable interval width even with a stable expm1 implementation.
+        work_dtype = dtype if mu.device.type == "mps" else torch.float64
+        mu, scale, lower, upper, finite_lower, finite_upper = torch.broadcast_tensors(
+            mu.to(work_dtype), scale.to(work_dtype), lower.to(work_dtype), upper.to(work_dtype),
+            finite_lower, finite_upper)
+        require(torch.isfinite(mu).all() and torch.isfinite(scale).all() and (scale > 0).all(),
+                "A Gaussian needs finite means and positive finite scales")
+        require(torch.isfinite(lower[finite_lower]).all() and torch.isfinite(upper[finite_upper]).all(),
+                "A bound marked finite must have a finite value")
+        scale = scale.clamp_min(MIN_OBSERVATION_SCALE)
+        both = finite_lower & finite_upper
+        require((lower[both] <= upper[both]).all(), "Inverted observation interval")
+        out = mu * 0.0 + scale * 0.0
+        right = finite_lower & ~finite_upper
+        left = finite_upper & ~finite_lower
+        out[right] = _log_ndtr((mu[right] - lower[right]) / scale[right])
+        out[left] = _log_ndtr((upper[left] - mu[left]) / scale[left])
+        point = both & (lower == upper)
+        z = (lower[point] - mu[point]) / scale[point]
+        log_normalizer = 0.5 * math.log(2.0 * math.pi)
+        out[point] = -0.5 * z.square() - scale[point].log() - log_normalizer
+
+        interval = both & (lower < upper)
+        a = (lower[interval] - mu[interval]) / scale[interval]
+        b = (upper[interval] - mu[interval]) / scale[interval]
+        width = (upper[interval] - lower[interval]) / scale[interval]
+        mid = a + 0.5 * width
+        # In this regime integration by midpoint has relative error < 1e-9.
+        # Computing width before centering preserves sub-ULP differences in z.
+        narrow = width * (1.0 + mid.abs()) < 1e-4
+        log_mass = torch.empty_like(a)
+        log_mass[narrow] = width[narrow].log() - 0.5 * mid[narrow].square() - log_normalizer
+        a, b = a[~narrow], b[~narrow]
+        small = _log_ndtr(torch.where(a >= 0, -b, a))
+        big = _log_ndtr(torch.where(a >= 0, -a, b))
+        log_mass[~narrow] = big + torch.log(-torch.expm1(small - big))
+        out[interval] = log_mass
+        return out.to(dtype)
 
 
 class ObservationHeads(torch.nn.Module):
@@ -191,20 +228,36 @@ class ObservationHeads(torch.nn.Module):
         and the learned scale then absorbs the average of the two. A row whose
         reported value is absent or non-finite contributes the learned scale alone,
         which is the same code path rather than a second noise model.
+
+        ``mask`` is a **weight** per entry, not a 0/1 flag: ``head_outcome`` passes one
+        entry per replicate, weighted ``1 / (replicates in its construct)``. The loss is the
+        weight-normalised mean over the eligible entries. The returned count
+        is the number of entries with positive weight -- replicates, not constructs. It must
+        never be derived from ``mask.sum()``: twelve weights of 1/12 sum to 0.99999988 in
+        float32 and ``int()`` of that is 0. A caller that needs a construct count (the
+        accumulator's unit) counts distinct constructs itself.
         """
-        latent = self.latent(representation)
-        if mask.sum() == 0:
-            return differentiable_zero(latent), 0
-        scale = self.assay_scale(assay_indices)
+        require(torch.isfinite(mask).all() and (mask >= 0).all(), "Invalid replicate weight")
+        active = mask > 0
+        # Exclude ineligible rows before the projection as well as the likelihood.
+        # Backpropagating a zero weight through a NaN input still poisons weight gradients.
+        latent = self.latent(representation[active])
+        if not bool(active.any()):
+            return latent.sum(), 0
+        precision = torch.promote_types(torch.float32, torch.promote_types(lower.dtype, upper.dtype))
+        log_scale = self.log_scale.index_select(0, assay_indices[active])
+        scale = log_scale.to(torch.promote_types(log_scale.dtype, precision)).exp()
         if reported is not None:
             extra = torch.as_tensor(reported, dtype=scale.dtype, device=scale.device)
+            extra = extra.expand_as(mask)[active]
             extra = torch.where(torch.isfinite(extra) & (extra > 0), extra,
                                 torch.zeros_like(extra))
-            scale = torch.sqrt(scale ** 2 + extra ** 2)
+            scale = torch.hypot(scale, extra)
         log_probability = interval_log_probability(
-            latent, scale, lower, upper, finite_lower=finite_lower, finite_upper=finite_upper)
-        per_row = -log_probability * mask
-        return per_row.sum() / torch.clamp(mask.sum(), min=1.0), int(mask.sum())
+            latent, scale, lower[active], upper[active],
+            finite_lower=finite_lower[active], finite_upper=finite_upper[active])
+        weights = mask[active].to(log_probability.dtype)
+        return -(log_probability * weights).sum() / weights.sum(), int(active.sum())
 
     def enrichment_loss(self, representation, left_rows, right_rows, mask):
         """Within-study pairwise ordering: ``softplus(-(f(left) - f(right)))``.

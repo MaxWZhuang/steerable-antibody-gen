@@ -157,3 +157,22 @@ def test_the_draw_accounting_keeps_three_numbers_apart():
     assert "never pooled into one" in block["distinction"]
     with pytest.raises(ValueError, match="Unknown draw mode"):
         decoding.draw_accounting(draws=1, forward_calls=1, seconds=1.0, mode="invented")
+
+
+def test_a_decoder_returning_a_different_site_cannot_publish_a_draw(monkeypatch):
+    from types import SimpleNamespace
+    import torch
+    from smallAntibodyGen.experiments import her2_routes_generate as generate
+    from smallAntibodyGen.tests.test_her2_routes_dplm_services import fake_scaffold
+
+    scaffold = fake_scaffold()
+    services = SimpleNamespace(scaffold=lambda: scaffold, device="cpu",
+                               config={"her2": {"wild_type_core": scaffold.heavy[98:108]}})
+    requested = (("H", 98),)
+    def misplaced(*args):
+        return [[("H", 99)]], torch.zeros(1, 1, 20).log_softmax(-1), 1
+
+    monkeypatch.setattr(generate, "_masked_step", misplaced)
+    with pytest.raises(ValueError, match="Decoded positions must match"):
+        generate.fill_batch(services, "ablang2_masked_editor", None, draws=1, sites=requested,
+                            condition=None, strategy=decoding.ORDER_DECLARED, seed=3)
