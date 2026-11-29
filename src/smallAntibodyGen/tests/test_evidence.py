@@ -9,7 +9,10 @@ The two properties worth protecting are:
 """
 from __future__ import annotations
 
+import dataclasses
+import json
 import math
+import types
 
 import pytest
 import torch
@@ -306,3 +309,237 @@ def test_content_seed_is_stable_and_content_dependent(project_root):
     assert scorer.content_seed("r0", "ARDY") == scorer.content_seed("r0", "ARDY")
     assert scorer.content_seed("r0", "ARDY") != scorer.content_seed("r0", "ARDW")
     assert scorer.content_seed("r0", "ARDY") != scorer.content_seed("r1", "ARDY")
+
+
+# ------------------------------------- score_candidates.py: output safety and demotion report
+
+ROLE_FLAGS = ("--candidates", "--checkpoint", "--data-path")
+
+
+@pytest.mark.parametrize("role", ROLE_FLAGS)
+def test_scorer_refuses_an_output_that_is_one_of_its_inputs_before_loading(
+    project_root, tmp_path, role
+):
+    """The files hold junk, so a run that got past the guard would die loading them instead."""
+    scorer = _load_scorer(project_root)
+    files = {flag: tmp_path / (flag.lstrip("-") + ".bin") for flag in ROLE_FLAGS}
+    for flag, path in files.items():
+        path.write_bytes(f"not a real {flag}".encode())
+    before = {path: path.read_bytes() for path in files.values()}
+
+    with pytest.raises(SystemExit) as excinfo:
+        scorer.main([
+            *(arg for flag in ROLE_FLAGS for arg in (flag, str(files[flag]))),
+            "--w-match", "1.0", "--w-evidence", "1.0", "--output", str(files[role]),
+        ])
+
+    assert f"--output {files[role]}" in str(excinfo.value)
+    assert f"same file as {role}" in str(excinfo.value)
+    assert {path: path.read_bytes() for path in files.values()} == before
+
+
+# (record_id, generated_hcdr3, compatibility_score); scored with k = 1
+CANDIDATES = (
+    ("rA", "AA", 0.2), ("rA", "AAAA", 0.9),
+    ("rB", "  aaaa ", 0.9), ("rB", "AA", 0.2),     # rA reversed; the candidate text is unnormalized
+    ("rC", "AA", 0.5), ("rC", "AAAA", None),       # one null compatibility: the whole record is unavailable
+    ("rD", "AA", 0.5),                             # a single candidate: n <= k
+)
+
+
+def _real_scoring_setup(project_root, tmp_path, heavy_seq, heavy_cdr3):
+    """A REAL checkpoint, corpus and candidate file; no loader is mocked.
+
+    Zeroing the bias-free, tied lm_head makes every canonical residue equally likely at every
+    step, so E-hat = -L ln 20 for any candidate under any unmasking order."""
+    scorer = _load_scorer(project_root)
+    import mlm_train  # importable once the scorer has put scripts/ on sys.path
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    cfg = mlm_train.TrainConfig(
+        data_path="unused", training_stage="antigen_hcdr3_infill_refine", init_checkpoint="parent.pt",
+        max_length=192, d_model=16, n_heads=2, n_layers=1, d_ff=32, dropout=0.0,
+    )
+    model = mlm_train.build_model(mlm_train.build_tokenizer(), cfg, torch.device("cpu"))
+    with torch.no_grad():
+        model.lm_head.weight.zero_()
+    checkpoint = inputs / "checkpoint.pt"
+    torch.save({"train_config": dataclasses.asdict(cfg), "model_state_dict": model.state_dict()}, checkpoint)
+
+    start = heavy_seq.index(heavy_cdr3)
+    shared = {
+        "sequence": heavy_seq, "sequence_heavy": heavy_seq, "locus": "IGH", "heavy_locus": "IGH",
+        "chain_group": "heavy", "split": "val", "length": len(heavy_seq), "cdr3_aa": heavy_cdr3,
+        "cdr3_start_aa": start, "cdr3_end_aa": start + len(heavy_cdr3), "sequence_antigen": ANTIGEN,
+        "is_strong_binder": True,
+    }
+    corpus = inputs / "corpus.jsonl"
+    corpus.write_text(
+        "".join(json.dumps({**shared, "record_id": rid}) + "\n" for rid in ("rA", "rB", "rC", "rD")),
+        encoding="utf-8",
+    )
+    candidates = inputs / "candidates.jsonl"
+    candidates.write_text(
+        "".join(json.dumps({"record_id": rid, "generated_hcdr3": hcdr3, "compatibility_score": score}) + "\n"
+                for rid, hcdr3, score in CANDIDATES),
+        encoding="utf-8",
+    )
+
+    output = tmp_path / "out" / "scored.jsonl"
+    output.parent.mkdir()
+    output.write_bytes(b"previous unrelated output")
+    legacy = output.with_name(output.name + ".tmp")
+    legacy.write_bytes(b"legacy sentinel")
+    argv = [
+        "--candidates", str(candidates), "--checkpoint", str(checkpoint), "--data-path", str(corpus),
+        "--split", "val", "--num-orders", "2", "--w-match", "1.0", "--w-evidence", "0.5",
+        "--report-demotion", "1", "--device", "cpu", "--output", str(output),
+    ]
+    return types.SimpleNamespace(
+        scorer=scorer, argv=argv, output=output, legacy=legacy, inputs=[candidates, checkpoint, corpus]
+    )
+
+
+def test_scorer_end_to_end_reports_demotion_per_ranking_on_a_real_checkpoint(
+    project_root, tmp_path, heavy_seq, heavy_cdr3, capsys
+):
+    setup = _real_scoring_setup(project_root, tmp_path, heavy_seq, heavy_cdr3)
+    before = {path: path.read_bytes() for path in setup.inputs}
+
+    setup.scorer.main(setup.argv)
+
+    rows = [json.loads(line) for line in setup.output.read_text(encoding="utf-8").splitlines()]
+    assert [(r["record_id"], r["generated_hcdr3"]) for r in rows] == [(rid, h) for rid, h, _ in CANDIDATES]
+    for row in rows:
+        normalized = row["generated_hcdr3"].strip().upper()
+        assert row["evidence_length"] == len(normalized)
+        assert row["evidence"] == pytest.approx(-len(normalized) * math.log(20), abs=1e-4)
+    # The null compatibility is preserved and marked, never replaced by a partial score.
+    unscored = rows[5]
+    assert unscored["compatibility_score"] is None and unscored["decision_score"] is None
+    assert unscored["decision_score_omitted"] == ["compatibility"]
+    assert rows[0]["decision_score"] == pytest.approx(0.2 + 0.5 * -math.log(20), abs=1e-4)
+
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+
+    def record_line(record_id):
+        return next(line for line in lines if line.startswith(f"[demotion] {record_id}: "))
+
+    def total_line(name):
+        return next(line for line in lines if line.startswith(f"[demotion] {name}: top-1 equal-record"))
+
+    assert "[score] wrote 7 rows" in out
+    # Longer candidates have the lower raw total, so the judge's pick is always demoted by it;
+    # per residue they TIE, and the stable rule keeps the earlier row, so file order decides.
+    assert record_line("rA").startswith("[demotion] rA: n=2 effective_k=1 hcdr3_length=2-4 |")
+    assert "raw_total_evidence: demotion=100.00% judge_cutoff_ties=1 cutoff_ties=1" in record_line("rA")
+    assert "per_residue_evidence: demotion=100.00% judge_cutoff_ties=1 cutoff_ties=2" in record_line("rA")
+    assert "decision_score: demotion=0.00% judge_cutoff_ties=1 cutoff_ties=1" in record_line("rA")
+    assert "raw_total_evidence: demotion=100.00%" in record_line("rB")
+    assert "per_residue_evidence: demotion=0.00% judge_cutoff_ties=1 cutoff_ties=2" in record_line("rB")
+    assert record_line("rC").count("unavailable (compatibility_score_missing)") == 3
+    assert "n=1 effective_k=1 hcdr3_length=2-2 | raw_total_evidence: demotion=0.00% " in record_line("rD")
+
+    for name, mean in (("raw_total_evidence", "66.67%"), ("per_residue_evidence", "33.33%"),
+                       ("decision_score", "0.00%")):
+        line = total_line(name)
+        assert f"mean demotion={mean}" in line
+        assert "records total=4 compared=3 unavailable=1 [compatibility_score_missing=1]" in line
+        assert "1 compared with n<=k count as 0%" in line
+    assert "depend on file order" in out and "not measured affinity" in out
+
+    assert {path: path.read_bytes() for path in setup.inputs} == before
+    assert setup.output.read_bytes() != b"previous unrelated output"
+    assert setup.legacy.read_bytes() == b"legacy sentinel"
+    assert sorted(p.name for p in setup.output.parent.iterdir()) == sorted(
+        [setup.output.name, setup.legacy.name])
+
+
+@pytest.mark.parametrize("failure", ["serialization-after-one-row", "replace"])
+def test_publication_failure_keeps_the_old_output_and_leaves_no_stage(
+    project_root, tmp_path, monkeypatch, failure
+):
+    """A filesystem step fails, so write_scored_rows is exercised alone: no checkpoint, no inference."""
+    scorer = _load_scorer(project_root)
+    inputs = {flag: tmp_path / (flag.lstrip("-") + ".bin") for flag in ROLE_FLAGS}
+    for flag, path in inputs.items():
+        path.write_bytes(f"protected {flag}".encode())
+    output = tmp_path / "out" / "scored.jsonl"
+    output.parent.mkdir()
+    output.write_bytes(b"previous unrelated output")
+    legacy = output.with_name(output.name + ".tmp")
+    legacy.write_bytes(b"legacy sentinel")
+    watched = [*inputs.values(), output, legacy]
+    before = {path: path.read_bytes() for path in watched}
+    rows = [{"record_id": "r1", "evidence": -1.0}, {"record_id": "r2", "evidence": -2.0}]
+
+    if failure == "replace":
+        def refuse(src, dst):
+            raise PermissionError("in use")
+
+        monkeypatch.setattr(scorer.os, "replace", refuse)
+        message = "in use"
+    else:
+        real, rows_seen = scorer.ev.to_json_safe, []
+
+        def fail_on_the_second_row(value):
+            if isinstance(value, dict) and "record_id" in value:
+                rows_seen.append(value)
+                if len(rows_seen) == 2:
+                    raise ValueError("cannot serialize row 2")
+            return real(value)
+
+        monkeypatch.setattr(scorer.ev, "to_json_safe", fail_on_the_second_row)
+        message = "cannot serialize row 2"
+
+    with pytest.raises(Exception, match=message):
+        scorer.write_scored_rows(rows, output, inputs)
+
+    assert {path: path.read_bytes() for path in watched} == before
+    assert sorted(p.name for p in output.parent.iterdir()) == sorted([output.name, legacy.name])
+
+
+def test_demotion_report_compares_all_three_rankings_over_the_same_records(project_root):
+    """One bad value in a record removes it from raw, E/L and decision_score alike.
+
+    r1 demotes the judge's pick under all three rankings. r2 would demote it under none of
+    raw/E/L, and has a non-finite decision score. Validated per ranking, raw and E/L would
+    average 50% over 2 records and decision_score 100% over 1, so the three means would differ
+    only because they covered different records."""
+    scorer = _load_scorer(project_root)
+
+    def record(record_id, evidence, length, decision):
+        return [
+            {"record_id": record_id, "compatibility_score": judge, "evidence": e,
+             "evidence_length": length, "decision_score": d}
+            for judge, e, d in zip((0.9, 0.1), evidence, decision)
+        ]
+
+    r1 = record("r1", (-10.0, -1.0), 2, (-2.0, 1.0))
+    r2 = record("r2", (-1.0, -10.0), 2, (float("nan"), 0.0))
+    lines = scorer.demotion_report(r1 + r2, 1)
+    report = "\n".join(lines)
+
+    totals = [line for line in lines if "equal-record mean" in line]
+    assert len(totals) == 3
+    for line in totals:
+        assert ("mean demotion=100.00% (records total=2 compared=1 unavailable=1 "
+                "[decision_score_nonfinite=1]; 0 compared with n<=k count as 0%)") in line
+    assert report.count("unavailable (decision_score_nonfinite)") == 3
+    assert "[demotion] r1: n=2 effective_k=1 hcdr3_length=2-2 | raw_total_evidence: demotion=100.00%" in report
+
+    # Any other unusable required value gives every ranking the same unavailable record.
+    for length, evidence, reason in (
+        (None, (-1.0, -10.0), "evidence_length_missing"),
+        (0, (-1.0, -10.0), "evidence_length_not_positive"),
+        (2, (float("nan"), -10.0), "evidence_nonfinite"),
+        (2, ("x", -10.0), "evidence_nonnumeric"),
+    ):
+        report = "\n".join(scorer.demotion_report(r1 + record("r2", evidence, length, (0.0, 1.0)), 1))
+        assert report.count(f"unavailable ({reason})") == 3
+        assert report.count(f"compared=1 unavailable=1 [{reason}=1]") == 3
+
+    with pytest.raises(ValueError, match="k must be > 0"):
+        scorer.demotion_report(r1, 0)

@@ -3,12 +3,15 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import io
 import json
 import math
+import numbers
 import os
 import re
 import statistics
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
@@ -35,17 +38,8 @@ AA_ONLY = re.compile(r"[^A-Z]")
 BOOLEAN_TRUE = {"1", "TRUE", "T", "YES", "Y"}
 BOOLEAN_FALSE = {"0", "FALSE", "F", "NO", "N"}
 
-# Kd may be stored in molar (e.g. 1e-9) or already in nanomolar (e.g. 1.0). A real
-# antibody Kd in molar is always well below 1 mM, so any value at or above this
-# boundary must already be expressed in nanomolar. Defined once because three sites
-# disambiguate on it -- infer_is_strong_binder (per row, `>=`), guess_kd_unit_label
-# (per dataset median, `<`) and the units sanity guard (per dataset median, `>`).
-# They deliberately differ in operator, not in boundary: the label previously used
-# 1e-6 while the classifier used 1e-3, so a median of 1e-5 was reported
-# "nanomolar?" while every row in it was scored as molar.
-# Re-exported from the shared decision-tree module so producer and reader read
-# the same constant. Kept as a module-level name because several diagnostics
-# below reference it.
+# Historical inference only: magnitude does not establish physical units. New
+# numeric KD rows require a declaration unless legacy inference is requested.
 KD_MOLAR_NANOMOLAR_BOUNDARY = affinity_rules.KD_MOLAR_NANOMOLAR_BOUNDARY
 
 
@@ -135,6 +129,14 @@ def normalize_bool(value: object) -> Optional[bool]:
         return None
     if isinstance(value, bool):
         return value
+    if isinstance(value, numbers.Real):
+        # Real numeric 0 / 1 (numpy ints and floats included) are booleans; NaN, inf and
+        # anything else out of domain stay unknown rather than falling through to text.
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        return None
     text = str(value).strip().upper()
     if text in BOOLEAN_TRUE:
         return True
@@ -781,6 +783,8 @@ def infer_is_strong_binder(
     affinity_type: str,
     affinity_raw: object,
     processed_measurement: object,
+    *,
+    normalized_kd_molar: float | None = None,
 ) -> bool:
     """
     Return the conservative strong-binder flag used for the first
@@ -810,16 +814,78 @@ def infer_is_strong_binder(
         marker=marker,
         measurement=safe_float(processed_measurement),
         binder_label=parse_binder_label(affinity_type, processed_measurement),
+        normalized_kd_molar=normalized_kd_molar,
     )
+
+
+def load_kd_units(path: Path | None) -> dict[str, str]:
+    """Read explicit dataset declarations; never derive a mapping from values."""
+    if path is None:
+        return {}
+
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise affinity_rules.AffinityValidationError(f"duplicate KD unit mapping for {key!r}")
+            result[key] = value
+        return result
+
+    mapping = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_pairs)
+    if not isinstance(mapping, dict):
+        raise affinity_rules.AffinityValidationError("KD units JSON must be a dataset-to-unit object")
+    validated = {}
+    for dataset, unit in mapping.items():
+        if not isinstance(dataset, str) or not dataset.strip() or dataset != dataset.strip():
+            raise affinity_rules.AffinityValidationError(f"invalid dataset key in KD units JSON: {dataset!r}")
+        validated[dataset] = affinity_rules.normalize_kd_unit(unit)
+    return validated
+
+
+def resolve_kd_metadata(row: Dict[str, object], measurement: float | None,
+                        args: argparse.Namespace) -> dict[str, str]:
+    """Resolve units of processed KD, recording declarations or legacy inference."""
+    if affinity_rules.normalize_affinity_type(row.get("affinity_type")) != "kd":
+        return {}
+    declaration = row.get("kd_unit")
+    absent = (declaration is None or declaration is pd.NA
+              or isinstance(declaration, float) and math.isnan(declaration))
+    row_unit = None if absent else affinity_rules.normalize_kd_unit(declaration)
+    # Missing measurements stay unlabelled. An explicit row declaration must
+    # not turn a malformed marked row into legacy data.
+    if measurement is None and row_unit is None:
+        return {}
+    dataset = clean_text(row.get("dataset"))
+    mapped_unit = getattr(args, "kd_units_by_dataset", {}).get(dataset)
+    if row_unit is not None and mapped_unit is not None and row_unit != mapped_unit:
+        raise affinity_rules.AffinityValidationError(
+            f"dataset {dataset!r}: row KD unit {row_unit!r} conflicts with mapping {mapped_unit!r}"
+        )
+    if row_unit is not None:
+        unit, policy = row_unit, "explicit-row-v1"
+    elif mapped_unit is not None:
+        unit, policy = mapped_unit, "explicit-dataset-v1"
+    elif getattr(args, "legacy_kd_unit_heuristic", False):
+        unit = "nM" if measurement >= KD_MOLAR_NANOMOLAR_BOUNDARY else "M"
+        policy = "legacy-magnitude-v1"
+    else:
+        raise affinity_rules.AffinityValidationError(
+            f"dataset {dataset!r}: numeric KD has no declared processed-measurement unit; "
+            "provide kd_unit or --kd-units-json, or explicitly request --legacy-kd-unit-heuristic"
+        )
+    metadata = {"kd_unit": unit, "kd_unit_policy": policy}
+    affinity_rules.kd_molar_from_record({
+        "affinity_type": "kd", "processed_measurement_float": measurement, **metadata,
+    })
+    return metadata
+
 
 def guess_kd_unit_label(median_kd: float) -> str:
     """
-    Label a dataset's KD units from its median, for the units sanity report.
+    Describe the legacy median heuristic, not evidence of physical units.
 
-    Shares `KD_MOLAR_NANOMOLAR_BOUNDARY` with `infer_is_strong_binder` so the label
-    and the classifier cannot disagree about where molar ends and nanomolar begins.
-    The label is still only a per-dataset summary: it describes the median, so
-    individual rows on the far side of the boundary are classified the other way.
+    Retained for historical diagnostics and callers of the field-only inference
+    helper. It describes a guess about the median, never a unit validation rule.
 
     Args:
         median_kd:
@@ -919,12 +985,6 @@ def build_processed_record(
     processed_measurement_raw = clean_text(row.get("processed_measurement"))
     processed_measurement_float = safe_float(row.get("processed_measurement"))
     binder_label = parse_binder_label(affinity_type, row.get("processed_measurement"))
-    is_strong_binder = infer_is_strong_binder(
-        affinity_type=affinity_type,
-        affinity_raw=affinity_raw,
-        processed_measurement=row.get("processed_measurement"),
-    )
-
     keep, reason = keep_record(
         heavy_variable_aa=heavy["heavy_variable_aa"],
         light_variable_aa=light["light_variable_aa"],
@@ -934,6 +994,19 @@ def build_processed_record(
     )
     if not keep:
         return None, reason
+
+    kd_metadata = resolve_kd_metadata(row, processed_measurement_float, args)
+    kd_molar = affinity_rules.kd_molar_from_record({
+        "affinity_type": affinity_type,
+        "processed_measurement_float": processed_measurement_float,
+        **kd_metadata,
+    })
+    is_strong_binder = infer_is_strong_binder(
+        affinity_type=affinity_type,
+        affinity_raw=affinity_raw,
+        processed_measurement=row.get("processed_measurement"),
+        normalized_kd_molar=kd_molar,
+    )
 
     target_fields = extract_target_fields(metadata)
     # Legacy/audit only. Kept so a corpus can be compared against one written
@@ -989,6 +1062,7 @@ def build_processed_record(
         "processed_measurement_float": processed_measurement_float,
         "binder_label": binder_label,
         "is_strong_binder": is_strong_binder,
+        **kd_metadata,
         "cdr1_aa_heavy": heavy["cdr1_aa_heavy"],
         "cdr2_aa_heavy": heavy["cdr2_aa_heavy"],
         "cdr3_aa": heavy["cdr3_aa_heavy"],
@@ -1009,47 +1083,118 @@ def build_processed_record(
     }, "kept"
 
 
+def refuse_protected_alias(path: Path, protected: Sequence[Path]) -> None:
+    """
+    Refuse an output path that is one of the files this run reads.
+
+    Two spellings are compared: the resolved paths (``..``/symlinks/case
+    followed) and, when both exist, ``samefile``, which also catches a hard link
+    under another name. Kept local rather than imported from ``hcdr3_infill`` so
+    data preparation does not pull in torch. A source that does not exist cannot
+    be overwritten and is only compared by resolved path.
+
+    Raises:
+        ValueError: Naming the aliased input.
+    """
+    for source in protected:
+        if path.resolve() == source.resolve() or (
+            path.exists() and source.exists() and path.samefile(source)
+        ):
+            raise ValueError(
+                f"refusing to write --output {path}: it is the same file as input "
+                f"{source}, which this run reads. Writing the corpus there would destroy it."
+            )
+
+
 class JsonlGzWriter:
     """
-    Minimal gzip JSONL writer matching the repository's existing preprocessing
-    pattern, with a staged commit.
+    Minimal JSONL writer matching the repository's existing preprocessing
+    pattern, with a staged commit. Output is gzip when the final path ends in
+    `.gz`, plain UTF-8 text otherwise (the readers pick the same way by suffix).
 
-    Records stream to a sibling `.tmp` file; the real output path only appears
+    Records stream to an exclusively owned sibling stage file made by
+    `tempfile.mkstemp` (`<name>.<random>.tmp`); the real output path only appears
     when `commit()` is called. This is the same atomic-write discipline as the
     checkpoint saver in `scripts/mlm_train.py` (`os.replace` is atomic on POSIX
     and Windows), and it exists so that nothing downstream can ever consume a
     half-written or sanity-check-failing corpus: a run that dies mid-write, or
     that fails the `--strict-units` check in the post-write summary, leaves the
-    destination untouched rather than poisoned.
+    destination untouched rather than poisoned. The stage name is never
+    `<name>.tmp`, so a file a user left at that name is neither opened nor
+    deleted. Whoever creates the writer calls `discard()` on any failure that
+    precedes `commit()`.
 
     Args:
         path:
             Final output path. Its parent is created if needed.
+        protected:
+            Files this run reads (shards, the KD-unit JSON). The output may not
+            be any of them; checked before staging and again before the replace.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, protected: Sequence[Path] = ()) -> None:
         self.path = path
-        self.tmp_path = path.with_name(path.name + ".tmp")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.handle = gzip.open(self.tmp_path, "wt", encoding="utf-8")
+        self.protected = tuple(protected)
         self.committed = False
+        refuse_protected_alias(path, self.protected)
+        if path.is_dir():
+            raise IsADirectoryError(f"output path is a directory: {path}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, stage = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+        self.tmp_path = Path(stage)
+        try:
+            try:
+                self._raw = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            try:
+                if path.suffix == ".gz":
+                    # GzipFile does not close a file object it was handed, so
+                    # close() below closes the raw handle itself.
+                    self.handle = gzip.open(self._raw, "wt", encoding="utf-8")
+                else:
+                    self.handle = io.TextIOWrapper(self._raw, encoding="utf-8")
+            except BaseException:
+                self._raw.close()
+                raise
+        except BaseException:
+            # Only reached before any caller holds the writer, so nobody else can
+            # discard this stage. The unlink runs even if closing the raw handle raised.
+            self.tmp_path.unlink(missing_ok=True)
+            raise
 
     def write(self, record: Dict[str, object]) -> None:
         self.handle.write(json.dumps(record, default=_json_default) + "\n")
 
     def close(self) -> None:
-        self.handle.close()
+        try:
+            self.handle.close()
+        finally:
+            self._raw.close()
+
+    def discard(self) -> None:
+        """Close and delete the stage. No-op once committed; safe to call twice."""
+        if self.committed:
+            return
+        try:
+            self.close()
+        finally:
+            self.tmp_path.unlink(missing_ok=True)
 
     def commit(self) -> Path:
         """
         Promote the staged file onto the real output path.
 
         Call only once every post-write check has passed. Until then the staged
-        data has no claim on `path`.
+        data has no claim on `path`. Closing first means a failed flush raises
+        here, before anything is replaced.
 
         Returns:
             The final output path.
         """
+        self.close()
+        refuse_protected_alias(self.path, self.protected)
         os.replace(self.tmp_path, self.path)
         self.committed = True
         return self.path
@@ -1073,10 +1218,42 @@ def iter_parquet_files(input_path: Path) -> Iterator[Path]:
         yield path
 
 
+def supervision_signature(record: Dict[str, object]) -> dict[str, object]:
+    """The normalized targets of one modeling triple, excluding provenance.
+
+    Equivalent M/nM values and row/dataset declaration sources may collapse.
+    Fuzzy markers use the reader's precedence; raw numeric spelling is not a
+    target. Exact KD equality never uses rounded/floored strength scores.
+    """
+    affinity_type = affinity_rules.normalize_affinity_type(record.get("affinity_type"))
+    measurement = record.get("processed_measurement_float")
+    if affinity_type == "kd":
+        measurement = affinity_rules.kd_molar_decimal_from_record(record)
+    elif affinity_type == "bool":
+        measurement = record.get("binder_label")
+    elif affinity_type == "fuzzy":
+        measurement = (clean_text(record.get("processed_measurement_raw"))
+                       or clean_text(record.get("affinity_raw"))).lower()
+    elif measurement is None:
+        measurement = (clean_text(record.get("processed_measurement_raw"))
+                       or clean_text(record.get("affinity_raw")))
+    signature = {
+        "dataset": record.get("dataset"), "affinity_type": affinity_type,
+        "measurement": measurement, "binder_label": record.get("binder_label"),
+        "is_strong_binder": bool(record.get("is_strong_binder")),
+    }
+    for field in ("split", "canonical_target_id", "confidence", "is_nanobody", "scfv",
+                  "cdr3_aa", "cdr3_start_aa", "cdr3_end_aa",
+                  "cdr3_aa_heavy", "cdr3_start_aa_heavy", "cdr3_end_aa_heavy",
+                  "cdr3_aa_light", "cdr3_start_aa_light", "cdr3_end_aa_light"):
+        signature[field] = record.get(field)
+    return signature
+
+
 def write_record(
     record: Dict[str, object],
     writer: JsonlGzWriter,
-    seen: Dict[Tuple[str, str, str], Tuple[object, bool]],
+    seen: Dict[Tuple[str, str, str], Tuple[object, dict[str, object]]],
     stats: dict,
 ) -> bool:
     """
@@ -1091,9 +1268,8 @@ def write_record(
         writer:
             Gzip JSONL writer.
         seen:
-            Global dedupe map from the modeling triple to the kept row's
-            ``(binder_label, is_strong_binder)`` labels, used to detect
-            duplicates whose labels disagree.
+            Global map from the modeling triple to the kept record ID and
+            normalized supervision signature. Conflicts are fatal.
         stats:
             Mutable stats dictionary.
 
@@ -1105,23 +1281,21 @@ def write_record(
         str(record.get("sequence_light") or ""),
         str(record.get("sequence_antigen") or ""),
     )
-    record_labels = (record.get("binder_label"), bool(record.get("is_strong_binder")))
+    signature = supervision_signature(record)
     if dedupe_key in seen:
-        stats["duplicates_dropped"] += 1
-        # Surface (don't silently drop) duplicates whose labels disagree. The
-        # first-read row was already written, so we report the conflict instead
-        # of letting parquet read order silently decide the label.
-        if seen[dedupe_key] != record_labels:
+        kept_id, kept_signature = seen[dedupe_key]
+        if kept_signature != signature:
             stats["label_conflicts"] += 1
-            print(
-                "[warn] duplicate sequence triple with conflicting labels: "
-                f"kept={seen[dedupe_key]} dropped={record_labels} "
-                f"record_id={record.get('record_id')}"
+            raise affinity_rules.AffinityValidationError(
+                "duplicate sequence triple has conflicting supervision: "
+                f"record_id={kept_id!r} signature={kept_signature!r}; "
+                f"record_id={record.get('record_id')!r} signature={signature!r}"
             )
+        stats["duplicates_dropped"] += 1
         return False
 
-    seen[dedupe_key] = record_labels
     writer.write(record)
+    seen[dedupe_key] = (record.get("record_id"), signature)
     if record.get("cdr3_aa_heavy") and record.get("cdr3_start_aa_heavy") is None:
         stats["cdr3_span_unresolved"] += 1
 
@@ -1200,13 +1374,19 @@ def parse_args() -> argparse.Namespace:
         "--strict-units",
         action="store_true",
         help=(
-            "Escalate the KD-unit sanity check to a fatal error: a dataset whose "
-            "median measurement looks nanomolar but flags zero strong binders "
-            "raises instead of only warning (guards a mislabeled-units dataset "
-            "from silently training on zero strong binders)."
+            "Require explicit processed-KD units (the default). Kept for CLI "
+            "compatibility; incompatible with --legacy-kd-unit-heuristic."
         ),
     )
-    return parser.parse_args()
+    parser.add_argument("--kd-units-json", type=Path, default=None,
+                        help="JSON object mapping dataset names to processed-KD units M or nM.")
+    parser.add_argument("--legacy-kd-unit-heuristic", action="store_true",
+                        help="Explicitly allow historical magnitude inference for undeclared KD; "
+                             "each inferred row is labelled legacy-magnitude-v1.")
+    args = parser.parse_args()
+    if args.strict_units and args.legacy_kd_unit_heuristic:
+        parser.error("--strict-units cannot be combined with --legacy-kd-unit-heuristic")
+    return args
 
 
 def main() -> None:
@@ -1221,8 +1401,8 @@ def main() -> None:
     5. apply conservative filtering
     6. assign deterministic leakage-aware splits from the canonical target id
     7. deduplicate
-    8. write gzip JSONL
-    9. report stats
+    8. write JSONL (gzip when --output ends in .gz) to a stage file
+    9. report stats, then commit the stage over --output
 
     Step 2 is why this is two-pass. A row's component is only known once every
     row has been read, so identity cannot be resolved while streaming to the
@@ -1231,13 +1411,36 @@ def main() -> None:
     args = parse_args()
     if not (0 <= args.val_percent <= 100):
         raise ValueError("--val-percent must be in [0, 100]")
+    args.kd_units_by_dataset = load_kd_units(args.kd_units_json)
 
     parquet_files = list(iter_parquet_files(args.input))
     if not parquet_files:
         raise FileNotFoundError(f"No parquet files found under: {args.input}")
 
-    writer = JsonlGzWriter(args.output)
-    seen: Dict[Tuple[str, str, str], Tuple[object, bool]] = {}
+    protected = list(parquet_files)
+    if args.kd_units_json is not None:
+        protected.append(args.kd_units_json)
+    writer = JsonlGzWriter(args.output, protected)
+    try:
+        publish_corpus(args, parquet_files, writer)
+    except BaseException:
+        # Everything from the identity pass through the commit: the stage never
+        # outlives a failed run, and the previous output is not touched.
+        writer.discard()
+        raise
+
+
+def publish_corpus(
+    args: argparse.Namespace,
+    parquet_files: Sequence[Path],
+    writer: JsonlGzWriter,
+) -> None:
+    """
+    Identity pass, write pass, summary and commit for one open `writer`.
+
+    Raises on any failure and leaves `writer` for the caller to discard.
+    """
+    seen: Dict[Tuple[str, str, str], Tuple[object, dict[str, object]]] = {}
     stats = {
         "files_seen": 0,
         "rows_seen": 0,
@@ -1282,18 +1485,24 @@ def main() -> None:
                 print(f"[warn] skipping unreadable shard {parquet_path.name}: {exc}")
                 continue
 
-            for row_idx, row in df.iterrows():
+            for row_idx, (_, row) in enumerate(df.iterrows()):
                 stats["rows_seen"] += 1
                 try:
                     record, reason = build_processed_record(
                         row=row.to_dict(),
                         shard_name=parquet_path.name,
-                        row_idx=int(row_idx),
+                        row_idx=row_idx,
                         args=args,
                         identity_index=identity_index,
                     )
+                except affinity_rules.AffinityValidationError as exc:
+                    raise affinity_rules.AffinityValidationError(
+                        f"[affinity-validation] {parquet_path.name}:{row_idx} "
+                        f"dataset={row.get('dataset')!r}: {exc}"
+                    ) from exc
                 except Exception as exc:
                     stats["row_errors"] += 1
+                    print(f"[warn] could not process row {parquet_path.name}:{row_idx}: {exc}")
                     continue
                 if record is None:
                     stats["drop_reasons"][reason] += 1
@@ -1306,6 +1515,10 @@ def main() -> None:
                 # already processed.
                 try:
                     write_record(record, writer, seen, stats)
+                except (affinity_rules.AffinityValidationError, OSError):
+                    # An OSError here is the output failing (disk full), not a bad
+                    # row: counting it as a row error would publish a truncated corpus.
+                    raise
                 except Exception as exc:
                     stats["row_errors"] += 1
                     print(
@@ -1354,31 +1567,14 @@ def main() -> None:
     print(f"kept_by_split:       {dict(stats['kept_by_split'])}")
     print(f"kept_by_confidence:  {dict(stats['kept_by_confidence'])}")
     print(f"kept_by_affinity_type: {dict(stats['kept_by_affinity_type'])}")
-    print("kd_unit_sanity (raw processed_measurement, per dataset):")
+    print("kd_measurements (raw values; units and policies recorded per row):")
     for dataset, values in sorted(stats["kd_values_by_dataset"].items()):
         med = statistics.median(values)
         strong = stats["kd_strong_by_dataset"][dataset]
-        unit_guess = guess_kd_unit_label(med)
         print(
             f"  {dataset}: n={len(values)} median={med:.3g} "
-            f"min={min(values):.3g} max={max(values):.3g} strong={strong} [looks {unit_guess}]"
+            f"min={min(values):.3g} max={max(values):.3g} strong={strong}"
         )
-        # A median KD above ~1e-3 cannot be in molar; if such a dataset still
-        # flags zero strong binders, the molar <=1e-9 threshold is mislabeling it.
-        if med > KD_MOLAR_NANOMOLAR_BOUNDARY and strong == 0 and len(values) > 50:
-            msg = (f"dataset {dataset!r}: median KD {med:.3g} looks nanomolar but "
-                f"0 strong binders flagged — molar <=1e-9 threshold likely wrong.")
-            # Direct attribute access, not getattr-with-a-default: if --strict-units
-            # is ever dropped from parse_args again, this must fail loudly rather
-            # than silently reverting to warn-only (that exact bug shipped once).
-            if args.strict_units:
-                # Raising before writer.commit() is what makes the flag a real
-                # guard: the corpus stays staged and never reaches args.output.
-                raise ValueError(
-                    f"[kd-units] {msg} Output NOT written to {args.output}; "
-                    f"the rejected corpus is staged at {writer.tmp_path}."
-                )
-            print(f"  WARNING: {msg}")
 
     print("top_datasets:")
     for key, value in stats["kept_by_dataset"].most_common(10):
@@ -1389,6 +1585,14 @@ def main() -> None:
     print("drop_reasons:")
     for key, value in stats["drop_reasons"].most_common():
         print(f"  {key}: {value}")
+
+    if stats["records_kept"] == 0:
+        if any(stats[key] for key in ("row_errors", "file_errors", "identity_row_errors")):
+            raise affinity_rules.AffinityValidationError(
+                "No records produced; processing errors occurred. "
+                f"Output NOT written to {args.output}."
+            )
+        print("empty_output:        inputs were empty or every row was intentionally filtered")
 
     # Every post-write check above has passed, so the staged corpus may now claim
     # the real output path. Anything that raised earlier leaves args.output

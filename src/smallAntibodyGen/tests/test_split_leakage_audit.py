@@ -50,14 +50,18 @@ def _write(path: Path, records: list[dict]) -> Path:
 # --------------------------------------------------------------------------- #
 # Identity is the field the model sees
 # --------------------------------------------------------------------------- #
-def test_a_paired_identity_is_the_concatenation_of_both_chains(audit):
+def test_a_paired_identity_uses_both_chains_and_ignores_the_legacy_heavy_field(audit):
     """
     The full pair, built from the two fields `MLMCollator._encode_record`
     actually encodes -- so the audit and the training path agree on what one
     antibody IS.
     """
     record = {"sequence_heavy": "HHH", "sequence_light": "LLL", "variable_aa": "HHH"}
-    assert audit._field(record, ("sequence_heavy", "sequence_light")) == "HHHLLL"
+    key = ("sequence_heavy", "sequence_light")
+    identity = audit._field(record, key)
+    assert identity == audit._field(dict(record, variable_aa="OTHER"), key)
+    assert identity != audit._field(dict(record, sequence_heavy="AAA"), key)
+    assert identity != audit._field(dict(record, sequence_light="CCC"), key)
     assert audit._field(record, "sequence_heavy") == "HHH"
 
 
@@ -73,22 +77,25 @@ def test_a_pair_missing_either_chain_has_no_identity(audit):
                         ("sequence_heavy", "sequence_light")) is None
 
 
-def test_the_two_chains_are_not_confusable_by_concatenation(audit):
-    """
-    A boundary check: ("AB","C") and ("A","BC") are different antibodies and must
-    not hash alike. They would under a naive join, and the resulting phantom
-    overlap would be indistinguishable from real leakage.
-    """
-    left = audit._field({"sequence_heavy": "AB", "sequence_light": "C"},
-                        ("sequence_heavy", "sequence_light"))
-    right = audit._field({"sequence_heavy": "A", "sequence_light": "BC"},
-                         ("sequence_heavy", "sequence_light"))
-    assert left == right == "ABC", (
-        "documents a REAL limitation: plain concatenation cannot separate these. "
-        "It is acceptable only because chain lengths are near-constant in this "
-        "corpus and a collision would OVERSTATE overlap, never hide it. Any "
-        "future audit over variable-length components must use a delimiter."
-    )
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="Known audit defect: delimiter-free VH/VL concatenation invents exact-pair overlap",
+)
+def test_distinct_chain_boundaries_do_not_create_exact_pair_leakage(audit, tmp_path):
+    # Even a one-residue length difference can collide. One validation pair is
+    # an exact repeat; the other has a different heavy AND light chain.
+    heavy, light = "A" * 110, "C" * 100
+    known = {"sequence_heavy": heavy + "G", "sequence_light": light}
+    distinct = {"sequence_heavy": heavy, "sequence_light": "G" + light}
+    path = _write(tmp_path / "boundary.jsonl.gz", [
+        dict(known, split="train"), dict(known, split="val"), dict(distinct, split="val"),
+    ])
+    got = audit.collect(path, {"full_pair": ("sequence_heavy", "sequence_light")})
+    exact = audit.overlap(got["val"]["full_pair"], got["train"]["full_pair"])
+    assert exact["val_rows_with_field"] == 2
+    assert exact["val_rows_seen_in_train"] == 1
+    assert exact["fraction"] == 0.5
 
 
 # --------------------------------------------------------------------------- #

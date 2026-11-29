@@ -33,7 +33,8 @@ record survives a transport that is down, misconfigured or never configured at
 all. Remote sends that fail stay pending in ``watchdog_state.json`` and are
 retried on later polls; an event is marked delivered only after a transport
 returned success, so a watchdog killed mid-send re-sends rather than silently
-dropping. After ``--max-attempts`` tries an event is abandoned with its last
+dropping (and a receiver may therefore see a duplicate). The state is saved
+before the first send of a flush and again after the last. After ``--max-attempts`` tries an event is abandoned with its last
 error recorded, so one bad URL cannot grow the queue without bound.
 
 **Nothing leaves the machine unless you pass ``--webhook``.** With no transport
@@ -420,13 +421,26 @@ class Watchdog:
                           "\n".join(lines), "digest")
 
     def flush(self):
-        """Retry the outbox. Delivered means a transport said so, not that we tried."""
+        """Retry the outbox. Delivered means a transport said so, not that we tried.
+
+        The state is saved before the first send and again after the last, so a
+        process killed mid-send restarts with the event still pending and re-sends
+        it: delivery is at-least-once and a receiver may see a duplicate. Only
+        failures that were observed count toward ``--max-attempts``; an attempt
+        that was interrupted is not counted, because nobody knows how it ended.
+        An ordinary exception from a transport is a failed attempt. Nothing wider
+        is caught, so ``KeyboardInterrupt`` still stops the watchdog.
+        """
+        save_json(self.state_path, self.state)
         remaining = []
         for event in self.state["pending"]:
             event["attempts"] = event.get("attempts", 0) + 1
             errors = []
             for transport in self.transports:
-                ok, error = transport.send(event)
+                try:
+                    ok, error = transport.send(event)
+                except Exception as failure:              # noqa: BLE001 - one failed attempt
+                    ok, error = False, f"{type(failure).__name__}: {failure}"
                 if not ok:
                     errors.append(f"{type(transport).__name__}: {error}")
             if not errors:
@@ -441,11 +455,11 @@ class Watchdog:
             event["last_errors"] = errors
             remaining.append(event)
         self.state["pending"] = remaining
+        save_json(self.state_path, self.state)
 
     def tick(self, snapshot, *, force_digest=False):
         events = self.raise_events(snapshot)
         self.deliver(events, force_digest=force_digest)
-        save_json(self.state_path, self.state)
         save_json(self.heartbeat_path, {
             "schema_version": WATCHDOG_SCHEMA, "updated_at": now_iso(), "pid": os.getpid(),
             "campaign_status": snapshot.get("status"),

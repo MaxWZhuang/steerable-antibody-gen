@@ -11,6 +11,7 @@ can be trusted as evidence.
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -91,14 +92,21 @@ def test_a_structural_limit_is_still_recorded_rather_than_raised(probe):
     assert result["error"] == "StructuralLimit"
 
 
-def test_the_antigen_budget_now_covers_the_measured_corpus(probe):
+def test_the_antigen_budget_now_covers_the_measured_corpus(probe, monkeypatch):
     """
     AB-07, FIXED. This test previously asserted that 2048 was rejected.
 
     `MLMConfig` capped `antigen_max_length` at 1024 while the census measured
     antigens up to 2042 tokens, so no legal setting covered the corpus. 2048 must
-    now build, or the fix does not reach the data that motivated it.
+    now build, or the fix does not reach the data that motivated it. Keep the
+    actual token budgets, but use a small model for this ordinary CPU contract
+    test. Full-width resource qualification is an explicit opt-in below.
     """
+    monkeypatch.setattr(probe, "BASE_ARCHITECTURE", {
+        **probe.BASE_ARCHITECTURE,
+        "d_model": 16, "n_heads": 2, "n_layers": 1, "d_ff": 32,
+        "swiglu_hidden_dim": 24, "dropout": 0.0,
+    })
     result = probe.probe_once(
         max_length=2048,
         antigen_max_length=2048,
@@ -108,6 +116,27 @@ def test_the_antigen_budget_now_covers_the_measured_corpus(probe):
         tokenizer=AminoAcidTokenizer(),
     )
     assert result["ok"] is True, result.get("error_detail")
+    assert result["loss_finite"] is True
+    assert result["max_length"] == result["antigen_max_length"] == 2048
+
+
+@pytest.mark.resource_qualification
+@pytest.mark.skipif(
+    os.environ.get("SMALLANTIBODYGEN_RESOURCE_QUALIFICATION") != "1",
+    reason="set SMALLANTIBODYGEN_RESOURCE_QUALIFICATION=1 for the full-model CPU memory probe",
+)
+def test_full_model_2048_cpu_resource_qualification(probe):
+    """Full production architecture; requires a host with sufficient RAM/commit."""
+    result = probe.probe_once(
+        max_length=2048,
+        antigen_max_length=2048,
+        batch_size=1,
+        use_amp=False,
+        device=torch.device("cpu"),
+        tokenizer=AminoAcidTokenizer(),
+    )
+    assert result["ok"] is True, result.get("error_detail")
+    assert result["loss_finite"] is True
 
 
 def test_every_row_carries_the_configuration_it_measured(probe):

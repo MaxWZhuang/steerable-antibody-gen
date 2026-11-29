@@ -22,8 +22,6 @@ def load_mlm_train_module(project_root: Path):
 
 def test_parse_args_accepts_saved_yaml_config(tmp_path: Path, project_root: Path):
     mlm_train = load_mlm_train_module(project_root)
-    if mlm_train.yaml is None:
-        pytest.skip("PyYAML not installed in test environment")
     data_path = tmp_path / "tiny.jsonl.gz"
     data_path.write_text("", encoding="utf-8")
 
@@ -74,8 +72,6 @@ def test_parse_args_accepts_saved_yaml_config(tmp_path: Path, project_root: Path
 
 def test_parse_args_cli_values_override_config(tmp_path: Path, project_root: Path):
     mlm_train = load_mlm_train_module(project_root)
-    if mlm_train.yaml is None:
-        pytest.skip("PyYAML not installed in test environment")
     data_path = tmp_path / "tiny.jsonl.gz"
     data_path.write_text("", encoding="utf-8")
 
@@ -112,8 +108,6 @@ def test_parse_args_cli_values_override_config(tmp_path: Path, project_root: Pat
 
 def test_parse_args_requires_data_path_when_not_in_config(tmp_path: Path, project_root: Path):
     mlm_train = load_mlm_train_module(project_root)
-    if mlm_train.yaml is None:
-        pytest.skip("PyYAML not installed in test environment")
     config_path = tmp_path / "train.yaml"
     config_path.write_text("batch_size: 16\n", encoding="utf-8")
 
@@ -803,8 +797,6 @@ def test_parse_args_antigen_encoder_defaults_to_scratch(tmp_path: Path, project_
 
 def test_parse_args_accepts_antigen_encoder_section(tmp_path: Path, project_root: Path):
     mlm_train = load_mlm_train_module(project_root)
-    if mlm_train.yaml is None:
-        pytest.skip("PyYAML not installed in test environment")
     data_path = tmp_path / "tiny_antigen.jsonl.gz"
     data_path.write_text("", encoding="utf-8")
     init_ckpt = tmp_path / "best.pt"
@@ -843,8 +835,6 @@ def test_parse_args_accepts_antigen_encoder_section(tmp_path: Path, project_root
 
 def test_parse_args_cli_overrides_antigen_encoder_section(tmp_path: Path, project_root: Path):
     mlm_train = load_mlm_train_module(project_root)
-    if mlm_train.yaml is None:
-        pytest.skip("PyYAML not installed in test environment")
     data_path = tmp_path / "tiny_antigen.jsonl.gz"
     data_path.write_text("", encoding="utf-8")
     init_ckpt = tmp_path / "best.pt"

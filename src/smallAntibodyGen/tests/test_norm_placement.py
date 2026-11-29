@@ -14,7 +14,6 @@ different. The strict load cannot catch this; the init-compat check must.
 """
 from __future__ import annotations
 
-import dataclasses
 import importlib.util
 import sys
 from pathlib import Path
@@ -345,8 +344,6 @@ def test_norm_first_can_be_set_from_the_nested_model_section(
     tmp_path: Path, project_root: Path
 ):
     mlm_train = load_mlm_train_module(project_root)
-    if mlm_train.yaml is None:
-        pytest.skip("PyYAML not installed in test environment")
     data_path = tmp_path / "tiny.jsonl.gz"
     data_path.write_text("", encoding="utf-8")
 
@@ -361,56 +358,58 @@ def test_norm_first_can_be_set_from_the_nested_model_section(
     assert cfg.norm_first is True
 
 
+@pytest.mark.parametrize("saved_norm_first", [True, False, None], ids=["pre", "post", "legacy"])
 def test_generation_path_reconstructs_norm_first_from_the_checkpoint(
-    tmp_path: Path, project_root: Path
+    tmp_path: Path, project_root: Path, monkeypatch, saved_norm_first
 ):
-    """Train/inference parity: the infiller must rebuild the SAME norm placement.
+    """The real generation loader must reproduce saved training predictions.
 
-    `hcdr3_infill.config_from_checkpoint` starts from dataclass defaults and
-    overlays the checkpoint's saved `train_config`. If `norm_first` were not a
-    TrainConfig field, the overlay would drop it and generation would build a
-    post-LN model to hold pre-LN weights -- and for the antibody stream that
-    swap is invisible to `strict=True`.
+    Legacy checkpoints omit the field and mean post-LN. Testing only True
+    would also pass if the loader discarded the field and used today's default.
     """
     mlm_train = load_mlm_train_module(project_root)
+    script_dir = project_root.parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(script_dir))
+    spec = importlib.util.spec_from_file_location("norm_test_hcdr3_infill", script_dir / "hcdr3_infill.py")
+    infill_script = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(infill_script)
     data_path = tmp_path / "tiny.jsonl.gz"
     data_path.write_text("", encoding="utf-8")
-
-    checkpoint = {
-        "train_config": {
-            "data_path": str(data_path),
-            "training_stage": "antigen_hcdr3_infill_refine",
-            "norm_first": True,
-        }
-    }
-
-    valid_fields = {f.name for f in dataclasses.fields(mlm_train.TrainConfig)}
-    assert "norm_first" in valid_fields, "norm_first must survive the overlay filter"
-
-    merged = mlm_train._train_config_defaults()
-    merged.update(
-        {k: v for k, v in checkpoint["train_config"].items() if k in valid_fields}
+    saved = dict(
+        data_path="old-machine-data.jsonl.gz", training_stage="antigen_hcdr3_infill_refine",
+        init_checkpoint="old-machine-parent.pt",
+        d_model=16, n_heads=2, n_layers=1, d_ff=32, max_length=32,
+        dropout=0.0, norm_first=bool(saved_norm_first),
     )
-    cfg = mlm_train.TrainConfig(**merged)
-
-    assert cfg.norm_first is True
-
-    model = mlm_train.build_model(
-        mlm_train.build_tokenizer(), cfg, torch.device("cpu")
+    model = mlm_train.build_model(mlm_train.build_tokenizer(), mlm_train.TrainConfig(**saved), torch.device("cpu")).eval()
+    if saved_norm_first is None:
+        del saved["norm_first"]
+    checkpoint_path = tmp_path / "model.pt"
+    torch.save({"train_config": saved, "model_state_dict": model.state_dict()}, checkpoint_path)
+    restored, cfg = infill_script.load_dual_stream_model(
+        checkpoint_path, data_path=str(data_path), device=torch.device("cpu")
     )
-    assert isinstance(model, AntibodyAntigenCrossAttention)
-    assert all(
-        layer.norm_first is True for layer in model.antibody_encoder.encoder.layers
+    assert cfg.norm_first is bool(saved_norm_first)
+    assert cfg.data_path == str(data_path)
+    assert not restored.training
+    inputs = dict(
+        antibody_input_ids=torch.tensor([[1, 5, 6, 7, 2]]),
+        antibody_attention_mask=torch.ones(1, 5, dtype=torch.long),
+        antigen_input_ids=torch.tensor([[1, 8, 9, 2]]),
+        antigen_attention_mask=torch.ones(1, 4, dtype=torch.long),
     )
-    assert hasattr(model, "fusion_out_norm_antibody")
+    with torch.no_grad():
+        expected = model(**inputs)
+        actual = restored(**inputs)
+    for expected_logits, actual_logits in zip(expected, actual):
+        torch.testing.assert_close(actual_logits, expected_logits, rtol=0, atol=0)
 
 
 def test_cli_no_norm_first_overrides_a_config_that_enables_it(
     tmp_path: Path, project_root: Path
 ):
     mlm_train = load_mlm_train_module(project_root)
-    if mlm_train.yaml is None:
-        pytest.skip("PyYAML not installed in test environment")
     data_path = tmp_path / "tiny.jsonl.gz"
     data_path.write_text("", encoding="utf-8")
 

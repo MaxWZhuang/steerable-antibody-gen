@@ -16,9 +16,6 @@ import pytest
 from smallAntibodyGen.experiments import her2_nf_coupling as coupling
 from smallAntibodyGen.tests.her2_nf_support import SmallModel, TinyPolicy, tiny_cores
 
-sklearn = pytest.importorskip("sklearn")
-
-
 def _parity_draws(rows, *, seed=0):
     """``x3 = x1 xor x2`` over three binary positions, padded to ten.
 
@@ -93,16 +90,32 @@ def test_generated_marginals_use_logsumexp_not_a_pseudocount():
     assert block[0, 3] < -700
 
 
-def test_the_permutation_floor_removes_dependence_and_keeps_the_marginals():
-    draws = _parity_draws(4000, seed=5)
-    observed = coupling.pairwise_mutual_information(draws)
-    floor = coupling.permutation_floor(draws, seed=6, draws=10)
-    assert floor["mean"] >= 0
+def test_the_permutation_floor_removes_dependence_and_keeps_the_marginals(monkeypatch):
+    # Two perfectly dependent balanced binary sites have MI=log(2). A whole-row
+    # permutation preserves that dependence; only independent column shuffles
+    # remove it. Unequal marginals at a third site detect replacing with uniform noise.
+    dependent = np.zeros((4000, 10), dtype=np.int8)
+    dependent[2000:, :2] = 1
+    dependent[1000:, 2] = 1
+    observed = coupling.pairwise_mutual_information(dependent)
+    seen = []
+    real_mi = coupling.pairwise_mutual_information
+
+    def record_and_measure(values):
+        seen.append(values.copy())
+        return real_mi(values)
+
+    monkeypatch.setattr(coupling, "pairwise_mutual_information", record_and_measure)
+    floor = coupling.permutation_floor(dependent, seed=6, draws=10)
+    assert len(seen) == 10
+    for shuffled in seen:
+        # Sorted columns describe their empirical distributions without pinning
+        # the random draw order or the choice of permutation algorithm.
+        np.testing.assert_array_equal(np.sort(shuffled, axis=0), np.sort(dependent, axis=0))
+    assert observed["sum"] >= math.log(2)
+    assert 0 <= floor["mean"] < 0.02
+    assert floor["mean"] < observed["sum"]
     assert "not a bias correction" in floor["status"]
-    # On a dependent construction the floor sits below the observed sum.
-    dependent = draws.copy()
-    dependent[:, 3] = dependent[:, 0]
-    assert coupling.pairwise_mutual_information(dependent)["sum"] > observed["sum"]
 
 
 def test_the_score_decomposition_is_exact():
@@ -236,6 +249,7 @@ def _normalize(values):
 
 
 def test_the_interaction_classifier_runs_on_the_installed_sklearn_without_multi_class():
+    pytest.importorskip("sklearn", reason="only the fitted classifier requires this dependency")
     generator = np.random.default_rng(17)
     index = generator.integers(0, 3, size=(300, 10)).astype(np.int8)
     classes = np.where(index[:, 0] == index[:, 1], "high",

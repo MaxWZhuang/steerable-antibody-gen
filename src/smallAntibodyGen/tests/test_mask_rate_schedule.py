@@ -12,7 +12,6 @@ adversarial verifier found after the original landing.
 from __future__ import annotations
 
 import importlib.util
-import random
 import sys
 from pathlib import Path
 
@@ -149,6 +148,9 @@ def test_uniform_schedule_is_inert_in_full_span_mode(tokenizer, heavy_seq, heavy
         token_length=len(heavy_seq) + 3,
         cdr3_start_aa=start,
         cdr3_end_aa=start + len(heavy_cdr3),
+        # Without the recorded string the collator cannot confirm the span and reports
+        # no HCDR3 at all, which would leave both batches below trivially empty.
+        cdr3_aa=heavy_cdr3,
     )
     fixed = _collator(
         tokenizer, max_length=128, hcdr3_mask_mode="full_span", mask_rate_schedule="fixed"
@@ -161,6 +163,8 @@ def test_uniform_schedule_is_inert_in_full_span_mode(tokenizer, heavy_seq, heavy
     )
     batch_fixed = fixed([record])
     batch_uniform = uniform([record])
+    # Non-vacuous: the whole HCDR3 really is the target in both.
+    assert int((batch_fixed["labels"] != -100).sum()) == len(heavy_cdr3)
     assert torch.equal(batch_fixed["labels"], batch_uniform["labels"])
     assert fixed.rng.getstate() == uniform.rng.getstate()
 
@@ -275,28 +279,42 @@ def test_schedule_config_defaults_and_validation(tmp_path: Path, project_root: P
         cfg.validate()
 
 
-def test_eval_schedule_inherits_when_blank(tmp_path: Path, project_root: Path):
-    """`""` means inherit, which is what lets arms that differ in TRAIN schedule
-    still share one arm-independent eval protocol when it is set explicitly."""
-    mlm_train = _load_mlm_train(project_root)
-    data_path = tmp_path / "tiny.jsonl.gz"
-    data_path.write_text("", encoding="utf-8")
-    cfg = mlm_train.parse_args(
-        ["--data-path", str(data_path), "--mask-rate-schedule", "uniform"]
-    )
-    assert (cfg.eval_mask_rate_schedule or cfg.mask_rate_schedule) == "uniform"
+@pytest.mark.parametrize("stage", ["base", "antigen_refine", "antigen_real_label_refine"])
+@pytest.mark.parametrize("train_schedule,eval_schedule,variable", [
+    ("uniform", "", True), ("uniform", "fixed", False), ("fixed", "uniform", True),
+])
+def test_eval_schedule_reaches_the_actual_evaluation_batches(
+    tmp_path: Path, project_root: Path, tokenizer, stage, train_schedule, eval_schedule, variable,
+):
+    """Each loader branch must apply the declared evaluation corruption policy.
 
-    cfg = mlm_train.parse_args(
-        [
-            "--data-path",
-            str(data_path),
-            "--mask-rate-schedule",
-            "uniform",
-            "--eval-mask-rate-schedule",
-            "fixed",
-        ]
+    Equal-length rows give identical target counts under a fixed budget and
+    varying counts under the seeded uniform schedule. This exercises the actual
+    loader, rather than repeating its config-fallback expression in the test.
+    """
+    mlm_train = _load_mlm_train(project_root)
+    cfg = mlm_train.TrainConfig(
+        data_path=str(tmp_path / "unused.jsonl.gz"), training_stage=stage,
+        init_checkpoint="parent.pt", max_length=64, eval_batch_size=24,
+        eval_num_workers=0, hcdr3_span_probability=0, shuffle_antigen_probability=0,
+        mask_probability=.15, mask_rate_schedule=train_schedule,
+        eval_mask_rate_schedule=eval_schedule,
     )
-    assert (cfg.eval_mask_rate_schedule or cfg.mask_rate_schedule) == "fixed"
+    records = [_record(tokenizer, HEAVY_A) for _ in range(24)]
+    for record in records:
+        record.sequence_heavy = HEAVY_A
+        record.heavy_locus = "IGH"
+        record.sequence_antigen = "ACDEFGHIKLMNPQRSTVWY"
+        record.binder_label = 1
+    dataset = mlm_train.RecordSubsetDataset(records, split="val")
+    batch = next(iter(mlm_train.build_eval_loader(dataset, tokenizer, cfg, torch.device("cpu"))))
+    key = "labels" if stage == "base" else "antibody_labels"
+    counts = (batch[key] != -100).sum(dim=1).tolist()
+    assert len(counts) == 24
+    if variable:
+        assert len(set(counts)) > 1
+    else:
+        assert counts == [round(.15 * len(HEAVY_A))] * 24
 
 
 def test_report_masked_fraction_bins_negation_flag(tmp_path: Path, project_root: Path):
@@ -304,8 +322,6 @@ def test_report_masked_fraction_bins_negation_flag(tmp_path: Path, project_root:
     data_path = tmp_path / "tiny.jsonl.gz"
     data_path.write_text("", encoding="utf-8")
     config_path = tmp_path / "train.yaml"
-    if mlm_train.yaml is None:
-        pytest.skip("PyYAML not installed in test environment")
     config_path.write_text(
         f"data_path: {data_path}\nreport_masked_fraction_bins: true\n", encoding="utf-8"
     )
@@ -315,9 +331,3 @@ def test_report_masked_fraction_bins_negation_flag(tmp_path: Path, project_root:
         ["--config", str(config_path), "--no-report-masked-fraction-bins"]
     )
     assert cfg.report_masked_fraction_bins is False
-
-
-def test_unused_random_import_guard():
-    """`random` is imported for the RNG-draw counting test above; keep it used
-    so linters do not remove the import the test depends on."""
-    assert isinstance(random.Random(0).random(), float)

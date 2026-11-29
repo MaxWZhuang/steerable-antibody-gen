@@ -17,6 +17,8 @@ from pathlib import Path
 import pytest
 import torch
 
+from smallAntibodyGen.tests.test_update_budget import install_state_spy
+
 
 def load_mlm_train_module(project_root: Path):
     script_path = project_root.parents[1] / "scripts" / "mlm_train.py"
@@ -233,10 +235,11 @@ def test_incompatible_resume_preserves_sidecars_and_refuses_before_loading_state
     cfg = _cfg(mlm_train, data_path, out_dir, epochs=2, resume=True)
     cfg.learning_rate *= 2
 
-    def must_not_load_state(**kwargs):
-        pytest.fail('incompatible resume reached state loading')
-
-    monkeypatch.setattr(mlm_train, 'load_checkpoint', must_not_load_state)
+    # Spies on the calls that really mutate training state (model / optimizer /
+    # scheduler / scaler `load_state_dict`, RNG restore), not on a `load_checkpoint`
+    # wrapper that `main` no longer goes through on the resume path.
+    spy = install_state_spy(mlm_train, monkeypatch)
     with pytest.raises(mlm_train.experiment.ResumeFingerprintMismatch, match='learning_rate'):
         _run(mlm_train, cfg, [0.2])
+    assert spy.labels == [], 'an incompatible resume applied state'
     assert {p: p.read_bytes() for p in paths} == original

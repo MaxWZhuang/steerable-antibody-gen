@@ -34,7 +34,6 @@ def audit_module(project_root: Path):
 
 @pytest.fixture
 def preparer(audit_module):
-    pytest.importorskip("pyarrow")
     return audit_module.load_preparer()
 
 

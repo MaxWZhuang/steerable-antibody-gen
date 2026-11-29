@@ -780,10 +780,14 @@ class AntibodyMLM(nn.Module):
         """
         Predict whether each heavy/light combination is native or shuffled.
 
-        Native-vs-shuffled, and no more than that. Class 0 is a VH/VL pairing the
-        corpus never recorded together (`MLMCollator._build_pairing_batch` grafts
-        another batch row's light chain on); it is not a measured incompatibility,
-        and most VH/VL combinations do in fact assemble. So this head scores
+        Native-vs-shuffled, and no more than that. Class 0 is a VH/VL pairing that
+        no pairable row of the same batch carries together
+        (`MLMCollator._build_pairing_batch` grafts another batch row's light chain
+        on and rejects a donor already observed with that heavy chain in the
+        batch). Only the batch is checked, so the combination may be recorded
+        elsewhere in the corpus: class 0 does not mean "never recorded together".
+        It is not a measured incompatibility either, and most VH/VL combinations
+        do in fact assemble. So this head scores
         repertoire CO-OCCURRENCE -- germline pairing preference, donor and clonal
         structure -- and calling its output a compatibility score, as the
         surrounding `compute_pair_loss` / `compute_losses` argument names do,

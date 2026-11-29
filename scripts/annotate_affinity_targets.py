@@ -24,8 +24,8 @@ Conventions that matter
   train rows gets no quantile at all (the field stays absent) rather than a
   quantile estimated from a handful of points.
 - **Never in place.** The annotator refuses to overwrite its input; it writes a
-  NEW file whose only difference is the added ``affinity_strength_quantile``
-  field. Every other key, and the row order, is preserved byte-for-byte.
+  NEW file whose only difference is the recomputed ``affinity_strength_quantile``
+  field. Every other field value and the row order are preserved.
 
 Usage::
 
@@ -36,6 +36,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 import gzip
 import json
 import sys
@@ -100,6 +101,7 @@ def orientation_signed_score(record: Dict[str, Any]) -> float | None:
     included, because a 0/1 label carries no within-group ordering and giving it
     a quantile would fabricate one.
     """
+    kd_molar = affinity_rules.kd_molar_from_record(record)
     affinity_type = affinity_rules.normalize_affinity_type(record.get("affinity_type"))
     if affinity_rules.affinity_family_for_type(affinity_type) != "ranking_regression":
         return None
@@ -107,14 +109,9 @@ def orientation_signed_score(record: Dict[str, Any]) -> float | None:
     if value is None:
         return None
     if affinity_type in LOWER_IS_STRONGER:
-        if value <= 0:
-            return None
-        # Normalize nanomolar-encoded values to molar first, for the same reason
-        # base_affinity_strength_score does: otherwise the two encodings of one
-        # measurement land in different parts of the same group's ordering.
-        if value >= affinity_rules.KD_MOLAR_NANOMOLAR_BOUNDARY:
-            value = value * 1e-9
-        return -value
+        # Keep KD distances rather than pKD distances: nearest-neighbor mapping
+        # of held-out values is not invariant to a nonlinear transformation.
+        return -kd_molar if kd_molar is not None else None
     return value
 
 
@@ -174,18 +171,25 @@ def fit_train_cdfs(
     return lookups
 
 
-def nearest_quantile(lookup: dict[float, float], score: float) -> float:
+def nearest_quantile(
+    lookup: dict[float, float], score: float, *, sorted_values: Sequence[float] | None = None,
+) -> float:
     """
-    Quantile for a score, interpolating for values unseen in the train fit.
+    Quantile of the nearest fitted value, with weaker-value midpoint ties.
 
     Val/test rows can hold measurements no train row had. Rather than dropping
     them, place them at the quantile of the nearest fitted value; outside the
-    fitted range this clamps to 0.0/1.0, which is the honest statement that the
-    row is at or beyond an endpoint of the train distribution.
+    fitted range this uses the fitted endpoint's mid-rank. Exact-distance ties
+    choose the lower signed score, independently of training-row order.
     """
     if score in lookup:
         return lookup[score]
-    nearest = min(lookup, key=lambda value: abs(value - score))
+    ordered = sorted(lookup) if sorted_values is None else sorted_values
+    position = bisect_left(ordered, score)
+    # Only the two adjacent fitted values can be nearest. The annotation pass
+    # supplies one sorted array per fitted group, avoiding a full scan per row.
+    neighbors = ordered[max(0, position - 1):position + 1]
+    nearest = min(neighbors, key=lambda value: (abs(value - score), value))
     return lookup[nearest]
 
 
@@ -204,7 +208,15 @@ def annotate(
         )
 
     records = list(iter_jsonl(input_path))
+    # This annotation owns its derived field. Re-fitting must not retain labels
+    # from an earlier population or a group that no longer meets the minimum.
+    for record in records:
+        record.pop(QUANTILE_FIELD, None)
+    # Validate held-out rows as well as training rows before opening output.
+    # A malformed marked validation/test KD must not truncate an existing file.
+    scores = [orientation_signed_score(record) for record in records]
     lookups = fit_train_cdfs(records, min_group_size=min_group_size)
+    sorted_values = {key: sorted(lookup) for key, lookup in lookups.items()}
 
     stats = {
         "rows_total": len(records),
@@ -236,13 +248,14 @@ def annotate(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open_maybe_gzip(output_path, "wt") as handle:
-        for record in records:
-            score = orientation_signed_score(record)
-            lookup = lookups.get(group_key(record))
+        for record, score in zip(records, scores):
+            key = group_key(record)
+            lookup = lookups.get(key)
             if score is not None and lookup:
-                # Additive only: the field is appended, nothing else is touched,
-                # so stripping this key reproduces the input byte-for-byte.
-                record[QUANTILE_FIELD] = float(nearest_quantile(lookup, score))
+                # All fields except this owned derived label are preserved.
+                record[QUANTILE_FIELD] = float(nearest_quantile(
+                    lookup, score, sorted_values=sorted_values[key],
+                ))
                 stats["rows_annotated"] += 1
             handle.write(json.dumps(record) + "\n")
     return stats

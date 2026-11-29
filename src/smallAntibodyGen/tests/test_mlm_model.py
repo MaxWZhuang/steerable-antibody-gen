@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 from torch.optim import AdamW
@@ -125,6 +127,79 @@ def test_mlm_loss_is_finite(tokenizer):
     loss = model.compute_loss(logits, batch["labels"])
 
     assert torch.isfinite(loss)
+
+
+@pytest.mark.parametrize("model_type", [AntibodyMLM, AntibodyAntigenCrossAttention])
+@pytest.mark.parametrize("ignore_index", [-100, -7])
+def test_mlm_loss_and_gradient_average_only_supervised_tokens(tokenizer, model_type, ignore_index):
+    """One target in one row and two in the other distinguish token from row means.
+
+    Logits are logs of specified probabilities, so NLL and its derivative are
+    hand-computable. Ignored positions deliberately predict different classes.
+    """
+    model = model_type(_readout_config(tokenizer))
+    logits = torch.tensor([
+        [[.5, .25, .25], [.01, .98, .01], [.01, .01, .98]],
+        [[.1, .6, .3], [.2, .3, .5], [.98, .01, .01]],
+    ], dtype=torch.float64).log().requires_grad_()
+    labels = torch.tensor([[0, ignore_index, ignore_index], [1, 2, ignore_index]])
+    compute = model.compute_loss if isinstance(model, AntibodyMLM) else model.compute_mlm_loss
+    loss = compute(logits, labels, ignore_index=ignore_index)
+    assert loss.item() == pytest.approx(-(math.log(.5) + math.log(.6) + math.log(.5)) / 3)
+    loss.backward()
+    expected_gradient = torch.tensor([
+        [[-.5, .25, .25], [0., 0., 0.], [0., 0., 0.]],
+        [[.1, -.4, .3], [.2, .3, -.5], [0., 0., 0.]],
+    ], dtype=torch.float64) / 3
+    torch.testing.assert_close(logits.grad, expected_gradient, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("disabled", [None, "mlm", "compatibility", "strength", "length"])
+def test_joint_loss_values_and_gradients_follow_independent_supervision_masks(tokenizer, disabled):
+    """Every objective has its own population, denominator and explicit weight.
+
+    Missing labels are deliberately unusable, and every nonempty component has
+    a distinct value. A wrong mask, broadcast, detached head, switched weight or
+    denominator therefore cannot preserve the oracle. A zero weight must stop
+    that head's contribution to optimization while retaining its reported loss.
+    """
+    model = AntibodyAntigenCrossAttention(_readout_config(tokenizer))
+    mlm = torch.tensor([[[.5, .25, .25]], [[.01, .98, .01]], [[.1, .6, .3]]], dtype=torch.float64).log().requires_grad_()
+    compatibility = torch.tensor([[.8, .2], [.01, .99], [.25, .75]], dtype=torch.float64).log().requires_grad_()
+    strength = torch.tensor([.1, .6, .8], dtype=torch.float64, requires_grad=True)
+    length = torch.tensor([[.98, .01, .01], [.25, .5, .25], [.1, .2, .7]], dtype=torch.float64).log().requires_grad_()
+    weights = dict(mlm=.3, compatibility=1.7, strength=2.3, length=.8)
+    if disabled is not None:
+        weights[disabled] = 0.0
+    result = model.compute_losses(
+        mlm_logits=mlm, labels=torch.tensor([[0], [-100], [1]]),
+        compatibility_logits=compatibility, compatibility_labels=torch.tensor([1, -100, 0]),
+        compatibility_mask=torch.tensor([True, False, True]),
+        strength_predictions=strength, strength_targets=torch.tensor([.4, float("nan"), .2], dtype=torch.float64),
+        strength_mask=torch.tensor([True, False, True]),
+        length_logits=length, length_labels=torch.tensor([-100, 1, 0]),
+        length_mask=torch.tensor([False, True, True]),
+        **{name + "_loss_weight": weight for name, weight in weights.items()},
+    )
+    expected = dict(
+        mlm=-(math.log(.5) + math.log(.6)) / 2,
+        compatibility=-(math.log(.2) + math.log(.25)) / 2,
+        strength=(.3**2 + .6**2) / 2,
+        length=-(math.log(.5) + math.log(.1)) / 2,
+    )
+    for name, value in expected.items():
+        assert result[name + "_loss"].item() == pytest.approx(value)
+    assert result["loss"].item() == pytest.approx(sum(weights[name] * value for name, value in expected.items()))
+    result["loss"].backward()
+    expected_gradients = {
+        "mlm": [[[-.5, .25, .25]], [[0., 0., 0.]], [[.1, -.4, .3]]],
+        "compatibility": [[.8, -.8], [0., 0.], [-.75, .75]],
+        "strength": [-.6, 0., 1.2],
+        "length": [[0., 0., 0.], [.25, -.5, .25], [-.9, .2, .7]],
+    }
+    for name, tensor in dict(mlm=mlm, compatibility=compatibility, strength=strength, length=length).items():
+        expected_grad = torch.tensor(expected_gradients[name], dtype=torch.float64) * (weights[name] / 2)
+        torch.testing.assert_close(tensor.grad, expected_grad, rtol=1e-12, atol=1e-12)
 
 
 def test_mlm_backward_produces_gradients(tokenizer):

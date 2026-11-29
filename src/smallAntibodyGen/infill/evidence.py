@@ -133,6 +133,12 @@ def summarize_orders(per_order: Sequence[float]) -> OrderSummary:
     ``K == 1`` the SE and half-check are ``nan`` / ``False`` -- a single order
     cannot self-check, and reporting 0.0 there would read as "measured, no
     error".
+
+    ``half_within_2se`` compares the half difference with twice the FULL-MEAN
+    SE. For equal independent halves, the difference's SE is twice the
+    full-mean SE, so this is approximately a one-SE diagnostic (about 68%
+    under a normal approximation), not a conventional 95% consistency check.
+    It is descriptive and does not gate candidates.
     """
     values = [float(v) for v in per_order]
     k = len(values)
@@ -475,10 +481,11 @@ def boundary_tie_count(scores: Sequence[float], k: int) -> int:
     """
     Number of candidates tied at the top-``k`` cutoff score.
 
-    This is the tie-group size the deterministic sort had to split when it drew
-    the top-``k`` boundary. A large count means the reported top-``k`` is an
-    artifact of the tie-break, not of the scores. ``0`` when the cutoff is
-    degenerate (``k <= 0`` or ``k >= len``).
+    This is the size of the tie group at the cutoff score. The deterministic sort
+    splits that group only if it straddles the top-``k`` boundary; a group lying
+    wholly inside the top-``k`` is not split, so a count above 1 is not by itself a
+    split. Within a group, rank is decided by original index (input order), not by
+    the scores. ``0`` when the cutoff is degenerate (``k <= 0`` or ``k >= len``).
     """
     n = len(scores)
     if k <= 0 or k >= n:
@@ -499,14 +506,17 @@ def demotion_rate_for_record(
     top-``k``-by-evidence, at the SAME ``k`` on both sides, ties broken by
     :func:`rank_topk_stable`.
 
-    This is the measurement behind a real tension: evidence rewards TYPICALITY
-    (a candidate the model finds likely), while the compatibility judge rewards
-    predicted binding. Ranking by evidence can therefore demote exactly the
-    unusual candidates a steering method exists to find, and this number is how
-    you see that happening instead of assuming it does not.
+    This quantifies a real tension: evidence rewards TYPICALITY (a candidate the
+    model finds likely), while the compatibility judge rewards predicted binding.
+    Ranking by evidence can therefore demote the unusual candidates a steering
+    method exists to find, and this number shows how far the two rankings
+    disagree. It is disagreement between two model-derived rankings, not measured
+    affinity. With ``len(scores) <= k`` both top-``k`` sets are everything and the
+    fraction is 0 by construction.
 
-    Returns ``(demotion_fraction, judge_boundary_ties, evidence_boundary_ties)``.
-    The denominator is ``min(k, num_candidates)``.
+    Returns ``(demotion_fraction, judge_boundary_ties, evidence_boundary_ties)``,
+    the latter two being :func:`boundary_tie_count` cutoff tie-group sizes (not
+    necessarily split ones). The denominator is ``min(k, num_candidates)``.
     """
     if len(judge_scores) != len(evidence_scores):
         raise ValueError("judge_scores and evidence_scores must have equal length")

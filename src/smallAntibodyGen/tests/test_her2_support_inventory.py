@@ -11,8 +11,7 @@ from __future__ import annotations
 import json
 
 import pytest
-
-torch = pytest.importorskip("torch")
+import torch
 
 from smallAntibodyGen.experiments import her2_support_inventory as inventory  # noqa: E402
 from smallAntibodyGen.experiments import her2_support_paths as paths          # noqa: E402

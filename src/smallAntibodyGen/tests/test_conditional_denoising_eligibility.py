@@ -87,6 +87,10 @@ def _antigen_record(
     while still being a real measured strong binder. That asymmetry is the whole
     reason the policy is per-stage rather than a single predicate.
     """
+    # The CDR3 annotation must really slice the heavy chain it names: the collator
+    # now reports a span as valid only when it does (as the infiller always did).
+    cdr3 = "ARDRSTFDY"
+    cdr3_start = heavy.index(cdr3)
     record = {
         "record_id": record_id,
         "sequence": heavy,
@@ -114,9 +118,9 @@ def _antigen_record(
         "binder_label": binder_label,
         "is_nanobody": True,
         "scfv": False,
-        "cdr3_aa_heavy": "ARDRSTFDY",
-        "cdr3_start_aa_heavy": 98,
-        "cdr3_end_aa_heavy": 107,
+        "cdr3_aa_heavy": cdr3,
+        "cdr3_start_aa_heavy": cdr3_start,
+        "cdr3_end_aa_heavy": cdr3_start + len(cdr3),
         "cdr3_aa_light": None,
         "cdr3_start_aa_light": None,
         "cdr3_end_aa_light": None,
@@ -391,7 +395,12 @@ def test_base_antibody_antigen_collator_is_unchanged(
     records = []
     for i in range(4):
         record = _antigen_record(
-            f"r{i}", binder_label=1, processed_measurement=1.0, is_strong_binder=True
+            f"r{i}", binder_label=1, processed_measurement=1.0, is_strong_binder=True,
+            # Distinct ANTIBODIES too: one antibody listed against several antigens
+            # is an observed-positive collision, so `_find_antigen_donor` refuses
+            # every swap between those rows (B04). A framework-only edit keeps the
+            # HCDR3 coordinates valid.
+            heavy=HEAVY[:6] + "ACDE"[i] + HEAVY[7:],
         )
         # Distinct targets AND distinct antigen sequences: `_find_antigen_donor`
         # excludes the row's own target and its own antigen, so identical rows
@@ -536,7 +545,9 @@ def test_config_rejects_an_unknown_policy(project_root):
         cfg.validate()
 
 
-def test_policy_round_trips_through_config_json_and_checkpoint(project_root, tmp_path):
+def test_policy_round_trips_through_config_json_and_checkpoint(
+    project_root, tmp_path, cpu_only_cuda
+):
     # The policy is a TrainConfig field, so it flows into `train_config` in every
     # saved checkpoint and into the run's config JSON without further work. Two
     # policies produce different training populations from otherwise
@@ -573,7 +584,8 @@ def test_policy_round_trips_through_config_json_and_checkpoint(project_root, tmp
 def test_stage_three_config_file_sets_the_policy_explicitly(project_root):
     # The approved contract requires production sites to be explicit rather than
     # relying on the stage default.
-    yaml = pytest.importorskip("yaml")
+    import yaml
+
     config_path = project_root.parents[1] / "configs" / "refine_antigen_real_label.yaml"
     data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     assert data["conditional_denoising_eligibility"] == "binary_binders_only"
@@ -884,6 +896,11 @@ def test_base_collator_output_is_byte_identical_to_the_pre_change_collator(
         record = _antigen_record(
             f"r{i}", binder_label=(1 if i % 2 == 0 else 0), processed_measurement=1.0,
             is_strong_binder=True,
+            # Distinct antibodies: the pre-change collator swaps one antibody into
+            # its own sibling's observed positive, which the working tree now
+            # refuses (B04), so a shared antibody would make this comparison fail
+            # for a reason unrelated to the eligibility change it guards.
+            heavy=HEAVY[:6] + "ACDE"[i] + HEAVY[7:],
         )
         record["target_key"] = f"uniprot:p0000{i}"
         record["sequence_antigen"] = ANTIGEN[: len(ANTIGEN) - i] + "A" * i
@@ -1097,7 +1114,7 @@ def test_zero_eligible_tokens_across_an_epoch_fails(
 
 
 def test_preflight_raises_end_to_end_on_an_all_nonbinder_corpus(
-    project_root, tmp_path, tokenizer, write_processed_jsonl_gz, monkeypatch
+    project_root, tmp_path, tokenizer, write_processed_jsonl_gz, monkeypatch, cpu_only_cuda
 ):
     """
     Drives the real `main()`. Without this, deleting the entire preflight block

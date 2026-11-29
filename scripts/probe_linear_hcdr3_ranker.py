@@ -52,9 +52,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from smallAntibodyGen.evaluation.contrast_statistics import (
-    GroupStat, cluster_bootstrap, equal_group_by_target, primary_endpoint,
+    GroupStat, cluster_bootstrap, equal_group_by_target, group_stats, primary_endpoint,
+    verify_scores,
 )
-from smallAntibodyGen.evaluation.contrasts import concordance, load_json
+from smallAntibodyGen.evaluation.contrasts import concordance, file_sha256, load_json
 
 DEFAULT_SCORES = ROOT / "outputs" / "hcdr3_contrasts" / "scores.json.gz"
 DEFAULT_MANIFEST = ROOT / "outputs" / "hcdr3_contrasts" / "manifest.json.gz"
@@ -63,12 +64,19 @@ DEFAULT_OUTPUT = ROOT / "outputs" / "hcdr3_contrasts" / "linear_ranker.json"
 AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
 AA_INDEX = {a: i for i, a in enumerate(AMINO_ACIDS)}
 LAMBDA_GRID = (0.1, 1.0, 10.0, 100.0, 1000.0)
+#: Positions in each anchored block. A CONSTANT: the feature basis must not depend on which
+#: sequences happen to be encoded together, or a model fit on one group set cannot predict
+#: another (the longest loop in each set used to decide the width).
+POSITION_CAP = 12
 
 
 def featurise(hcdr3s):
-    """Positional residue one-hots (left- and right-anchored), composition, length."""
-    width = max(len(h) for h in hcdr3s)
-    anchor = min(width, 12)  # cap the positional block so features stay dense
+    """Positional residue one-hots (left- and right-anchored), composition, length.
+
+    The basis is fixed (``POSITION_CAP`` positions per block), so any sequence encodes to the
+    same vector whatever it is batched with. Positions a short loop lacks are zero.
+    """
+    anchor = POSITION_CAP
     n_aa = len(AMINO_ACIDS)
     rows = []
     for sequence in hcdr3s:
@@ -103,10 +111,21 @@ def ridge_predict(X, weights):
     return np.hstack([X, np.ones((len(X), 1))]) @ weights
 
 
+def load_verified_artifacts(scores_path, manifest_path):
+    """Load both artifacts and authenticate the scores against the manifest. No bypass."""
+    scores, manifest = load_json(scores_path), load_json(manifest_path)
+    verify_scores(scores, manifest)
+    return scores, manifest
+
+
 def load_population(scores_path, manifest_path):
-    """Per-target lists of (group_id, hcdr3s, oriented measurements)."""
-    scores = load_json(scores_path)
-    directions = {g["group_id"]: g.get("direction") for g in load_json(manifest_path)["groups"]}
+    """Per-target lists of (group_id, hcdr3s, oriented measurements), from verified artifacts."""
+    return population_from_documents(*load_verified_artifacts(scores_path, manifest_path))
+
+
+def population_from_documents(scores, manifest):
+    """Per-target lists of (group_id, hcdr3s, oriented measurements) from loaded documents."""
+    directions = {g["group_id"]: g.get("direction") for g in manifest["groups"]}
     by_target = {}
     for group in scores["groups"]:
         direction = directions.get(group["group_id"])
@@ -215,6 +234,29 @@ def run_arm(by_target, lam, *, folds, arm):
     return stats
 
 
+ARM_COMPARISON_KEYS = ("same_population_as_checkpoint", "groups_missing_from_arm",
+                       "targets_missing_from_arm", "checkpoint_primary_on_same_groups")
+
+
+def describe_arm(stats, native):
+    """How an arm's retained groups relate to the checkpoint's, and the fair comparison.
+
+    A target with a single group, or a fold with nothing to fit on, leaves groups an arm cannot
+    predict, and the equal-target mean then averages over a different set. The checkpoint's
+    endpoint is therefore also computed on exactly the groups the arm kept; only that number
+    (not the all-groups one) may be set beside the arm when the populations differ.
+    """
+    ids = {(s.target, s.group_id) for s in stats}
+    native_ids = {(s.target, s.group_id) for s in native}
+    matched = [s for s in native if (s.target, s.group_id) in ids]
+    return {
+        "same_population_as_checkpoint": ids == native_ids,
+        "groups_missing_from_arm": len(native_ids - ids),
+        "targets_missing_from_arm": sorted({t for t, _ in native_ids} - {t for t, _ in ids}),
+        "checkpoint_primary_on_same_groups": primary_endpoint(matched) if matched else None,
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -226,7 +268,12 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
-    by_target = load_population(args.scores, args.manifest)
+    scores, manifest = load_verified_artifacts(args.scores, args.manifest)
+    by_target = population_from_documents(scores, manifest)
+    # The checkpoint's own groups and endpoint, derived from the SAME verified artifacts under
+    # the rules hcdr3_contrast_statistics uses -- never a remembered number.
+    native = group_stats(scores, manifest)
+    native_primary = primary_endpoint(native)
     print("population: {} groups across {} targets".format(
         sum(len(v) for v in by_target.values()), len(by_target)), flush=True)
 
@@ -253,7 +300,8 @@ def main(argv=None):
             estimate = primary_endpoint(stats)
             per_target = equal_group_by_target(stats)
             report["arms"]["{}@{}".format(arm, lam)] = {
-                "primary": estimate, "by_target": per_target, "groups": len(stats)}
+                "primary": estimate, "by_target": per_target, "groups": len(stats),
+                **describe_arm(stats, native)}
             print("{:16}{:>10.1f}{:>12.4f}{:>+12.4f}   {}".format(
                 arm, lam, estimate, estimate - 0.5,
                 "  ".join("{}={:.3f}".format(t.split(":")[-1], v)
@@ -267,24 +315,49 @@ def main(argv=None):
         stats = run_arm(by_target, float(best.split("@")[1]), folds=args.folds, arm=arm)
         report["best_" + arm] = {
             "key": best,
-            "bootstrap": cluster_bootstrap(stats, n_resamples=args.n_resamples, seed=args.seed)}
+            "bootstrap": cluster_bootstrap(stats, n_resamples=args.n_resamples, seed=args.seed),
+            **{key: report["arms"][best][key] for key in ARM_COMPARISON_KEYS}}
     report["comparison"] = {
-        "checkpoint_primary_endpoint": 0.5089412572255549,
+        # Derived from the supplied, verified artifacts (field name kept for readers of old reports).
+        "checkpoint_primary_endpoint": native_primary,
+        "checkpoint_population": {"groups": len(native),
+                                  "targets": sorted({s.target for s in native}),
+                                  "scores_fold": scores["fold"]},
+        "checkpoint_source": {"scores_sha256": file_sha256(args.scores),
+                              "manifest_sha256": manifest["manifest_sha256"]},
         "note": "Each best_* is the MAXIMUM over the lambda grid, so its interval is "
-                "optimistic (winner's curse) and does not adjust for selection.",
+                "optimistic (winner's curse) and does not adjust for selection. Compare an "
+                "arm with the checkpoint only through its checkpoint_primary_on_same_groups "
+                "when same_population_as_checkpoint is false: the arms cannot predict every "
+                "group (a lone group in a target, a fold with nothing to fit on), and "
+                "equal-target means over different groups are not the same quantity.",
         "cv_meaning": "held-out BACKGROUND only. Identical HCDR3 strings cross folds, so "
                       "this is an UPPER bound inflated by sequence memorisation.",
-        "cv_seqdisjoint_meaning": "no HCDR3 string crosses a fold. On this population the "
-                                  "HCDR3-linked components are so large that the held-out "
-                                  "fold is predicted from a sliver of data, so this is a "
-                                  "LOWER bound depressed by starved fits. The true "
-                                  "novel-sequence value is not estimable here.",
+        "cv_seqdisjoint_meaning": "no HCDR3 string crosses a fold. Where HCDR3-linked "
+                                  "components are large (see sequence_components), the held-out "
+                                  "fold is predicted from a small fit set, so this tends to be a "
+                                  "LOWER bound depressed by starved fits.",
     }
+
+    def fmt(value):
+        return "n/a" if value is None else "{:.4f}".format(value)
+
     for arm in ("cv", "cv_seqdisjoint"):
-        boot = report["best_" + arm]["bootstrap"]
-        print("\nbest {} {}: {:.4f}  95% CI [{:.4f}, {:.4f}]  (max over grid -> optimistic)".format(
-            arm, report["best_" + arm]["key"], boot["estimate"], boot["low"], boot["high"]))
-    print("checkpoint primary endpoint for comparison: 0.5089   chance floor: 0.5000")
+        best = report["best_" + arm]
+        boot = best["bootstrap"]
+        print("\nbest {} {}: {}  95% CI [{}, {}]  (max over grid -> optimistic)".format(
+            arm, best["key"], fmt(boot["estimate"]), fmt(boot["low"]), fmt(boot["high"])))
+        if best["same_population_as_checkpoint"]:
+            print("  same {} groups as the checkpoint; checkpoint primary endpoint {}".format(
+                len(native), fmt(native_primary)))
+        else:
+            print("  NOT the checkpoint's population: {} of {} groups unpredicted (targets {}); "
+                  "checkpoint on the groups this arm kept: {}".format(
+                      best["groups_missing_from_arm"], len(native),
+                      best["targets_missing_from_arm"] or "all present",
+                      fmt(best["checkpoint_primary_on_same_groups"])))
+    print("checkpoint primary endpoint (all {} groups): {}   chance floor: 0.5000".format(
+        len(native), fmt(native_primary)))
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2), encoding="utf-8")

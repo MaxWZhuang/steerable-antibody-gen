@@ -1135,8 +1135,16 @@ def launch_detached(context, *, python=None, script="scripts/her2_next_flight_su
     executable = str(python or sys.executable)
     target = context.repository_root / script
     require(target.is_file(), f"{script} is not present")
-    require(lock_state(context.path(LOCK_FILE))["state"] != "held",
-            "This flight already has a live writer; inspect health before launching another.")
+    observed = lock_state(context.path(LOCK_FILE))
+    # Only a lock that is observably free authorises a launch. ``inaccessible`` (or any state this
+    # code does not know) means the question could not be answered, and an unknown state must never
+    # permit a second detached writer. Refused before the log, the launch record or the Popen.
+    require(observed["state"] in ("missing", "released"),
+            f"The campaign lock is {observed['state']!r}: "
+            + ("a live writer holds it; inspect health before launching another."
+               if observed["state"] == "held" else
+               "its state could not be observed, so a launch is not authorised. Resolve the "
+               "access problem and inspect health first."))
     log = context.path("supervisor.log")
     log.parent.mkdir(parents=True, exist_ok=True)
     command = [executable, str(target), *[str(value) for value in arguments],
@@ -1194,15 +1202,20 @@ def launch_health(context, *, minimum_updates=1):
     stages_done = sum(1 for block in stage_summary(context.run_root).values()
                       if block["status"] == "completed")
     advanced = production + calibration + stage_one
-    running = lock["state"] == "held"
+    # Three answers, not two: held (running), missing/released (not running) and anything else,
+    # including ``inaccessible`` (UNKNOWN). ``lock_state`` documents that unknown is never reported
+    # as "the owner is gone". Progress is counted from the journals whatever the lock says.
+    unknown = lock["state"] not in ("held", "missing", "released")
+    running = None if unknown else lock["state"] == "held"
     return {"schema_version": CAMPAIGN_SCHEMA, "record_kind": "launch_health",
             "launch_record": record, "lock": lock, "heartbeat": heartbeat,
             "journalled_updates_total": advanced,
             "work": {"production_updates": production, "calibration_updates": calibration,
                      "stage_one_epochs": stage_one, "stages_completed": stages_done},
-            "worker_running": bool(running),
+            "worker_running": running,
             "progress_observed": bool(advanced >= int(minimum_updates) or stages_done > 0),
-            "health": ("running_with_progress"
+            "health": ("unknown_lock_state" if unknown
+                       else "running_with_progress"
                        if running and (advanced >= int(minimum_updates) or stages_done > 0)
                        else "running_without_progress_yet" if running
                        else "not_running"),

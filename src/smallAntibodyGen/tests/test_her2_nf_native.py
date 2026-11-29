@@ -129,14 +129,14 @@ def test_both_historical_kernels_reproduce_their_losses_and_monitor_vectors(serv
     for name, arm in block["arms"].items():
         assert arm["available"], name
         assert arm["passed"], (name, arm["rows"][:3])
-        assert arm["updates"] >= 1
+        assert arm["updates"] == block["updates"] == len(arm["rows"])
         # The saved artefacts, not re-derived ones.
         assert arm["sources"]["stream"] == "saved", name
         assert arm["sources"]["reference_cache"] == "saved", name
         if arm["preservation"] == "fkl":
             assert arm["sources"]["replay_bank"] == "saved", name
-        if arm["monitor_vector"] is not None:
-            assert arm["monitor_vector"]["passed"], (name, arm["monitor_vector"])
+        assert arm["monitor_vector"]["passed"], (name, arm["monitor_vector"])
+        assert arm["monitor_vector"]["rows"] == services.validation_pairs()["chosen_index"].shape[0]
     assert block["passed"] is True
     assert "not evidence of bitwise identity" in block["measurement_note"]
 

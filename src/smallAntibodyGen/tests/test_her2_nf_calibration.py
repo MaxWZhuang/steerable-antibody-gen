@@ -6,6 +6,9 @@ rescue search, and it has to be checkable without one.
 """
 from __future__ import annotations
 
+import itertools
+import math
+
 import pytest
 
 from smallAntibodyGen.experiments import her2_nf_calibration as calibration
@@ -97,6 +100,136 @@ def test_no_feasible_beta_is_an_explicit_outcome():
                                       {"beta": 0.5, "selected": None}])
     assert choice["selected_beta"] is None
     assert choice["outcome"] == "no feasible DPO beta"
+
+
+@pytest.mark.parametrize("invalid_ap", [None, float("nan"), float("inf"), -float("inf")],
+                         ids=["missing", "nan", "positive-infinity", "negative-infinity"])
+def test_lambda_selection_excludes_invalid_ap_in_any_order_without_needing_yield(invalid_ap):
+    """Smallest qualifying lambda, not highest AP, wins; yield is not this gate.
+
+    All pilots completed and have feasible tails. Lambda 3 alone has unusable AP;
+    lambda 10 must beat lambda 30 despite the latter's higher AP. Missing yields
+    cannot matter to lambda selection, which never uses them in its contract.
+    """
+    entries = calibration.ladder_entries(stage="L1", task="dpo", preservation="fkl",
+                                         lambdas=(3.0, 10.0, 30.0), betas=(0.5,))
+    for entry, ap in zip(entries, [invalid_ap, 0.86, 0.97]):
+        entry.metrics = {"macro_average_precision": ap, "tenfold_rate": 0.004,
+                         "hundredfold_rate": 0.0002}
+        if ap is None:
+            entry.metrics.pop("macro_average_precision")
+        entry.status = "completed"
+        entry.completed_updates = entry.allocated_updates
+    for ordered in itertools.permutations(entries):
+        choice = calibration.select_lambda(ordered, parent_macro_ap=0.85)
+        assert choice["selected"] == entries[1].entry_id
+        assert choice["ranked_alternatives"] == [entries[2].entry_id]
+        considered = {row["entry_id"]: row for row in choice["considered"]}
+        assert considered[entries[0].entry_id]["qualified"] is False
+        assert considered[entries[0].entry_id]["macro_average_precision_finite"] is False
+    empty = calibration.select_lambda(entries[:1], parent_macro_ap=0.85)
+    assert empty["selected"] is None and empty["outcome"]
+
+
+def _beta_record(beta, name, ap, y10, y1m):
+    return {"beta": beta, "selected": name, "macro_average_precision": ap,
+            "yield_10k": y10, "yield_1m": y1m}
+
+
+@pytest.mark.parametrize("deciding_metric,expected_name,records", [
+    ("AP", "large-beta", [
+        _beta_record(.1, "small-beta", .86, 700., 9000.),
+        _beta_record(.5, "large-beta", .90, 2., 20.)]),
+    ("Y@10k", "large-beta", [
+        _beta_record(.1, "small-beta", .8605, 0., 9000.),
+        _beta_record(.5, "large-beta", .86, 2., 20.)]),
+    ("Y@1M", "large-beta", [
+        _beta_record(.1, "small-beta", .8605, 2., 20.),
+        _beta_record(.5, "large-beta", .86, 2., 90.)]),
+    ("smaller beta", "small-beta", [
+        _beta_record(.1, "small-beta", .86, 2., 90.),
+        _beta_record(.5, "large-beta", .8605, 2., 90.)]),
+], ids=["ap-before-yields", "10k-before-million", "million-before-beta", "beta-last"])
+def test_beta_selection_uses_each_lexicographic_stage_independently_of_order(
+        deciding_metric, expected_name, records):
+    """Opposed rankings distinguish every stage; an unselected pilot is ineligible."""
+    ineligible = _beta_record(.01, None, .99, 9999., 999999.)
+    for ordered in itertools.permutations([*records, ineligible]):
+        choice = calibration.select_beta(ordered)
+        assert choice["selected_entry"] == expected_name
+        assert choice["selected_beta"] == {"small-beta": .1, "large-beta": .5}[expected_name]
+        assert choice["tie_broken_by"] == (None if deciding_metric == "AP" else deciding_metric)
+
+
+def test_beta_selection_does_not_require_yields_when_ap_is_decisive():
+    """Missing unused diagnostics cannot replace the explicitly primary metric."""
+    winner = {"beta": .5, "selected": "ap-winner", "macro_average_precision": .93}
+    loser = _beta_record(.1, "ap-loser", .86, float("nan"), float("inf"))
+    for ordered in ((winner, loser), (loser, winner)):
+        choice = calibration.select_beta(ordered)
+        assert choice["selected_entry"] == "ap-winner"
+        assert choice["selected_beta"] == .5
+        assert choice["tie_broken_by"] is None
+
+
+class _InvalidMetricSelection(AssertionError):
+    """Only a returned invalid decision or an incidental indexing/type crash."""
+
+
+def _invalid_beta_selection_failures(records, *, expected_name):
+    """Accept explicit input rejection or the required decision, not a crash.
+
+    These exceptions are observed only around the selector call. Setup failures
+    and the finite positive-control assertions do not become expected failures.
+    """
+    failures = []
+    for ordered in itertools.permutations(records):
+        try:
+            choice = calibration.select_beta(ordered)
+        except ValueError:
+            continue
+        except (IndexError, KeyError, TypeError) as error:
+            failures.append(f"{type(error).__name__}: {error}")
+            continue
+        if expected_name is None:
+            valid = choice.get("selected_beta") is None and bool(choice.get("outcome"))
+        else:
+            valid = (choice.get("selected_entry") == expected_name
+                     and choice.get("selected_beta") == .5
+                     and math.isfinite(float(choice["macro_average_precision"])))
+        if not valid:
+            failures.append(repr(choice))
+    return failures
+
+
+@pytest.mark.parametrize("metric", ["macro_average_precision", "yield_10k", "yield_1m"])
+@pytest.mark.parametrize("invalid", [None, float("nan"), float("inf"), -float("inf")],
+                         ids=["missing", "nan", "positive-infinity", "negative-infinity"])
+@pytest.mark.xfail(strict=True, raises=_InvalidMetricSelection,
+                   reason="Preserved select_beta trusts invalid AP/tie metrics, allowing a winner or an indexing/type crash")
+def test_beta_selection_rejects_or_excludes_invalid_required_metrics(metric, invalid):
+    """Invalid evidence cannot win or silently resolve an all-invalid tie.
+
+    The valid record has a legitimate zero yield; missing yield must not tie it.
+    AP is required always. The yield cases reach exactly their relevant tie
+    stage. Both input orders and an all-invalid table are checked, while an
+    independently ranked finite control must pass outside the xfail exception.
+    """
+    finite = [_beta_record(.1, "lower-ap", .83, 9., 99.),
+              _beta_record(.5, "valid", .90, 0., 0.)]
+    for ordered in itertools.permutations(finite):
+        assert calibration.select_beta(ordered)["selected_entry"] == "valid"
+    good = _beta_record(.5, "valid", .86, 0., 0.)
+    bad = _beta_record(.1, "invalid", .8605, 0., 99.)
+    if invalid is None:
+        bad.pop(metric)
+    else:
+        bad[metric] = invalid
+    another_bad = dict(bad, beta=.9, selected="also-invalid")
+    failures = _invalid_beta_selection_failures([bad, good], expected_name="valid")
+    failures += _invalid_beta_selection_failures([bad, another_bad], expected_name=None)
+    if failures:
+        raise _InvalidMetricSelection(f"{metric}: " + "; ".join(failures))
 
 
 def test_the_ledger_records_settings_the_cap_prevented_from_starting():

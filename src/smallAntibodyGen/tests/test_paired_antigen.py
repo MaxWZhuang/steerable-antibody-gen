@@ -52,6 +52,56 @@ def _arm(measurements, fn, **kw):
     )
 
 
+def _evaluate(predicted, measured, *, bootstrap=200):
+    """A tiny cohort given as (predicted differential, measured differential) vectors."""
+    measurements = [PairedMeasurement(variant=f"v{i}", measured_a=0.0, measured_b=float(m),
+                                      delta=float(m)) for i, m in enumerate(measured)]
+    return evaluate_arm(
+        arm="tiny", measurements=measurements, scores_a={f"v{i}": 0.0 for i in range(len(measured))},
+        scores_b={f"v{i}": float(p) for i, p in enumerate(predicted)}, score_semantics="synthetic",
+        permutations=50, bootstrap=bootstrap, seed=7,
+    )["agreement_primary"]
+
+
+def test_undefined_bootstrap_draws_are_disclosed_and_survivors_are_only_conditional():
+    """Three tied variants: the observed rho is -0.5, but many resamples are constant, so rho is
+    undefined for them. The surviving draws must not be passed off as the 95% interval."""
+    result = _evaluate([0, 0, 1], [0, 1, 0])
+    assert result["spearman_rho"] == pytest.approx(-0.5)
+    boot = result["bootstrap"]
+    assert boot["requested_draws"] == 200
+    assert boot["usable_draws"] + boot["undefined_draws"] == 200 and boot["undefined_draws"] > 0
+    assert boot["defined_fraction"] == pytest.approx(boot["usable_draws"] / 200)
+    assert boot["status"] == "undefined_draws" and "conditional" in boot["reason"]
+    assert result["bootstrap_ci_95"] is None
+    low, high = boot["conditional_interval"]
+    assert -1.0 <= low <= high <= -0.5 + 1e-9
+
+
+@pytest.mark.parametrize("predicted, measured, reason", [
+    ([0, 0, 0], [0, 1, 2], "predicted differential is constant"),
+    ([0, 1, 2], [1, 1, 1], "measured differential is constant"),
+    ([0, 1], [0, 1], "fewer than 3 variants"),
+])
+def test_an_undefined_observed_correlation_says_why_and_makes_no_bootstrap_draws(
+    predicted, measured, reason
+):
+    result = _evaluate(predicted, measured)
+    boot = result["bootstrap"]
+    assert result["spearman_rho"] is None and result["bootstrap_ci_95"] is None
+    assert reason in result["undefined_reason"] and reason in boot["reason"]
+    assert boot["status"] == "observed_undefined"
+    assert (boot["usable_draws"], boot["undefined_draws"], boot["conditional_interval"]) == (0, 0, None)
+
+
+def test_zero_requested_bootstrap_draws_is_reported_not_a_crash():
+    result = _evaluate([0, 1, 2, 3], [0, 1, 2, 3], bootstrap=0)
+    boot = result["bootstrap"]
+    assert result["spearman_rho"] == pytest.approx(1.0) and result["bootstrap_ci_95"] is None
+    assert boot["status"] == "no_defined_draws" and boot["requested_draws"] == 0
+    assert boot["defined_fraction"] is None and "no bootstrap draws" in boot["reason"]
+
+
 def test_constant_differential_yields_undefined_not_zero():
     """A0-style flat arm: rank correlation is undefined, and must never be emitted as 0.0."""
     result = _arm(_cohort(), lambda m: 0.0, arm="A0")
@@ -84,6 +134,11 @@ def test_perfect_agreement_recovers_rho_one():
     assert result["agreement_primary"]["sd_ratio"] == pytest.approx(1.0)
     low, high = result["agreement_primary"]["bootstrap_ci_95"]
     assert low > 0.9 and high <= 1.0
+    # Every draw defined: the usual interval, with the accounting beside it and nothing conditional.
+    boot = result["agreement_primary"]["bootstrap"]
+    assert (boot["status"], boot["requested_draws"], boot["usable_draws"], boot["undefined_draws"]) == (
+        "ok", 200, 200, 0)
+    assert boot["conditional_interval"] is None and boot["reason"] is None
 
 
 def test_target_wide_offset_alone_gives_no_agreement():

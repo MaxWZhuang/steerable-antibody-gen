@@ -21,19 +21,49 @@ CONFIG_PATH = "configs/experiments/her2_next_flight.json"
 
 
 @pytest.fixture
-def flight(tmp_path):
-    """The real shipped configuration, pointed at a scratch run root.
+def flight(tmp_path, monkeypatch, cpu_only_cuda):
+    """The shipped stage configuration with a synthetic source tree and run root.
+
+    These orchestration tests use StubServices, so the source snapshot can cover
+    a tiny import closure and a synthetic specification. The private production
+    specifications are intentionally absent from a clean checkout. Keep the real
+    snapshot and drift checks running over these fixture bytes.
+
+    Source snapshots record the host environment. Model CPU availability for
+    this synthetic flight so metadata collection cannot initialize a real GPU;
+    stage ordering and evidence checks still use the production code.
 
     The declared 20 GiB floor is for the approved output volume; a scratch
     directory on the system disk would trip the readiness gate in every test, so
     it is lowered here and exercised on its own below.
     """
     import smallAntibodyGen
-    root = paths.Path(smallAntibodyGen.__file__).resolve().parents[2]
-    context = spec.resolve_context(root, config_path=root / CONFIG_PATH,
-                                   run_root=tmp_path / "run")
-    context.config["storage"]["min_free_bytes"] = 1
-    return context
+    shipped_root = paths.Path(smallAntibodyGen.__file__).resolve().parents[2]
+    config = spec.load_config(shipped_root / CONFIG_PATH)
+    config["storage"]["min_free_bytes"] = 1
+    config["source"]["entry_points"] = ["scripts/entry.py"]
+    config["source"]["extra_files"] = ["specs/test-flight.md"]
+    config["protocol"] = "specs/test-flight.md"
+    root = tmp_path / "repository"
+    for logical, content in {
+        "scripts/entry.py": "from fixture import leaf\n",
+        "src/fixture/__init__.py": "",
+        "src/fixture/leaf.py": "VALUE = 1\n",
+        "specs/test-flight.md": "Synthetic specification for orchestration tests.\n",
+    }.items():
+        target = root / logical
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    paths.write_json(root / CONFIG_PATH, config)
+    # This miniature tree has no Git history. Only Git metadata is stubbed;
+    # source discovery, copying, hashing and verification stay real.
+    monkeypatch.setattr(spec.support, "git_state",
+                        lambda root: {"commit": "0" * 40, "dirty": True,
+                                      "dirty_entries": ["?? scripts/entry.py"]})
+    monkeypatch.setattr(spec.support, "head_blob_sha256", lambda root, logical: None)
+    monkeypatch.setattr(spec.support, "git_tracked", lambda root, logical: False)
+    return spec.resolve_context(root, config_path=root / CONFIG_PATH,
+                                run_root=tmp_path / "run")
 
 
 class StubServices:
@@ -270,6 +300,8 @@ def test_run_all_advances_through_every_stage_in_order(flight):
     # has no unresolved fields left.
     snapshot = paths.read_json(flight.path("source_snapshot.json"))
     assert len(snapshot["snapshot_sha256"]) == 64
+    assert {"scripts/entry.py", "src/fixture/leaf.py", "specs/test-flight.md",
+            CONFIG_PATH} <= set(snapshot["files"])
     assert paths.read_json(flight.path("resolved_protocol.json"))["unresolved"] == []
     # And the report and verification are on disk with every queued row present.
     report = paths.read_json(flight.path("report.json"))
@@ -437,6 +469,51 @@ def test_launch_health_separates_running_from_progress_and_from_completion(fligh
     assert "never inferred from a successful launch" in block["claim"]
 
 
+@pytest.mark.parametrize("state, running, health", [
+    ("held", True, "running_without_progress_yet"),
+    ("missing", False, "not_running"),
+    ("released", False, "not_running"),
+    ("inaccessible", None, "unknown_lock_state"),
+    ("unexpected", None, "unknown_lock_state"),
+])
+def test_an_unobservable_lock_is_unknown_not_stopped(flight, monkeypatch, state, running, health):
+    monkeypatch.setattr(campaign, "lock_state", lambda path: {"state": state})
+    block = campaign.launch_health(flight)
+    assert block["worker_running"] is running
+    assert block["health"] == health
+    # Progress is read from the journals, whatever the lock says.
+    assert block["progress_observed"] is False and block["journalled_updates_total"] == 0
+
+
+@pytest.mark.parametrize("state, launches", [
+    ("missing", True), ("released", True),
+    ("held", False), ("inaccessible", False), ("unexpected", False),
+])
+def test_launch_requires_an_observably_free_lock(flight, monkeypatch, state, launches):
+    """Only missing/released authorise a launch; held and unknown refuse before any side effect."""
+    popen_calls = []
+
+    class FakeProcess:
+        pid = 4242
+
+    def fake_popen(command, **options):
+        popen_calls.append(command)
+        return FakeProcess()
+
+    monkeypatch.setattr(campaign.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(campaign, "lock_state", lambda path: {"state": state})
+    if launches:
+        record = campaign.launch_detached(flight, script="scripts/entry.py")
+        assert record["pid"] == 4242 and len(popen_calls) == 1
+        assert flight.path("launch.json").is_file()
+    else:
+        with pytest.raises(ValueError, match=repr(state)):
+            campaign.launch_detached(flight, script="scripts/entry.py")
+        assert popen_calls == []
+        assert not flight.path("launch.json").exists()
+        assert not flight.path("supervisor.log").exists()
+
+
 def test_a_stage_record_round_trips(flight):
     campaign.write_stage_record(flight.run_root, "recover", {"status": "completed"})
     record = campaign.read_stage_record(flight.run_root, "recover")
@@ -512,3 +589,23 @@ def test_the_production_digest_tracks_the_outcome_and_not_the_clock(flight):
     campaign.write_stage_record(flight.run_root, "production",
                                 {"status": "completed", "completed": 4, "remaining": []})
     assert campaign.production_outcome_digest(flight.run_root) != partial
+
+
+@pytest.mark.parametrize("truncated", ["journal", "monitor"])
+def test_real_parity_service_cannot_authorize_reuse_of_truncated_evidence(flight, tmp_path,
+                                                                        truncated):
+    """Only continuation and stream inputs are synthetic; the reuse gate is real."""
+    from her2_nf_parity_support import make_parity_runtime, write_journal
+    parity = make_parity_runtime(tmp_path / "parity")
+    parity.runtime.probability_contract = lambda: {"passed": True}
+    parity.runtime.verify_historical_streams = lambda: {"all_match": True}
+    result = campaign.stage_preflight(flight, parity.runtime)
+    assert result["reuse_verified"] is True
+    assert result["update_kernel_parity"]["passed"] is True
+    # A matching prefix on the SECOND arm must still prevent reuse of both arms.
+    if truncated == "journal":
+        write_journal(parity.files[1].journal, parity.records[:1])
+    else:
+        paths.write_arrays(parity.files[1].monitor, {"chosen": parity.expected[:1]})
+    with pytest.raises(ValueError, match="parity"):
+        campaign.stage_preflight(flight, parity.runtime)

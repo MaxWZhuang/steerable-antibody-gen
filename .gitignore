@@ -3,6 +3,21 @@ __pycache__/
 *.pyc
 .venv/
 .env
+.env.*
+.pypirc
+.netrc
+_netrc
+*.[pP][eE][mM]
+*.[kK][eE][yY]
+*.[pP]12
+*.[pP][fF][xX]
+*.[pP][pP][kK]
+id_rsa
+id_dsa
+id_ed25519
+id_ed25519_sk
+id_ecdsa
+id_ecdsa_sk
 
 # Agent instruction files (local-only, not shared).
 # AGENTS.md holds the shared conventions Claude Code and Codex CLI both read;
@@ -16,6 +31,11 @@ AGENTS.md
 # contract, and the steering plans are for the owner, not for the public repo.
 # Do not add negations here -- see the note in specs/README or ask first.
 docs/
+/scripts/export_project_brief.py
+/scripts/export_project_brief_pdf.py
+/src/smallAntibodyGen/tests/README.md
+/src/smallAntibodyGen/tests/COVERAGE_MAP.md
+/src/smallAntibodyGen/tests/coverage/
 
 # Internal research material. INTERNAL: the narrative write-ups, the figures and
 # the published evidence under reference/, and the prose specifications, decision
@@ -32,6 +52,8 @@ specs/*
 # Logs and scratch/temp artifacts
 *.log
 logs/
+/output/
+/tmp/
 .tmp_*
 .tmp_rr_*.json
 *.tmp
@@ -64,3 +86,7 @@ wandb/
 # Local-only machine setup / personal run scripts (kept on disk, never pushed)
 pythoncore_3_9_backup.reg
 retrain_overnight.ps1
+
+# Local Claude/Codex evidence and checkouts; large pinned model bytes are artifacts.
+/.claude-codex-loop/
+pytorch_model.bin

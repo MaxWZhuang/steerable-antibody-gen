@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import importlib.util
-
 import pytest
 import torch
 
@@ -14,6 +12,47 @@ transformers = pytest.importorskip("transformers", reason="optional 'esm' extra 
 
 ESM_NAME = "facebook/esm2_t6_8M_UR50D"
 ANTIGEN = "MKTIIALSYIFCLVFADYKDDDDK"
+
+
+@pytest.fixture(autouse=True)
+def local_esm_checkpoint(tmp_path, monkeypatch):
+    """Exercise real ESM loading/forward offline, with tiny known checkpoint bytes.
+
+    Only the model-hub boundary is redirected. These unit tests establish the
+    adapter/freeze contract, not the quality of pretrained biological features.
+    """
+    from transformers import AutoModel, AutoTokenizer, EsmConfig, EsmModel, EsmTokenizer
+
+    vocab = ["<cls>", "<pad>", "<eos>", "<unk>", *"ACDEFGHIKLMNPQRSTVWY", "X", "<mask>"]
+    checkpoint_dir = tmp_path / "tiny-esm"
+    checkpoint_dir.mkdir()
+    vocab_path = checkpoint_dir / "vocab.txt"
+    vocab_path.write_text("\n".join(vocab) + "\n", encoding="utf-8")
+    tokenizer = EsmTokenizer(vocab_file=str(vocab_path))
+    tokenizer.save_pretrained(checkpoint_dir)
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(1729)
+        backbone = EsmModel(EsmConfig(
+            vocab_size=len(vocab), hidden_size=16, num_hidden_layers=1,
+            num_attention_heads=2, intermediate_size=32, max_position_embeddings=64,
+            pad_token_id=1, mask_token_id=vocab.index("<mask>"),
+            hidden_dropout_prob=.4, attention_probs_dropout_prob=.4, token_dropout=False,
+        ))
+    backbone.save_pretrained(checkpoint_dir)
+    expected_state = {name: value.clone() for name, value in backbone.state_dict().items()}
+    load_model, load_tokenizer = AutoModel.from_pretrained, AutoTokenizer.from_pretrained
+
+    def local_model(name, *args, **kwargs):
+        assert name == ESM_NAME
+        return load_model(checkpoint_dir, *args, local_files_only=True, **kwargs)
+
+    def local_tokenizer(name, *args, **kwargs):
+        assert name == ESM_NAME
+        return load_tokenizer(checkpoint_dir, *args, local_files_only=True, **kwargs)
+
+    monkeypatch.setattr(AutoModel, "from_pretrained", local_model)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", local_tokenizer)
+    return expected_state
 
 
 def _esm_config(**overrides) -> MLMConfig:
@@ -42,10 +81,7 @@ def _antigen_ids(max_length: int = 16) -> torch.Tensor:
 def _build_encoder(**overrides):
     from smallAntibodyGen.models.esm_antigen_encoder import ESMAntigenEncoder
 
-    try:
-        return ESMAntigenEncoder(_esm_config(**overrides))
-    except OSError:
-        pytest.skip("ESM weights unavailable (offline)")
+    return ESMAntigenEncoder(_esm_config(**overrides))
 
 
 def test_esm_encoder_forward_shape_and_mask():
@@ -79,11 +115,22 @@ def test_frozen_esm_trains_only_projection():
     assert all(not p.requires_grad for p in esm_params)  # backbone frozen
     assert all(p.requires_grad for p in proj_params)  # projection trainable
 
-    # Gradient reaches the projection even though the ESM forward is under no_grad.
+    # A sum after LayerNorm is nearly constant and is a poor training signal.
+    # A nonuniform target must actually update the projection while every
+    # pretrained backbone tensor remains unchanged after the optimizer step.
+    encoder.train()
+    before = {name: value.clone() for name, value in encoder.esm.state_dict().items()}
+    projection_before = encoder.projection.weight.detach().clone()
+    optimizer = torch.optim.SGD(encoder.parameters(), lr=.05)
     hidden, _ = encoder(_antigen_ids(16))
-    hidden.sum().backward()
+    hidden[..., 0].square().mean().backward()
     assert encoder.projection.weight.grad is not None
+    assert encoder.projection.weight.grad.abs().sum() > 0
     assert all(p.grad is None for p in esm_params)
+    optimizer.step()
+    assert not torch.equal(encoder.projection.weight, projection_before)
+    for name, value in encoder.esm.state_dict().items():
+        torch.testing.assert_close(value, before[name], rtol=0, atol=0)
 
 
 def test_esm_dual_stream_forward_produces_expected_shapes():
@@ -148,19 +195,16 @@ def test_frozen_backbone_is_deterministic_while_the_parent_trains():
 def test_dual_stream_train_call_keeps_the_frozen_antigen_stream_in_eval():
     """The path that actually matters: the trainer calls `model.train()` on the
     whole dual-stream model, not on the antigen encoder directly."""
-    try:
-        model = AntibodyAntigenCrossAttention(
-            _esm_config(antigen_encoder_finetune="frozen")
-        )
-    except OSError:
-        pytest.skip("ESM weights unavailable (offline)")
+    model = AntibodyAntigenCrossAttention(
+        _esm_config(antigen_encoder_finetune="frozen")
+    )
 
     model.train()
     assert model.antibody_encoder.training
     assert not model.antigen_encoder.esm.training
 
 
-def test_dual_stream_init_does_not_clobber_pretrained_esm_weights():
+def test_dual_stream_init_does_not_clobber_pretrained_esm_weights(local_esm_checkpoint):
     """The dual-stream __init__ initializes the fusion block and heads it owns.
 
     If it did that with a blanket `self.apply(...)`, the pass would recurse into
@@ -169,44 +213,11 @@ def test_dual_stream_init_does_not_clobber_pretrained_esm_weights():
     randomly-initialized one that still trains, still converges, and still reports
     plausible metrics. That is why the init list is explicit and per-module.
     """
-    from smallAntibodyGen.models.esm_antigen_encoder import ESMAntigenEncoder
-
-    config = _esm_config()
-    try:
-        standalone = ESMAntigenEncoder(config)
-        # A second independent load of the SAME encoder. Any key that differs
-        # between two loads was not read from the checkpoint at all -- it is
-        # freshly randomized by `transformers` on every construction, so it was
-        # never pretrained and "was it overwritten?" is not a meaningful
-        # question about it. Newer `transformers` builds an `EsmModel` with a
-        # pooler (`pooler.dense.{weight,bias}`) that the `esm2_t6_8M_UR50D`
-        # checkpoint does not contain, and reports it as MISSING/newly
-        # initialized. Deriving the exclusion this way rather than hard-coding
-        # "pooler" keeps the test correct as the library's module list changes.
-        reloaded = ESMAntigenEncoder(config)
-        fused = AntibodyAntigenCrossAttention(config)
-    except OSError:
-        pytest.skip("ESM weights unavailable (offline)")
-
-    reference = dict(standalone.esm.state_dict())
-    second = dict(reloaded.esm.state_dict())
+    fused = AntibodyAntigenCrossAttention(_esm_config())
+    reference = local_esm_checkpoint
     embedded = dict(fused.antigen_encoder.esm.state_dict())
     assert reference.keys() == embedded.keys()
-
-    never_pretrained = {
-        key for key, value in reference.items() if not torch.equal(value, second[key])
-    }
-    pretrained = [key for key in reference if key not in never_pretrained]
-
-    # The guard is only meaningful if the checkpoint actually supplied weights,
-    # and only honest if it still covers nearly all of them.
-    assert pretrained, "no ESM weight was loaded from the checkpoint"
-    assert len(never_pretrained) < len(reference) / 10, (
-        "most ESM weights are randomly initialized on every load; the checkpoint "
-        f"is not being read (never_pretrained={sorted(never_pretrained)})"
-    )
-
-    for key in pretrained:
+    for key in reference:
         assert torch.equal(reference[key], embedded[key]), (
             f"pretrained ESM weight overwritten: {key}"
         )

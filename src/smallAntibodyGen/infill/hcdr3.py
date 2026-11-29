@@ -4,6 +4,7 @@ import random
 from abc import ABC, abstractmethod
 from collections import Counter
 from dataclasses import dataclass
+from numbers import Integral
 from typing import Any, Sequence
 
 import torch
@@ -18,6 +19,42 @@ from smallAntibodyGen.antigen_tokenization import (
 CANONICAL_AA = "ACDEFGHIKLMNPQRSTVWY"
 
 
+def _is_plain_int(value: Any) -> bool:
+    """An ``int`` coordinate. ``bool`` is an ``int`` subclass, so it is excluded."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _checked_length(value: Any, name: str = "proposed_length") -> int:
+    """
+    A HCDR3 length that is a positive integer, as a plain ``int``.
+
+    ``Integral`` so a numpy integer (what an array of sampled lengths yields) is
+    accepted; ``bool`` is excluded because it is an ``int`` subclass that would
+    read as a length of 1. Nothing is coerced: ``int("3")`` and ``int(2.9)`` would
+    quietly turn a caller's mistake into a different design length, so a string, a
+    float (even a whole one) and ``None`` are refused with ``ValueError``.
+    """
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise ValueError(f"{name} must be an integer, got {type(value).__name__}")
+    value = int(value)
+    if value <= 0:
+        raise ValueError(f"{name} must be positive")
+    return value
+
+
+def _record_heavy_sequence(record: Any) -> str:
+    """
+    The heavy-chain sequence a record's HCDR3 coordinates index into.
+
+    The SINGLE statement of the rule, shared by ``HCDR3Span.from_record`` and
+    ``encode_masked_hcdr3_ids`` so a span is validated against exactly the string
+    the encoder will cut. Coordinates are relative to the stripped sequence.
+    """
+    return (
+        getattr(record, "sequence_heavy", None) or getattr(record, "sequence", "") or ""
+    ).strip()
+
+
 @dataclass(frozen=True)
 class HCDR3Span:
     """
@@ -30,6 +67,15 @@ class HCDR3Span:
     ``[CLS]`` followed by a chain token. The token fields are optional because
     variable-length proposal can be planned in amino-acid space first and only
     materialized into tokens when an infiller builds masked model inputs.
+
+    A span that cannot be a real loop never exists: construction raises
+    ``ValueError`` for non-integer (or ``bool``) coordinates, a negative start,
+    ``aa_end <= aa_start``, or an ``original_hcdr3`` whose length is not the span
+    width. Python slicing would otherwise accept all of those -- a negative start
+    wraps from the end of the sequence and an oversized stop clamps -- and turn
+    them into a silently wrong, possibly longer, scaffold. Agreement with a
+    particular heavy-chain sequence is checked by :meth:`validate_against`, which
+    ``from_record`` and ``encode_masked_hcdr3_ids`` both call.
     """
 
     aa_start: int
@@ -37,6 +83,51 @@ class HCDR3Span:
     original_hcdr3: str
     token_start: int | None = None
     token_end: int | None = None
+
+    def __post_init__(self) -> None:
+        self._check_fields()
+
+    def _check_fields(self) -> None:
+        """Validate everything that does not depend on a heavy-chain sequence."""
+        if not (_is_plain_int(self.aa_start) and _is_plain_int(self.aa_end)):
+            raise ValueError("HCDR3 span coordinates must be integers (bool is not accepted)")
+        if self.aa_start < 0 or self.aa_end <= self.aa_start:
+            raise ValueError(
+                "HCDR3 span must satisfy 0 <= aa_start < aa_end "
+                f"(got aa_start={self.aa_start}, aa_end={self.aa_end})"
+            )
+        if not isinstance(self.original_hcdr3, str) or len(self.original_hcdr3) != (
+            self.aa_end - self.aa_start
+        ):
+            raise ValueError("HCDR3 string is missing or inconsistent with span coordinates")
+        if (self.token_start is None) != (self.token_end is None):
+            raise ValueError("HCDR3 span token_start and token_end must be given together")
+        if self.token_start is not None and (
+            not (_is_plain_int(self.token_start) and _is_plain_int(self.token_end))
+            or self.token_start < 0
+            or self.token_end <= self.token_start
+        ):
+            raise ValueError("HCDR3 span token coordinates must satisfy 0 <= token_start < token_end")
+
+    def validate_against(self, heavy_sequence: str) -> None:
+        """
+        Raise ``ValueError`` unless this span cuts ``original_hcdr3`` out of
+        ``heavy_sequence``.
+
+        Compared case-insensitively on the stripped sequence, which is what the
+        tokenizer and the encoder see (both upper-case and strip); the producers
+        write upper-case, whitespace-free sequences with ``sequence[start:end] ==
+        cdr3``, so a real record always passes.
+        """
+        self._check_fields()
+        heavy = (heavy_sequence or "").strip()
+        if self.aa_end > len(heavy):
+            raise ValueError("HCDR3 span extends beyond the heavy-chain sequence")
+        if heavy[self.aa_start : self.aa_end].upper() != self.original_hcdr3.upper():
+            raise ValueError(
+                "HCDR3 span does not match the heavy-chain sequence: "
+                f"sequence[{self.aa_start}:{self.aa_end}] is not the recorded HCDR3"
+            )
 
     @property
     def length(self) -> int:
@@ -53,6 +144,13 @@ class HCDR3Span:
         ``ValueError`` instead of returning a partial object because infilling
         needs a precise location where residues can be removed and replaced by
         mask tokens.
+
+        Rejected: non-integer or ``bool`` coordinates, a negative start, a
+        reversed or empty span, a CDR3 string whose length is not the span
+        width, a span that runs past the record's heavy-chain sequence, and a
+        span whose slice of that sequence is not the recorded CDR3. A record
+        with no heavy-chain sequence at all is rejected too: its span cannot be
+        applied to anything.
         """
         start = getattr(record, "cdr3_start_aa_heavy", None)
         end = getattr(record, "cdr3_end_aa_heavy", None)
@@ -61,11 +159,16 @@ class HCDR3Span:
             start = getattr(record, "cdr3_start_aa", None)
             end = getattr(record, "cdr3_end_aa", None)
             cdr3 = getattr(record, "cdr3_aa", None)
-        if not isinstance(start, int) or not isinstance(end, int) or end <= start:
+        if not _is_plain_int(start) or not _is_plain_int(end) or start < 0 or end <= start:
             raise ValueError("record does not contain a valid heavy-chain HCDR3 span")
         if not isinstance(cdr3, str) or len(cdr3) != (end - start):
             raise ValueError("record HCDR3 string is missing or inconsistent with span coordinates")
-        return cls(aa_start=start, aa_end=end, original_hcdr3=cdr3)
+        span = cls(aa_start=start, aa_end=end, original_hcdr3=cdr3)
+        heavy_sequence = _record_heavy_sequence(record)
+        if not heavy_sequence:
+            raise ValueError("record has no heavy-chain sequence")
+        span.validate_against(heavy_sequence)
+        return span
 
 
 def encode_masked_hcdr3_ids(
@@ -103,18 +206,19 @@ def encode_masked_hcdr3_ids(
     Returns ``(token_ids, mask_positions, prefix, suffix)``. No ``max_length``
     check and no tensor wrapping -- the caller owns those, because the collator
     pads across a batch while the infiller checks overflow and builds device
-    tensors. Raises ``ValueError`` for a non-positive ``proposed_length``, a
-    missing heavy sequence, or a span that runs past that sequence.
+    tensors. Raises ``ValueError`` for a ``proposed_length`` that is not a
+    positive integer (``bool`` and floats are rejected), a missing heavy
+    sequence, or a span that is malformed (negative, reversed, non-integer),
+    runs past that sequence, or does not cut its own recorded HCDR3 out of it.
+    The span is re-validated here, not only at construction, because this is the
+    function that slices the scaffold: a span built by hand (or mutated after
+    construction) must not be able to reach the slice.
     """
-    if proposed_length <= 0:
-        raise ValueError("proposed_length must be positive")
-    heavy_sequence = (
-        getattr(record, "sequence_heavy", None) or getattr(record, "sequence", "") or ""
-    ).strip()
+    proposed_length = _checked_length(proposed_length)
+    heavy_sequence = _record_heavy_sequence(record)
     if not heavy_sequence:
         raise ValueError("record has no heavy-chain sequence")
-    if span.aa_end > len(heavy_sequence):
-        raise ValueError("HCDR3 span extends beyond the heavy-chain sequence")
+    span.validate_against(heavy_sequence)
 
     prefix = heavy_sequence[: span.aa_start]
     suffix = heavy_sequence[span.aa_end :]
@@ -377,14 +481,13 @@ class LearnedLengthProposal(LengthProposalStrategy):
                 antigen_input_ids=antigen_input_ids,
                 antigen_attention_mask=antigen_attention_mask,
             )
-        probs = torch.softmax(length_logits[0], dim=-1)
-
-        feasible_lengths: list[int] = []
-        feasible_probs: list[float] = []
-        # Class index i (0-based) corresponds to HCDR3 length i + 1.
-        for length in range(1, feasible_cap + 1):
-            feasible_lengths.append(length)
-            feasible_probs.append(float(probs[length - 1].item()))
+        # Restrict to the feasible support BEFORE normalizing. Class index i (0-based)
+        # is HCDR3 length i + 1, so the feasible classes are the first ``feasible_cap``.
+        # A softmax over every class first lets one infeasible class with a huge logit
+        # absorb all the probability, underflowing every feasible class to exactly 0 and
+        # rejecting a scaffold that does have feasible lengths.
+        feasible_probs = torch.softmax(length_logits[0, :feasible_cap].float(), dim=-1).tolist()
+        feasible_lengths = list(range(1, feasible_cap + 1))
 
         mass = sum(feasible_probs)
         if not feasible_lengths or mass <= 0.0:
@@ -971,6 +1074,10 @@ class FixedLengthHCDR3Infiller:
             length:
                 Number of HCDR3 residues to generate. When omitted, the known
                 record span length is used, which is fixed-length infilling.
+                Must be a positive integer (a numpy integer is fine); a string,
+                a float (even a whole one), a ``bool`` or a non-positive value
+                raises ``ValueError`` before any work starts, rather than being
+                coerced into a different design length.
             num_samples:
                 Number of independent candidates to sample.
             temperature:
@@ -987,8 +1094,13 @@ class FixedLengthHCDR3Infiller:
         """
         if num_samples <= 0:
             return []
+        # The requested length is checked as a caller's value, BEFORE any
+        # coercion and before any antigen or model work: `int("3")` or `int(2.9)`
+        # would turn a mistake into a different design length without a word.
+        if length is not None:
+            length = _checked_length(length, "length")
         span = HCDR3Span.from_record(record)
-        proposed_length = span.length if length is None else int(length)
+        proposed_length = span.length if length is None else length
         antigen_input_ids, antigen_attention_mask = self._encode_antigen(record)
         self.model.eval()
 
@@ -1141,7 +1253,8 @@ class FixedLengthHCDR3Infiller:
                 Number of HCDR3 residues to generate. Defaults to the record's
                 known span length (fixed-length infilling). Unknown-length
                 design proposes a length first (see ``LengthProposalStrategy``),
-                then calls this per proposed length.
+                then calls this per proposed length. Validated as in ``infill``:
+                a positive integer, or ``ValueError`` before any work starts.
             num_samples:
                 Number of independent candidates to generate. Unlike ``infill``,
                 each sample runs its own unmasking loop (the chains diverge as
@@ -1192,8 +1305,12 @@ class FixedLengthHCDR3Infiller:
         if rng is None:
             rng = random.Random()
 
+        # As in `infill`: the caller's length is checked before any coercion and
+        # before any antigen or model work.
+        if length is not None:
+            length = _checked_length(length, "length")
         span = HCDR3Span.from_record(record)
-        proposed_length = span.length if length is None else int(length)
+        proposed_length = span.length if length is None else length
         antigen_input_ids, antigen_attention_mask = self._encode_antigen(record)
         # The binder term is scored by the attached guidance model when present,
         # and that model owns its own antigen tokenization. With no seam attached

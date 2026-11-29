@@ -21,6 +21,10 @@ Non-negotiables enforced here:
   whichever arm was validated more often or got luckier.
 - Intermediate validation is diagnostic. Early stopping is rejected at config
   level, because arms that stop at different steps are not comparable.
+- A `null` is not a finite number. The trainer writes NaN/Inf as `null`, so a
+  stability check that only looks for non-finite numbers passes a diverged run.
+  Mandatory metrics must be present and finite; missing counters are
+  `not_auditable`, never zero.
 - A clean worktree and a recorded commit, so the code that produced the evidence
   is identifiable. Train a merged origin/main SHA, never a feature branch.
 """
@@ -32,6 +36,7 @@ import json
 import math
 import subprocess
 import sys
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -250,19 +255,55 @@ def read_final_metrics(run_dir: Path) -> dict[str, Any]:
     Best-checkpoint selection is a maximum over validation noise and would favour
     whichever arm validated more often or got luckier. J11 is defined at step
     51,000 in both arms.
+
+    "Final" is the LAST ``phase == "train_eval"`` record in file order, and that
+    record has to be usable on its own. A later ``pretrain_eval`` row (a resume
+    of an already-finished run appends one before it notices the budget is
+    spent) is not an epoch result and is ignored. But if the last ``train_eval``
+    row has no validation metrics, this refuses; it does NOT fall back to an
+    earlier row that has some, because that would report an intermediate epoch as
+    the final step -- the exact substitution this function exists to prevent.
+
+    The returned record is the parsed line, untouched: ``bind_runs`` hashes it as
+    the evidence the report was computed from.
+
+    Raises:
+        LaunchRefused: no ``metrics.jsonl``; a line that is not JSON; no
+            ``train_eval`` record; or a final ``train_eval`` record whose ``val``
+            is absent, empty, or not an object.
     """
     metrics_path = run_dir / "metrics.jsonl"
     if not metrics_path.exists():
         raise LaunchRefused(f"{run_dir.name}: no metrics.jsonl")
-    records = [
-        json.loads(line)
-        for line in metrics_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    final = [r for r in records if (r.get("val") or {})]
-    if not final:
-        raise LaunchRefused(f"{run_dir.name}: metrics.jsonl has no validation record")
-    return final[-1]
+    records: list[Any] = []
+    for number, line in enumerate(
+        metrics_path.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        if not line.strip():
+            continue
+        try:
+            records.append(json.loads(line))
+        except ValueError as exc:
+            raise LaunchRefused(
+                f"{run_dir.name}: metrics.jsonl line {number} is not valid JSON "
+                f"({exc}); a torn or hand-edited log is not evidence"
+            ) from exc
+    epochs = [r for r in records if isinstance(r, dict) and r.get("phase") == "train_eval"]
+    if not epochs:
+        raise LaunchRefused(
+            f"{run_dir.name}: metrics.jsonl has no validation record (no "
+            "phase=train_eval row)"
+        )
+    final = epochs[-1]
+    validation = final.get("val")
+    if not isinstance(validation, dict) or not validation:
+        found = "an empty object" if isinstance(validation, dict) else repr(validation)[:40]
+        raise LaunchRefused(
+            f"{run_dir.name}: the final train_eval record (epoch {final.get('epoch')!r}) "
+            f"has no validation metrics (val is {found}); refusing to substitute an "
+            "earlier epoch's record for the final one"
+        )
+    return final
 
 
 def collect(results_root: Path) -> dict[tuple[int, int], dict[str, Any]]:
@@ -499,6 +540,145 @@ def _criterion(
     }
 
 
+# --------------------------------------------------------------------------- #
+# Metric validation
+#
+# `mlm_train.append_metrics_jsonl` maps every non-finite float to JSON `null`
+# (`_json_safe`), so a NaN or Inf the trainer produced reaches this file as
+# `null` -- never as the literal `NaN` a hand-written fixture would use. A reader
+# that only scans for non-finite numbers therefore counts the trainer's own
+# failure marker as "finite", and a run whose training loss diverged passes
+# clean. Every check below treats `null` in a mandatory field as an observed
+# failure, and only the fields the trainer documents as undefined-by-design
+# (`pair_acc`; a training HCDR3 rate whose denominator is zero) may be `null`.
+# Nothing here coerces or substitutes a value: a malformed field is reported as
+# found.
+# --------------------------------------------------------------------------- #
+def _finite_number(value: Any) -> bool:
+    """
+    A finite JSON number that this file's float arithmetic can use. ``bool`` is
+    not a measurement (``True`` is not 1.0).
+
+    A JSON integer is always finite, but ``10 ** 400`` is no score or count a
+    float can hold: ``float()`` -- which the subtraction against a float, the
+    ``:f`` formatting and ``math.isfinite`` all do -- raises ``OverflowError`` on
+    it. Asking the float question here turns that into a refusal the caller can
+    name by run and field. This is the METRIC rule; the optimizer counters are
+    exact integers judged by ``_is_plain_nonnegative_int``, which has no float
+    range.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _shown(value: Any) -> str:
+    """
+    ``repr(value)`` for a refusal message, except an integer too large for a
+    float, which is described by its size: its digits would bury the field name,
+    and past 4300 digits ``repr`` itself raises.
+    """
+    if isinstance(value, int) and not isinstance(value, bool) and not _finite_number(value):
+        sign = "negative " if value < 0 else ""
+        return f"<{sign}integer of {value.bit_length()} bits>"
+    return repr(value)
+
+
+def _unit_interval(value: Any) -> bool:
+    """A finite number in [0, 1]: an accuracy or an exact-match rate."""
+    return _finite_number(value) and 0 <= value <= 1
+
+
+def _integral(value: Any) -> bool:
+    return isinstance(value, int) or float(value).is_integer()
+
+
+def _nonnegative_count(value: Any) -> bool:
+    """
+    A count the trainer emitted. These are integer-VALUED floats (``772352.0``),
+    so this is deliberately not the strict ``int`` rule the optimizer counters use.
+    """
+    return _finite_number(value) and value >= 0 and _integral(value)
+
+
+def _positive_count(value: Any) -> bool:
+    return _nonnegative_count(value) and value > 0
+
+
+def _is_plain_nonnegative_int(value: Any) -> bool:
+    """The optimizer counters' rule: a real ``int``, not a ``bool``, not a float."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+#: What the quality arithmetic (criteria 3-6) divides, subtracts and compares in
+#: the final VALIDATION record. Each must exist and be usable BEFORE any
+#: arithmetic runs; a null here would otherwise surface as a TypeError.
+_QUALITY_FIELDS = (
+    ("mlm_loss", _finite_number, "a finite number a float can hold"),
+    ("hcdr3_token_acc", _unit_interval, "a finite number in [0, 1]"),
+    ("hcdr3_span_exact_match", _unit_interval, "a finite number in [0, 1]"),
+    ("hcdr3_target_tokens", _positive_count, "a positive integer-valued count a float can hold"),
+    ("hcdr3_valid_spans", _positive_count, "a positive integer-valued count a float can hold"),
+)
+
+#: (rate, its denominator). A rate with no denominator behind it is undefined,
+#: which is a different fact from a rate that was computed and came out bad.
+_HCDR3_RATES = (
+    ("hcdr3_token_acc", "hcdr3_target_tokens"),
+    ("hcdr3_span_exact_match", "hcdr3_valid_spans"),
+)
+
+
+def require_quality_inputs(runs: dict[tuple[int, int], dict[str, Any]]) -> None:
+    """
+    Refuse, naming run and field, unless every final validation record can
+    support the paired arithmetic.
+
+    Surveys all six runs and reports every problem at once, for the reason
+    `collect` does. Reads the records and never changes them: `bind_runs` has
+    already hashed the raw record as evidence.
+
+    A zero HCDR3 denominator is refused here even when both arms agree on it.
+    Equal zeros pass the paired-mask equality check, but they supply no
+    validation observations at all: the "accuracy" would be an empty ratio.
+    Trainer counts are integer-valued floats, so they are checked as such.
+
+    "Usable" includes representable: the paired arithmetic and the report are
+    float-based, so an integer no float can hold (``10 ** 400``, either sign) is
+    refused here by run and field rather than surfacing as an ``OverflowError``
+    mid-comparison. That limit is on these metrics only; it says nothing about
+    the exact-integer optimizer counters.
+
+    Raises:
+        LaunchRefused: a run is absent, has no validation object, or has a
+            missing or unusable field among ``_QUALITY_FIELDS``.
+    """
+    problems: list[str] = []
+    for width in WIDTHS:
+        for seed in SEEDS:
+            name = f"j11_w{width}_s{seed}"
+            record = runs.get((width, seed))
+            validation = record.get("val") if isinstance(record, dict) else None
+            if not isinstance(validation, dict) or not validation:
+                problems.append(f"{name}: no final validation metrics")
+                continue
+            for field, accepts, requirement in _QUALITY_FIELDS:
+                if field not in validation:
+                    problems.append(f"{name}: val.{field} is missing")
+                elif not accepts(validation[field]):
+                    problems.append(
+                        f"{name}: val.{field}={_shown(validation[field])}, needs {requirement}"
+                    )
+    if problems:
+        raise LaunchRefused(
+            "the final validation records cannot support the paired comparison:\n  - "
+            + "\n  - ".join(problems)
+        )
+
+
 def paired_rows(runs: dict[tuple[int, int], dict[str, Any]]) -> list[dict[str, Any]]:
     """
     One row per seed, pairing the two widths.
@@ -507,7 +687,14 @@ def paired_rows(runs: dict[tuple[int, int], dict[str, Any]]) -> list[dict[str, A
     ~772,000 validation residues, which are correlated within antibodies, within
     repeated biological families, and within a shared mask. Reporting all three
     deltas keeps the spread visible instead of hiding it behind a mean.
+
+    Raises:
+        LaunchRefused: a validation field the arithmetic needs is missing,
+            unusable or too large for a float (``require_quality_inputs``), the
+            two widths did not see the same validation mask, or two finite
+            losses have a difference no float can hold.
     """
+    require_quality_inputs(runs)
     rows = []
     for seed in SEEDS:
         narrow = runs[(680, seed)]["val"]
@@ -527,6 +714,20 @@ def paired_rows(runs: dict[tuple[int, int], dict[str, Any]]) -> list[dict[str, A
                     "comparison this experiment rests on does not hold."
                 )
 
+        # Two finite losses can still have no finite difference (-1e308 and
+        # 1e308 subtract to infinity). It is the one derived quantity that is
+        # not bounded -- accuracies live in [0, 1] -- and a report must not
+        # publish an infinite delta as a measurement or let it decide a clause.
+        # Nothing is clamped or substituted: the evidence is refused.
+        loss_delta = wide["mlm_loss"] - narrow["mlm_loss"]
+        if not _finite_number(loss_delta):
+            raise LaunchRefused(
+                f"j11_w1024_s{seed}: val.mlm_loss={wide['mlm_loss']!r} and "
+                f"j11_w680_s{seed}: val.mlm_loss={narrow['mlm_loss']!r} are each finite, "
+                f"but their difference is too large for a float, so the seed {seed} "
+                "paired MLM loss delta is not a usable measurement."
+            )
+
         rows.append(
             {
                 "seed": seed,
@@ -537,7 +738,7 @@ def paired_rows(runs: dict[tuple[int, int], dict[str, Any]]) -> list[dict[str, A
                 ) * 100.0,
                 "mlm_loss_680": narrow["mlm_loss"],
                 "mlm_loss_1024": wide["mlm_loss"],
-                "mlm_loss_delta_nats": wide["mlm_loss"] - narrow["mlm_loss"],
+                "mlm_loss_delta_nats": loss_delta,
                 "hcdr3_span_exact_680": narrow["hcdr3_span_exact_match"],
                 "hcdr3_span_exact_1024": wide["hcdr3_span_exact_match"],
                 "hcdr3_span_exact_delta_pp": (
@@ -552,7 +753,38 @@ def paired_rows(runs: dict[tuple[int, int], dict[str, Any]]) -> list[dict[str, A
 
 
 def _mean(values: list[float]) -> float:
-    return sum(values) / len(values)
+    """
+    Arithmetic mean of finite numbers.
+
+    ``sum(values) / len(values)`` is the answer whenever the sum is finite, and
+    that is the only path an ordinary comparison takes, so every ordinary result
+    is bit-for-bit what it always was. The sum of finite floats can overflow to
+    infinity while their mean is representable (three losses of 1e308 sum past
+    the float range; their mean is 1e308), and dividing an infinity cannot undo
+    it. Only then is the mean taken in exact rational arithmetic and rounded
+    once, which neither clamps nor substitutes a value.
+
+    The same fallback covers a mix of exact integers and floats. ``sum`` adds
+    integers exactly, so ``10**308 + 10**308`` is an integer past the float range,
+    and adding a float to it raises ``OverflowError`` instead of producing an
+    infinity. Every addend is still a number a float can hold and the mean is
+    still representable, so that error is the signal to take the exact path, not
+    a reason to refuse the evidence. Only ``OverflowError`` is caught: nothing
+    else the fast path can raise belongs to this case.
+
+    The inputs must already be finite (``require_quality_inputs`` and the delta
+    check in ``paired_rows`` guarantee it): the mean of finite numbers is never
+    larger than the largest of them, so the exact path cannot overflow either.
+    """
+    count = len(values)
+    try:
+        mean = sum(values) / count
+    except OverflowError:
+        pass
+    else:
+        if math.isfinite(mean):
+            return mean
+    return float(sum(Fraction(value) for value in values) / count)
 
 
 def evaluate_memory(path: Path | None) -> dict[str, Any]:
@@ -708,64 +940,349 @@ def evaluate_step_time(path: Path | None) -> dict[str, Any]:
     )
 
 
-def _all_finite(payload: Any) -> bool:
-    """True when every numeric leaf in a record is finite."""
-    if isinstance(payload, bool):
-        return True
-    if isinstance(payload, (int, float)):
-        return math.isfinite(payload)
+#: The two keys the trainer writes beside ``train`` / ``val`` in every
+#: ``train_eval`` record: the LIFETIME optimizer-update and AMP-skip counts and
+#: the flag saying whether they are a lifetime total at all. These are
+#: ``mlm_train.UPDATE_COUNTER_KEY`` / ``UPDATE_HISTORY_KEY`` -- the checkpoint's
+#: own keys -- restated rather than imported so this harness stays importable
+#: without torch; a test pins them equal.
+UPDATE_COUNTER_FIELD = "update_counter"
+UPDATE_HISTORY_FIELD = "update_history"
+_COUNTER_KEYS = frozenset({"updates", "amp_skips"})
+_HISTORY_KEYS = frozenset({"complete", "restarted_at_epoch"})
+
+#: What a criterion-7 verdict is a statement about, carried in the report because
+#: a later reader meets the verdict without the retained files.
+STABILITY_EVIDENCE_NOTE = (
+    "Judged on the FINAL retained train and validation metrics and the cumulative "
+    "AMP-skip and applied-update counts recorded with them. It does not "
+    "reconstruct intermediate validations or any trajectory that was not "
+    "recorded, and a record without counters is never read as zero skips."
+)
+
+
+def _joined(items: list[str], limit: int = 6) -> str:
+    """The first few findings for a sentence; the complete list rides in a field."""
+    shown = "; ".join(items[:limit])
+    return shown if len(items) <= limit else f"{shown}; (+{len(items) - limit} more)"
+
+
+def _nonfinite_paths(payload: Any, path: str = "", skip: frozenset[str] = frozenset()) -> list[str]:
+    """
+    Paths of every literal non-finite number (a parsed ``NaN`` / ``Infinity``) in
+    a record. The trainer never writes one -- it writes ``null`` -- so this
+    catches a record that did not come through the trainer's serializer.
+    """
+    if isinstance(payload, float):
+        return [] if math.isfinite(payload) or path in skip else [path or "<record>"]
     if isinstance(payload, dict):
-        return all(_all_finite(value) for value in payload.values())
+        found: list[str] = []
+        for key, value in payload.items():
+            found.extend(_nonfinite_paths(value, f"{path}.{key}" if path else str(key), skip))
+        return found
     if isinstance(payload, list):
-        return all(_all_finite(value) for value in payload)
-    return True
+        found = []
+        for index, value in enumerate(payload):
+            found.extend(_nonfinite_paths(value, f"{path}[{index}]", skip))
+        return found
+    return []
+
+
+def _audit_metric_block(
+    block: dict[str, Any], where: str, *, validation: bool
+) -> tuple[list[str], list[str], set[str]]:
+    """
+    Check the mandatory metrics of one ``train`` or ``val`` object.
+
+    Returns ``(invalid, missing, examined)``: fields that are present and
+    unusable (``null``, non-finite, ``bool``, wrong type, out of range), fields
+    that are absent, and the dotted paths looked at.
+
+    Always mandatory: ``loss``, ``mlm_loss`` (finite), ``mlm_acc`` ([0, 1]), the
+    two HCDR3 denominators and the two HCDR3 rates. The trainer emits all of them
+    on every epoch, so a ``null`` is a recorded NaN/Inf, not a field that does
+    not apply.
+
+    Where ``null`` is legitimate and where it is not:
+
+    - ``pair_acc`` may be ``null``: undefined when the epoch had no pair labels.
+      A number there must still be in [0, 1].
+    - ``pair_loss``, if present, may not be ``null``: with no labels the trainer
+      writes ``0.0``, so ``null`` is a recorded NaN/Inf.
+    - TRAINING HCDR3 counts may be 0, and then and only then may the matching
+      rate be ``null``. A positive denominator with a ``null`` rate is a failure.
+    - VALIDATION HCDR3 counts must be positive and the rates numbers: the
+      validation mask is fixed, so zero spans means nothing was measured.
+    """
+    invalid: list[str] = []
+    missing: list[str] = []
+    examined: set[str] = set()
+
+    def need(field: str, accepts: Any, requirement: str) -> bool:
+        path = f"{where}.{field}"
+        examined.add(path)
+        if field not in block:
+            missing.append(f"{path} is missing")
+            return False
+        if accepts(block[field]):
+            return True
+        invalid.append(f"{path}={_shown(block[field])}, needs {requirement}")
+        return False
+
+    for field in ("loss", "mlm_loss"):
+        need(field, _finite_number, "a finite number a float can hold")
+    need("mlm_acc", _unit_interval, "a finite number in [0, 1]")
+
+    for rate, denominator in _HCDR3_RATES:
+        if validation:
+            need(denominator, _positive_count, "a positive integer-valued count a float can hold")
+            need(rate, _unit_interval, "a finite number in [0, 1]")
+            continue
+        counted = need(
+            denominator, _nonnegative_count,
+            "a non-negative integer-valued count a float can hold",
+        )
+        if counted and block[denominator] == 0 and rate in block and block[rate] is None:
+            examined.add(f"{where}.{rate}")  # undefined with nothing to measure: fine
+            continue
+        need(rate, _unit_interval, f"a finite number in [0, 1] (null only when {denominator} is 0)")
+
+    if "pair_loss" in block:
+        need(
+            "pair_loss", _finite_number,
+            "a finite number a float can hold (the trainer writes 0.0, not null, without labels)",
+        )
+    if block.get("pair_acc") is not None:
+        need("pair_acc", _unit_interval, "null (undefined) or a number in [0, 1]")
+    return invalid, missing, examined
+
+
+def _parse_counter(value: Any) -> tuple[dict[str, int] | None, str | None]:
+    """``(counter, None)`` or ``(None, why)``. Mirrors ``mlm_train.parse_update_counter``."""
+    if not isinstance(value, dict):
+        return None, f"must be an object, got {type(value).__name__}"
+    if set(value) != _COUNTER_KEYS:
+        return None, f"must have exactly the keys {sorted(_COUNTER_KEYS)}, got {sorted(map(str, value))}"
+    for key in sorted(_COUNTER_KEYS):
+        if not _is_plain_nonnegative_int(value[key]):
+            return None, f"[{key!r}] must be a non-negative integer, got {value[key]!r}"
+    return {key: value[key] for key in sorted(_COUNTER_KEYS)}, None
+
+
+def _parse_history(value: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """``(history, None)`` or ``(None, why)``. Mirrors ``mlm_train.parse_update_history``."""
+    if not isinstance(value, dict):
+        return None, f"must be an object, got {type(value).__name__}"
+    if set(value) != _HISTORY_KEYS:
+        return None, f"must have exactly the keys {sorted(_HISTORY_KEYS)}, got {sorted(map(str, value))}"
+    complete, restarted = value["complete"], value["restarted_at_epoch"]
+    if not isinstance(complete, bool):
+        return None, f"['complete'] must be a bool, got {complete!r}"
+    if complete:
+        if restarted is not None:
+            return None, f"is marked complete but names a restart epoch ({restarted!r})"
+        return {"complete": True, "restarted_at_epoch": None}, None
+    if not _is_plain_nonnegative_int(restarted):
+        return None, (
+            "['restarted_at_epoch'] must be a non-negative integer when the history "
+            f"is incomplete, got {restarted!r}"
+        )
+    return {"complete": False, "restarted_at_epoch": restarted}, None
+
+
+def _audit_run(record: Any, name: str) -> dict[str, Any]:
+    """
+    Everything criterion 7 reads from one run's final ``train_eval`` record.
+
+    Sorts what it finds into four piles, because they mean different things:
+
+    - ``metric_invalid`` / ``evidence_invalid``: evidence that IS there and is
+      wrong -- a ``null`` or non-finite mandatory metric, a malformed counter or
+      history. An observed failure; never reinterpreted as "missing".
+    - ``violations``: well-formed evidence that shows instability -- recorded AMP
+      skips, or a complete history whose applied-update count is not the frozen
+      one.
+    - ``metric_gaps`` / ``evidence_gaps``: evidence that is NOT there. The
+      counters of a record written before the trainer recorded them are the
+      expected case; they are absent, not zero.
+    """
+    audit: dict[str, Any] = {
+        "metric_invalid": [], "metric_gaps": [], "evidence_invalid": [],
+        "violations": [], "evidence_gaps": [],
+        "amp_skips": None, "updates": None, "history": None,
+    }
+    if not isinstance(record, dict) or not record:
+        audit["metric_gaps"].append(f"{name}: no final train_eval record")
+        return audit
+
+    examined: set[str] = set()
+    for key, is_validation in (("train", False), ("val", True)):
+        block = record.get(key)
+        if key not in record or (isinstance(block, dict) and not block):
+            audit["metric_gaps"].append(f"{name}: no {key} metrics in the final record")
+        elif not isinstance(block, dict):
+            audit["metric_invalid"].append(f"{name}: {key} is {type(block).__name__}, not an object")
+        else:
+            invalid, missing, seen = _audit_metric_block(block, key, validation=is_validation)
+            audit["metric_invalid"] += [f"{name}: {message}" for message in invalid]
+            audit["metric_gaps"] += [f"{name}: {message}" for message in missing]
+            examined |= seen
+    # Whatever else the record holds (probes, optional metrics) may be `null` --
+    # the trainer's marker for an undefined value -- but not a literal NaN/Inf.
+    audit["metric_invalid"] += [
+        f"{name}: {path} is a non-finite number"
+        for path in _nonfinite_paths(record, skip=frozenset(examined))
+    ]
+
+    has_counter, has_history = UPDATE_COUNTER_FIELD in record, UPDATE_HISTORY_FIELD in record
+    counter = history = None
+    if has_counter:
+        counter, why = _parse_counter(record[UPDATE_COUNTER_FIELD])
+        if why:
+            audit["evidence_invalid"].append(f"{name}: {UPDATE_COUNTER_FIELD} {why}")
+    if has_history:
+        history, why = _parse_history(record[UPDATE_HISTORY_FIELD])
+        if why:
+            audit["evidence_invalid"].append(f"{name}: {UPDATE_HISTORY_FIELD} {why}")
+    if not has_counter and not has_history:
+        audit["evidence_gaps"].append(
+            f"{name}: no {UPDATE_COUNTER_FIELD} or {UPDATE_HISTORY_FIELD} was recorded, "
+            "so amp_skips and applied updates are unknown"
+        )
+    elif has_counter != has_history:
+        absent = UPDATE_HISTORY_FIELD if has_counter else UPDATE_COUNTER_FIELD
+        audit["evidence_gaps"].append(
+            f"{name}: {absent} is missing, so the recorded counts cannot be read as lifetime totals"
+        )
+
+    audit["history"] = history
+    if counter is not None:
+        audit["amp_skips"], audit["updates"] = counter["amp_skips"], counter["updates"]
+        if counter["amp_skips"] > 0:
+            # Positive even as a lower bound, so a missing or incomplete history
+            # cannot hide it.
+            audit["violations"].append(f"{name}: {counter['amp_skips']} AMP-skipped optimizer step(s)")
+        if history is not None:
+            if not history["complete"]:
+                audit["evidence_gaps"].append(
+                    f"{name}: the counts are a lower bound (counting restarted at epoch "
+                    f"{history['restarted_at_epoch']} after a resume from a checkpoint with no "
+                    "counters), so zero skips or the update total cannot be established"
+                )
+            elif counter["updates"] != TOTAL_UPDATES:
+                audit["violations"].append(
+                    f"{name}: a complete history records {counter['updates']:,} applied updates, "
+                    f"not the frozen {TOTAL_UPDATES:,}"
+                )
+    return audit
 
 
 def evaluate_stability(runs: dict[tuple[int, int], dict[str, Any]]) -> dict[str, Any]:
     """
     Criterion 7: no NaNs, no unexplained AMP skips, no instability.
 
-    Two claims, and only the first is checkable from what the runs retained.
-    `UPDATE_COUNTER["amp_skips"]` is counted in-process but never written to
-    `metrics.jsonl` or the checkpoint payload, and no J11 run log was kept -- so
-    for runs that predate the counter being persisted the honest verdict is
-    `not_auditable` WITH the NaN half reported, rather than one opaque shrug.
+    A pass needs, for EVERY one of the six runs: valid mandatory train and
+    validation metrics (``_audit_metric_block``), a well-formed lifetime counter
+    with a COMPLETE history, zero recorded AMP skips, and exactly the frozen
+    ``TOTAL_UPDATES`` applied updates. A declared schedule in the provenance does
+    not stand in for the observed count.
+
+    The verdict, in precedence order:
+
+    1. ``fail`` -- observed evidence of a problem: a ``null``/non-finite/malformed
+       mandatory metric (the trainer serializes NaN/Inf as ``null``), a malformed
+       counter or history that IS present, recorded AMP skips, or a complete
+       history with the wrong update total. It outranks incomplete evidence: one
+       arm with recorded skips fails the criterion whatever the other arms are
+       missing, and the gaps are reported beside it.
+    2. ``not_auditable`` -- nothing observed is wrong, but something required is
+       absent: no training metrics, no counters or no history (a record written
+       before the trainer recorded them), or a history that is only a lower bound.
+       Absent is never zero.
+    3. ``pass``.
+
+    The trainer persists the lifetime counters in the checkpoint
+    (``update_counter`` / ``update_history``) and copies the same validated state
+    into each ``train_eval`` record it writes. The six runs executed before that
+    carry neither, so for them this stays ``not_auditable`` WITH the metric half
+    reported, rather than one opaque shrug -- and nothing here reconstructs a
+    count the run did not record.
     """
     statement = "Neither arm shows NaNs, unexplained AMP skips, or instability"
-    finite = all(_all_finite(record) for record in runs.values())
-    skips = {
-        f"w{width}_s{seed}": runs[(width, seed)].get("amp_skips")
-        for width in WIDTHS
-        for seed in SEEDS
-    }
-    unrecorded = sorted(name for name, value in skips.items() if value is None)
+    metric_invalid: list[str] = []
+    metric_gaps: list[str] = []
+    evidence_invalid: list[str] = []
+    violations: list[str] = []
+    evidence_gaps: list[str] = []
+    skips: dict[str, int | None] = {}
+    updates: dict[str, int | None] = {}
+    histories: dict[str, dict[str, Any] | None] = {}
 
-    if not finite:
-        return _criterion(
-            7, statement, VERDICT_FAIL,
-            reason="a final metrics record contains a non-finite value",
-            metrics_finite=False,
-            amp_skips=skips,
+    for width in WIDTHS:
+        for seed in SEEDS:
+            name = f"w{width}_s{seed}"
+            audit = _audit_run(runs.get((width, seed)), name)
+            metric_invalid += audit["metric_invalid"]
+            metric_gaps += audit["metric_gaps"]
+            evidence_invalid += audit["evidence_invalid"]
+            violations += audit["violations"]
+            evidence_gaps += audit["evidence_gaps"]
+            skips[name], updates[name], histories[name] = (
+                audit["amp_skips"], audit["updates"], audit["history"],
+            )
+
+    gaps = [*metric_gaps, *evidence_gaps]
+    failures = [*metric_invalid, *evidence_invalid, *violations]
+    fields: dict[str, Any] = {
+        # False: a mandatory metric was observed null/non-finite/malformed.
+        # None: nothing wrong was observed but a mandatory metric is missing.
+        "metrics_finite": False if metric_invalid else (None if metric_gaps else True),
+        "amp_skips": skips,
+        "updates": updates,
+        "update_history": histories,
+        "expected_updates": TOTAL_UPDATES,
+        "invalid_evidence": [*metric_invalid, *evidence_invalid],
+        "violations": violations,
+        "evidence_gaps": gaps,
+        "evidence_note": STABILITY_EVIDENCE_NOTE,
+    }
+
+    if failures:
+        # One clause per kind of finding, each truncated on its own: a long list of
+        # invalid metrics must not push a recorded AMP skip out of the sentence.
+        parts = []
+        if metric_invalid:
+            parts.append(
+                f"{len(metric_invalid)} mandatory metric(s) null, non-finite or malformed "
+                f"(the trainer records a NaN/Inf as null): {_joined(metric_invalid, 3)}"
+            )
+        if evidence_invalid:
+            parts.append(
+                f"{len(evidence_invalid)} malformed counter/history field(s): "
+                f"{_joined(evidence_invalid, 3)}"
+            )
+        if violations:
+            parts.append(f"instability recorded: {_joined(violations, 3)}")
+        reason = "; ".join(parts)
+        if gaps:
+            reason += f"; additionally not auditable: {_joined(gaps, 3)}"
+        return _criterion(7, statement, VERDICT_FAIL, reason=reason, **fields)
+    if gaps:
+        retained = (
+            "every retained mandatory metric is finite and valid"
+            if not metric_gaps else "no retained metric is invalid"
         )
-    if unrecorded:
         return _criterion(
             7, statement, VERDICT_NOT_AUDITABLE,
             reason=(
-                "every retained metric is finite, but amp_skips was not persisted "
-                f"for {len(unrecorded)} run(s) ({', '.join(unrecorded)}); the "
-                "counter exists in the trainer and never reaches metrics.jsonl, "
-                "the checkpoint, or any retained log"
+                f"{retained}, but required evidence is absent ({len(gaps)} gap(s)): "
+                f"{_joined(gaps)}. Absent evidence is never read as zero -- a missing "
+                "amp_skips or update count is not 'no skips' -- and no provenance, "
+                "config or declared schedule is read in its place."
             ),
-            metrics_finite=True,
-            amp_skips=skips,
+            **fields,
         )
-    offenders = sorted(name for name, value in skips.items() if value)
-    return _criterion(
-        7, statement, VERDICT_PASS if not offenders else VERDICT_FAIL,
-        reason="" if not offenders else f"AMP skipped optimizer steps in {offenders}",
-        metrics_finite=True,
-        amp_skips=skips,
-    )
+    return _criterion(7, statement, VERDICT_PASS, **fields)
 
 
 def evaluate_quality(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -828,7 +1345,7 @@ def evaluate_quality(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             threshold=MAX_SPAN_EXACT_REGRESSION_PP,
             note=(
                 "Reported for completeness: on ~"
-                f"{rows[0]['hcdr3_valid_spans']:.0f} valid spans the unpaired "
+                f"{int(rows[0]['hcdr3_valid_spans'])} valid spans the unpaired "
                 "binomial noise on this rate is wider than the margin itself, and "
                 "the retained aggregates cannot support the paired analysis that "
                 "would be appropriate. Treat this clause as under-instrumented."
@@ -913,7 +1430,10 @@ def compare(
 
     Raises:
         LaunchRefused: the evidence set is incomplete, a run has no validation
-            record, a run has no provenance, or the six runs span more than one
+            record (or its final ``train_eval`` record has none), a final
+            validation record lacks or cannot represent a field the quality
+            arithmetic needs (including a paired loss difference no float can
+            hold), a run has no provenance, or the six runs span more than one
             commit.
     """
     runs = collect(results_root)

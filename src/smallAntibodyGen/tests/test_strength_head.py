@@ -171,12 +171,15 @@ def test_predict_strength_without_a_head_fails_loud(tokenizer):
 
 def test_strength_loss_is_masked_and_hand_checkable(tokenizer):
     model = AntibodyAntigenCrossAttention(_config(tokenizer, True))
-    predictions = torch.tensor([1.0, 2.0, 3.0])
-    targets = torch.tensor([1.5, 0.0, 3.5])
+    predictions = torch.tensor([1.0, 2.0, 3.0], requires_grad=True)
+    targets = torch.tensor([1.5, float("nan"), 2.0])
     mask = torch.tensor([True, False, True])
     loss = model.compute_strength_loss(predictions, targets, mask)
-    # Only rows 0 and 2 contribute: mean((1.0-1.5)^2, (3.0-3.5)^2) = 0.25
-    assert float(loss) == pytest.approx(0.25)
+    # Unequal errors with opposite signs: MSE is (.25 + 1) / 2 and the
+    # gradient is 2 * error / 2 on eligible rows, zero on missing labels.
+    assert float(loss) == pytest.approx(.625)
+    loss.backward()
+    torch.testing.assert_close(predictions.grad, torch.tensor([-.5, 0., 1.]))
 
 
 def test_all_masked_strength_batch_is_a_differentiable_zero(tokenizer):
@@ -188,6 +191,7 @@ def test_all_masked_strength_batch_is_a_differentiable_zero(tokenizer):
     assert float(loss) == 0.0
     assert loss.requires_grad
     loss.backward()  # must not raise, and must not be NaN
+    torch.testing.assert_close(model.strength_head.weight.grad, torch.zeros_like(model.strength_head.weight))
 
 
 def test_compute_losses_default_off_is_numerically_identical(tokenizer):
@@ -345,6 +349,30 @@ def test_annotator_fits_on_train_only_and_orients_strong_high(
     ]
     for row in out:
         assert 0.0 <= row["affinity_strength_quantile"] <= 1.0
+
+
+def test_held_out_measurements_cannot_change_the_fitted_strength_scale(tmp_path, project_root):
+    """The fitted target scale is a training statistic, including its minimum size.
+
+    Extreme held-out values outnumber training rows, so accidentally fitting on
+    all splits changes the hand-ranked training quantiles and makes an otherwise
+    ineligible dataset appear large enough to fit.
+    """
+    annotate = _load_script(project_root, "annotate_affinity_targets")
+    training = [_kd_row("train", kd, i) for i, kd in enumerate([1e-6, 1e-7, 1e-8, 1e-9])]
+    training += [_kd_row("train", 1e-7, 10, dataset="too-small")]
+    expected = {"train0": .25, "train1": .5, "train2": .75, "train3": 1.0}
+    for index, held_out_kd in enumerate([1e-3, 1e-12]):
+        held_out = [_kd_row("val", held_out_kd, 100 + i) for i in range(20)]
+        held_out += [_kd_row("test", held_out_kd, 200 + i, dataset="too-small") for i in range(20)]
+        source, destination = tmp_path / f"in-{index}.jsonl.gz", tmp_path / f"out-{index}.jsonl.gz"
+        _write_corpus(source, training + held_out)
+        stats = annotate.annotate(source, destination, min_group_size=4)
+        result = {row["record_id"]: row for row in _read_corpus(destination)}
+        assert stats["groups_fitted"] == 1
+        for identity, quantile in expected.items():
+            assert result[identity]["affinity_strength_quantile"] == pytest.approx(quantile)
+        assert all("affinity_strength_quantile" not in row for row in result.values() if row["dataset"] == "too-small")
 
 
 def test_annotator_excludes_small_groups(tmp_path: Path, project_root: Path):

@@ -294,6 +294,7 @@ def candidate_to_json(
     guidance_strength: float = 0.0,
     guidance_order: str | None = None,
     guidance_checkpoint: str | None = None,
+    guidance_target: int = 1,
 ) -> dict[str, Any]:
     """
     Convert one generated candidate into a JSON-serializable output row.
@@ -302,6 +303,9 @@ def candidate_to_json(
     downstream consumer can tell guided candidates from unguided ones and knows
     which schedule produced them. ``guidance_order`` is reported only when
     guidance was actually active (``guidance_strength > 0``).
+    ``guidance_target`` is the compatibility class guidance steered toward (the
+    sampler's own default is 1 = binder); like the order, it is ``None`` on
+    unguided rows, so class-0 and class-1 sweeps cannot be merged unnoticed.
     ``guidance_checkpoint`` records WHICH classifier drove the binder term: a path
     string when an external guidance checkpoint was attached, ``None`` when the
     generation model's own head was used (or when guidance was off). Without it a
@@ -323,6 +327,7 @@ def candidate_to_json(
         "compatibility_score": candidate.compatibility_score,
         "guidance_strength": guidance_strength,
         "guidance_order": guidance_order if guidance_strength > 0 else None,
+        "guidance_target": guidance_target if guidance_strength > 0 else None,
         "guidance_checkpoint": guidance_checkpoint if guidance_strength > 0 else None,
     }
 
@@ -418,6 +423,47 @@ def assert_generated_any(rows: Sequence[dict[str, Any]], *, skipped_count: int) 
         )
 
 
+def refuse_output_alias(
+    output_path: str | Path | None,
+    inputs: dict[str, str | Path | None],
+    *,
+    output_label: str = "--output-path",
+) -> None:
+    """
+    Refuse an ``--output-path`` that names a file this run consumes.
+
+    ``main`` loads the data file and every checkpoint BEFORE it writes, so writing the
+    candidates over one of them succeeds silently and destroys the artifact (the corpus
+    no longer unzips, the checkpoint no longer loads). Two spellings are compared:
+    the resolved paths (normalised, ``..``/symlinks/case followed) and, for files that
+    exist, ``samefile`` (which also catches a hard link under a different name). With
+    ``output_path`` omitted the rows go to stdout and nothing can be overwritten.
+
+    Args:
+        output_path: The ``--output-path`` value, or ``None`` for stdout.
+        inputs: Role label -> consumed path (``None`` entries are skipped).
+        output_label: The flag name quoted in the refusal, for callers whose output
+            option is not spelled ``--output-path``.
+
+    Raises:
+        SystemExit: Naming the aliased role.
+    """
+    if output_path is None:
+        return
+    output = Path(output_path)
+    for role, source in inputs.items():
+        if not source:
+            continue
+        consumed = Path(source)
+        if output.resolve() == consumed.resolve() or (
+            output.exists() and consumed.exists() and output.samefile(consumed)
+        ):
+            raise SystemExit(
+                f"refusing to write {output_label} {output_path}: it is the same file as {role} "
+                f"({source}), which this run reads. Writing the candidates there would destroy it."
+            )
+
+
 def write_jsonl(rows: Sequence[dict[str, Any]], output_path: str | None) -> None:
     """
     Emit generated candidates as JSONL.
@@ -461,6 +507,26 @@ def main(argv: Sequence[str] | None = None) -> None:
             "--guidance-checkpoint requires --guidance-strength > 0; at gamma=0 no "
             "classifier is consulted, so a guidance checkpoint would be a silent no-op."
         )
+
+    # Before any artifact is loaded. The scorer checkpoint is checked only when it will
+    # actually be consumed: --no-score reads none; an explicit path is always guarded; the
+    # implicit default is guarded only when it exists, because scorer loading deliberately
+    # skips an absent default (below), so nothing is read from it.
+    if args.no_score:
+        scorer_input = None
+    elif args.score_checkpoint:
+        scorer_input = args.score_checkpoint
+    else:
+        scorer_input = DEFAULT_SCORE_CHECKPOINT if DEFAULT_SCORE_CHECKPOINT.exists() else None
+    refuse_output_alias(
+        args.output_path,
+        {
+            "--data-path": args.data_path,
+            "--checkpoint": args.checkpoint,
+            "--guidance-checkpoint": args.guidance_checkpoint,
+            "--score-checkpoint": scorer_input,
+        },
+    )
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -644,6 +710,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         guidance_strength=args.guidance_strength,
                         guidance_order=args.guidance_order,
                         guidance_checkpoint=args.guidance_checkpoint or None,
+                        guidance_target=args.guidance_target,
                     )
                 )
 

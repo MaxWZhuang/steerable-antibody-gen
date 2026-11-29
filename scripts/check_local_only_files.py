@@ -21,7 +21,7 @@ Categories are local-only for different reasons and the distinction matters:
   suffixes are run artifacts: machine-specific, large, or both.
 - ``data/raw/`` and ``data/processed/`` are corpora, which are neither ours to
   redistribute nor small enough to want to.
-- ``.claude/`` and ``CLAUDE.md`` are local tooling configuration.
+- Agent instructions, local tooling directories and ``.env`` are private setup.
 
 Usage::
 
@@ -43,6 +43,8 @@ from pathlib import Path
 #: than only that it matched something.
 LOCAL_ONLY_RULES: tuple[tuple[str, str], ...] = (
     (r"^docs/", "internal documents (bug log, architecture contract, plans, research notes)"),
+    (r"^scripts/export_project_brief(?:_pdf)?\.py$", "internal document tooling"),
+    (r"^src/smallAntibodyGen/tests/(?:coverage/|(?:README|COVERAGE_MAP)\.md$)", "internal test review material"),
     (r"^reference/", "internal research material (narrative write-ups, figures, published evidence)"),
     # specs/benchmarks/ is the one exception in this tree: those JSON files are
     # benchmark definitions the code LOADS at runtime, so they are part of the
@@ -50,8 +52,16 @@ LOCAL_ONLY_RULES: tuple[tuple[str, str], ...] = (
     # prose specifications, the decision records, the experiment write-ups and
     # the evidence JSON -- is the owner's working material.
     (r"^specs/(?!benchmarks/)", "internal specifications, decision records and evidence"),
-    (r"^CLAUDE\.md$", "local tooling configuration"),
+    (r"(^|/)(AGENTS|CLAUDE)\.md$", "local tooling configuration"),
     (r"^\.claude/", "local tooling configuration"),
+    (r"^\.claude-codex-loop/", "local tooling and research evidence"),
+    (r"(^|/)\.venv/", "local Python environment"),
+    (r"(^|/)\.env(?:\.[^/]*)?(?:/|$)", "local environment configuration and credentials"),
+    (r"(^|/)(?:\.pypirc|\.netrc|_netrc)$", "local credential configuration"),
+    (r"(?i)\.(?:pem|key|p12|pfx|ppk)$", "key material"),
+    (r"(^|/)id_(?:rsa|dsa|(?:ecdsa|ed25519)(?:_sk)?)$", "SSH private key"),
+    (r"^output/", "local exports"),
+    (r"^tmp/", "scratch files"),
     (r"^outputs/", "run artifacts and local evidence"),
     (r"^checkpoints/", "trained weights"),
     (r"^wandb/", "run artifacts"),
@@ -59,7 +69,8 @@ LOCAL_ONLY_RULES: tuple[tuple[str, str], ...] = (
     (r"\.log$", "run artifacts"),
     (r"^data/raw/", "corpora"),
     (r"^data/processed/", "corpora"),
-    (r"\.(pt|pth|gz|zip|tar)$", "large binary artifacts"),
+    (r"\.(pt|pth|safetensors|gz|zip|tar)$", "large binary artifacts"),
+    (r"(^|/)pytorch_model\.bin$", "trained weights"),
     (r"^\.tmp", "scratch files"),
     (r"\.tmp$", "scratch files"),
     (r"\.tmp\.json$", "scratch files"),
@@ -77,25 +88,27 @@ def classify(path: str) -> str | None:
 
 
 def staged_paths() -> list[str]:
-    """Paths added or modified in the index."""
+    """Added, copied, modified or renamed destinations in the index."""
     out = subprocess.run(
-        ["git", "diff", "--cached", "--name-only", "--diff-filter=AM"],
+        ["git", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
-    return [line.strip() for line in out.stdout.splitlines() if line.strip()]
+    return [path for path in out.stdout.split("\0") if path]
 
 
 def tree_paths(ref: str) -> list[str]:
     """Every path in ``ref``'s tree -- used to audit a commit, not just an index."""
     out = subprocess.run(
-        ["git", "ls-tree", "-r", "--name-only", ref],
+        ["git", "ls-tree", "-r", "--name-only", "-z", ref],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
-    return [line.strip() for line in out.stdout.splitlines() if line.strip()]
+    return [path for path in out.stdout.split("\0") if path]
 
 
 def check(paths: list[str]) -> list[tuple[str, str]]:

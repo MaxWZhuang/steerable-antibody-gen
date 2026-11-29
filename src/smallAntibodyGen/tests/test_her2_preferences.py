@@ -323,6 +323,41 @@ def test_dpo_refuses_a_reference_that_carries_gradient():
         preferences.dpo_batch(policy, index, other, live, live, beta=0.1)
 
 
+def test_dpo_asymmetric_reference_odds_determine_loss_and_corrective_gradients():
+    # Only the first residue differs. Policy odds for pairs (A,C), (C,D),
+    # (D,A) are 4, 1/2, 1/2; reference odds are 1/3, 3/2, 2.
+    # Thus relative odds are 12, 1/3, 1/4. At beta=2 the preference
+    # probabilities are 144/145, 1/10, 1/17, which supply the answer without
+    # calling the production loss or rebuilding its log-sigmoid expression.
+    policy = ToyPolicy()
+    policy.weight = torch.nn.Parameter(torch.zeros(data.CORE_LENGTH, 20, dtype=torch.float64))
+    policy.model.weight = policy.weight
+    with torch.no_grad():
+        policy.weight[0, :3] = torch.log(torch.tensor([4., 1., 2.], dtype=torch.float64))
+    chosen = np.zeros((3, data.CORE_LENGTH), dtype=np.int64)
+    rejected = chosen.copy()
+    chosen[:, 0], rejected[:, 0] = [0, 1, 2], [1, 2, 0]
+    # 17 other residues have weight 1; the reference normalizer is 23.
+    remaining_positions = -9 * math.log(20)
+    reference = np.log(np.array([1., 3., 2.]) / 23) + remaining_positions
+    reference_chosen = torch.tensor(reference, dtype=torch.float64)
+    reference_rejected = torch.tensor(reference[[1, 2, 0]], dtype=torch.float64)
+    loss, stats = preferences.dpo_batch(
+        policy, chosen, rejected, reference_chosen, reference_rejected, beta=2.)
+    assert loss.item() == pytest.approx((math.log(145 / 144) + math.log(10) + math.log(17)) / 3)
+    assert stats["accuracy"] == pytest.approx(1 / 3)
+    assert stats["mean_margin"] == pytest.approx(0., abs=1e-12)
+    loss.backward()
+    expected = torch.zeros_like(policy.weight)
+    expected[0, :3] = torch.tensor([
+        2 * (-1 / 145 + 16 / 17) / 3,
+        2 * (1 / 145 - 9 / 10) / 3,
+        2 * (9 / 10 - 16 / 17) / 3,
+    ], dtype=torch.float64)
+    torch.testing.assert_close(policy.weight.grad, expected, rtol=1e-12, atol=1e-12)
+    assert reference_chosen.grad is None and reference_rejected.grad is None
+
+
 # ---------------------------------------------------------------------------
 # budget accounting
 # ---------------------------------------------------------------------------

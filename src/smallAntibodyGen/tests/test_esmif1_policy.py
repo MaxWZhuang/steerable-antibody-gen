@@ -20,7 +20,15 @@ demonstrates the divergence explicitly, which is what gives the agreement tests
 their teeth.
 
 Everything except the final section runs on the toy modules with no optional
-dependency. The device section is skipped without CUDA. The final section builds
+dependency. The device section requires CUDA and an explicit opt-in, because a
+CUDA context cannot be undone and would contaminate later CPU-only guards. Run
+its four tiny-model tests in a fresh process (PowerShell, from the repository):
+
+    $env:SMALLANTIBODYGEN_CUDA_TESTS = "1"
+    .venv/Scripts/python.exe -m pytest src/smallAntibodyGen/tests/test_esmif1_policy.py -q -k "already_moved or cuda_sampling or moving_the_whole or moving_only_the_backbone"
+    Remove-Item Env:SMALLANTIBODYGEN_CUDA_TESTS
+
+The final section builds
 a **real** `GVPTransformerModel` from a hand-written args namespace at ~32 dims:
 it needs the `esm-if1` extra but never a checkpoint, so it downloads nothing. It
 goes through the `upstream_stack` fixture, which installs the compatibility layer
@@ -32,6 +40,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import importlib.util
+import os
 import sys
 
 import pytest
@@ -56,6 +65,11 @@ PYG_AVAILABLE = importlib.util.find_spec("torch_geometric") is not None
 ESM_AVAILABLE = importlib.util.find_spec("esm") is not None
 ESM_IF1_STACK = BIOTITE_AVAILABLE and PYG_AVAILABLE and ESM_AVAILABLE
 CUDA_AVAILABLE = torch.cuda.is_available()
+CUDA_TESTS_ENABLED = os.environ.get("SMALLANTIBODYGEN_CUDA_TESTS") == "1"
+requires_cuda_opt_in = pytest.mark.skipif(
+    not CUDA_TESTS_ENABLED,
+    reason="set SMALLANTIBODYGEN_CUDA_TESTS=1 and run the device tests in a fresh process",
+)
 
 VOCAB = len(ESMIF1_TOKENS)
 CHANNELS = 4
@@ -706,6 +720,7 @@ def test_geometry_batching_is_a_broadcast_not_a_copy(geometry):
 # --------------------------------------------------------------------------
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="no CUDA device on this box")
+@requires_cuda_opt_in
 def test_policy_built_on_an_already_moved_model_scores_and_backprops():
     """`ConstrainedEditPolicy(model.cuda(), space)` is the natural call order and
     must work: site buffers built on the CPU would fail inside `index_select`
@@ -731,6 +746,7 @@ def test_policy_built_on_an_already_moved_model_scores_and_backprops():
 
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="no CUDA device on this box")
+@requires_cuda_opt_in
 def test_cuda_sampling_matches_teacher_forced_rescoring():
     model = _ToyModel(_ToyEncoder(), _ToyDecoder()).cuda()
     policy = ConstrainedEditPolicy(model, ConstrainedEditSpace(CONTEXT, SITES))
@@ -751,6 +767,7 @@ def test_cuda_sampling_matches_teacher_forced_rescoring():
 
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="no CUDA device on this box")
+@requires_cuda_opt_in
 def test_moving_the_whole_policy_carries_its_buffers():
     """The buffers are non-persistent, but they must still follow `.to`."""
     policy = _toy_policy()
@@ -765,6 +782,7 @@ def test_moving_the_whole_policy_carries_its_buffers():
 
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="no CUDA device on this box")
+@requires_cuda_opt_in
 def test_moving_only_the_backbone_is_refused_by_name():
     """Moving `policy.model` alone leaves the buffers behind. That is a policy
     bug, so it is named as one rather than surfacing as a device error from

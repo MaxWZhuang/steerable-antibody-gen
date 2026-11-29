@@ -3,6 +3,10 @@
 No-contact against a current snapshot is not proof of historical non-exposure.
 Exact shared HCDR3/background contacts are reported as relatedness indicators;
 fuzzy neighbourhood coverage is explicitly unmeasured in this first audit.
+
+Contact is exact after one conservative normalization (see ``_text``): case, and
+the outer whitespace of a whole chain. The stored HCDR3 coordinates stay the
+original ones and must validate against the normalized heavy chain.
 """
 from __future__ import annotations
 
@@ -17,6 +21,36 @@ from .contrasts import digest, file_sha256, heavy_context, iter_jsonl, verify_ma
 
 def variant_identity(group: dict, variant: dict) -> str:
     return digest([group["group_id"], variant["hcdr3"]])
+
+
+def _text(value: Any) -> str:
+    """A whole chain or antigen as matched: upper-cased, outer whitespace stripped. Non-text is empty."""
+    return value.upper().strip() if isinstance(value, str) else ""
+
+
+def _annotation(value: Any) -> Any:
+    """An HCDR3 annotation as matched: upper-cased only, so a space inside it stays visible."""
+    return value.upper() if isinstance(value, str) else value
+
+
+def normalized_context(row: dict) -> tuple[str, str, str, str] | None:
+    """``contrasts.heavy_context`` of an ephemeral, normalized copy of ``row``; ``row`` is never changed.
+
+    The heavy chain, the fallback sequence, the light chain and both annotation fields are normalized in the
+    copy; the stored offsets are not. They are validated as they are stored, against the normalized heavy
+    chain, so a record whose coordinates do not survive the normalization has no context (``None``) instead of
+    a shifted one. The prefix and suffix are slices of that validated chain and are not stripped again, which
+    keeps a space beside the HCDR3 visible as a different background.
+    """
+    heavy = _text(row.get("sequence_heavy") or row.get("sequence"))
+    return heavy_context(dict(
+        row, sequence_heavy=heavy, sequence=heavy, sequence_light=_text(row.get("sequence_light")),
+        cdr3_aa_heavy=_annotation(row.get("cdr3_aa_heavy")), cdr3_aa=_annotation(row.get("cdr3_aa"))))
+
+
+def contact_keys(heavy: str, light: str, antigen: str, cdr3: str, context) -> tuple:
+    """The five exact-contact keys. An invalid context has no background key (``None``): never indexed or probed."""
+    return (heavy, (heavy, light), (heavy, light, antigen), cdr3, context[:3] if context else None)
 
 
 def stage_eligible(row: dict, cfg: dict) -> bool:
@@ -81,14 +115,24 @@ def audit_exposure(manifest: dict, stages: list[dict], *, progress=print) -> dic
     kinds = ("exact_heavy", "exact_antibody", "exact_biology", "exact_hcdr3", "exact_background")
     indices = {k: defaultdict(set) for k in kinds}
     variants = {}
+    invalid_query_variants = 0
     for g in manifest["groups"]:
+        light, antigen = _text(g["light"]), _text(g["antigen"])
         for v in g["variants"]:
             vid = variant_identity(g, v)
-            h = g["prefix"] + v["hcdr3"] + g["suffix"]
-            keys = (h, (h, g["light"]), (h, g["light"], g["antigen"]), v["hcdr3"],
-                    (g["prefix"], g["suffix"], g["light"]))
+            # Original offsets, derived from the raw prefix and HCDR3 as contrast_scoring.group_record does.
+            start = len(g["prefix"])
+            context = normalized_context({
+                "sequence_heavy": g["prefix"] + v["hcdr3"] + g["suffix"], "sequence_light": g["light"],
+                "cdr3_aa_heavy": v["hcdr3"], "cdr3_start_aa_heavy": start,
+                "cdr3_end_aa_heavy": start + len(v["hcdr3"])})
+            if context is None:
+                invalid_query_variants += 1
+            keys = contact_keys(_text(g["prefix"] + v["hcdr3"] + g["suffix"]), light, antigen,
+                                _annotation(v["hcdr3"]), context)
             for kind, key in zip(kinds, keys):
-                indices[kind][key].add(vid)
+                if key is not None:
+                    indices[kind][key].add(vid)
             variants[vid] = {"group_id": g["group_id"], "target": g["target"],
                              "record_id": v["record_id"], "source_split": v["source_split"],
                              "stages": {}}
@@ -108,14 +152,12 @@ def audit_exposure(manifest: dict, stages: list[dict], *, progress=print) -> dic
             phase = {"train": "training", "val": "selection"}.get(row.get("split"))
             if phase is None:
                 continue
-            h = row.get("sequence_heavy") or row.get("sequence") or ""
-            light = row.get("sequence_light") or ""
-            antigen = row.get("sequence_antigen") or ""
-            context = heavy_context(row)
-            cdr3 = row.get("cdr3_aa_heavy") or row.get("cdr3_aa") or ""
-            keys = (h, (h, light), (h, light, antigen), cdr3,
-                    context[:3] if context else None)
-            matches = {kind: indices[kind].get(key, ()) for kind, key in zip(kinds, keys)}
+            cdr3 = _annotation(row.get("cdr3_aa_heavy") or row.get("cdr3_aa") or "")
+            keys = contact_keys(_text(row.get("sequence_heavy") or row.get("sequence")),
+                                _text(row.get("sequence_light")), _text(row.get("sequence_antigen")),
+                                cdr3 if isinstance(cdr3, str) else "", normalized_context(row))
+            matches = {kind: indices[kind].get(key, ()) if key is not None else ()
+                       for kind, key in zip(kinds, keys)}
             for i, stage in selected:
                 cfg = stage["config"]
                 stage_counts[i]["assigned_" + phase] += 1
@@ -155,7 +197,13 @@ def audit_exposure(manifest: dict, stages: list[dict], *, progress=print) -> dic
                    "eligibility": "reconstructed from saved stage settings and supplied snapshot fields; not a per-example training trace",
                    "selection": "validation contact recorded because it could select best.pt",
                    "relatedness_measured": ["exact shared heavy", "exact shared HCDR3", "exact background with light chain"],
+                   "matching": ("exact string contact after upper-casing, with the outer whitespace of each whole heavy, "
+                                "light and antigen chain stripped and HCDR3 annotations only upper-cased; stored HCDR3 "
+                                "coordinates are not shifted, and a record they do not validate against has no background "
+                                "match. Not claimed: equality of encoder tokens at the HCDR3 boundary, out-of-vocabulary "
+                                "residues, truncation, or stage-specific boundary handling"),
                    "fuzzy_hcdr3_neighborhood": "unmeasured; no neighbourhood-disjoint claim",
                    "absence": "no exact contact in supplied snapshots cannot authenticate historical non-exposure"},
+        "query_variants_without_valid_background": invalid_query_variants,
         "stages": stages, "per_target": per_target, "variants": variants,
     }

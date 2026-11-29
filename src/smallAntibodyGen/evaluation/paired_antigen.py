@@ -121,12 +121,35 @@ def _permutation_p(x: np.ndarray, y: np.ndarray, observed: float, *, n: int, rng
     return float((hits + 1) / (n + 1))
 
 
-def _bootstrap_ci(
+def _observed_undefined_reason(predicted: np.ndarray, measured: np.ndarray) -> str | None:
+    """Why the observed Spearman rho is undefined for this cohort, or ``None`` when it is defined."""
+    if np.ptp(predicted) == 0:
+        return "predicted differential is constant across variants"
+    if np.ptp(measured) == 0:
+        return "measured differential is constant across variants"
+    if len(predicted) < 3:
+        return "fewer than 3 variants: a rank correlation is undefined"
+    return None
+
+
+def _bootstrap_interval(
     x: np.ndarray, y: np.ndarray, *, n: int, rng: np.random.Generator, level: float = 0.95
-) -> tuple[float, float] | None:
-    """Percentile bootstrap CI for Spearman rho, resampling variants."""
-    if np.ptp(x) == 0 or np.ptp(y) == 0 or len(x) < 3:
-        return None
+) -> dict[str, Any]:
+    """Percentile bootstrap of Spearman rho over resampled variants, with every draw accounted for.
+
+    A resample of a small cohort can be constant (or all one value) so its rho is undefined.
+    Quantiles of the *surviving* draws are the distribution of rho **conditional on being
+    defined**, not an interval for the resampling law that was asked for, so they are never the
+    primary interval: ``interval`` is set only when all ``n`` draws were defined, and otherwise
+    the survivors appear as ``conditional_interval`` beside the counts. Draw order and RNG use
+    are unchanged (and nothing is drawn when the observed rho is itself undefined).
+    """
+    base: dict[str, Any] = {"requested_draws": int(n), "usable_draws": 0, "undefined_draws": 0,
+                            "defined_fraction": None, "status": "observed_undefined",
+                            "reason": None, "interval": None, "conditional_interval": None}
+    reason = _observed_undefined_reason(x, y)
+    if reason is not None:
+        return {**base, "reason": reason}
     values: list[float] = []
     size = len(x)
     for _ in range(n):
@@ -134,10 +157,27 @@ def _bootstrap_ci(
         rho = _spearman(x[idx], y[idx])
         if rho is not None and not np.isnan(rho):
             values.append(rho)
-    if len(values) < n // 10:
-        return None
+    usable = len(values)
+    undefined = n - usable
     tail = (1.0 - level) / 2.0
-    return float(np.quantile(values, tail)), float(np.quantile(values, 1.0 - tail))
+    survivors = (
+        (float(np.quantile(values, tail)), float(np.quantile(values, 1.0 - tail))) if values else None
+    )
+    if n == 0:
+        status, reason = "no_defined_draws", "no bootstrap draws were requested"
+    elif not values:
+        status, reason = "no_defined_draws", f"all {n} bootstrap draws have an undefined correlation"
+    elif undefined:
+        status = "undefined_draws"
+        reason = (f"{undefined} of {n} bootstrap draws have an undefined correlation; the "
+                  "conditional interval describes the defined draws only and is not a "
+                  "95% interval for the resampling law")
+    else:
+        status = "ok"
+    return {**base, "usable_draws": usable, "undefined_draws": undefined,
+            "defined_fraction": usable / n if n else None, "status": status, "reason": reason,
+            "interval": survivors if status == "ok" else None,
+            "conditional_interval": survivors if status == "undefined_draws" else None}
 
 
 def evaluate_arm(
@@ -180,18 +220,25 @@ def evaluate_arm(
 
     rng = np.random.default_rng(seed)
     is_constant = bool(np.ptp(predicted_delta) == 0)
-    undefined_reason = "predicted differential is constant across variants" if is_constant else None
+    constant_reason = "predicted differential is constant across variants" if is_constant else None
+    undefined_reason = _observed_undefined_reason(predicted_delta, measured_delta)
 
     rho = None if is_constant else _spearman(predicted_delta, measured_delta)
+    permutation_p = (
+        None
+        if is_constant
+        else _permutation_p(predicted_delta, measured_delta, rho, n=permutations, rng=rng)
+    )
+    # After the permutation test, exactly as before: both consume the one seeded generator.
+    boot = _bootstrap_interval(predicted_delta, measured_delta, n=bootstrap, rng=rng)
     result_primary: dict[str, Any] = {
         "n": len(variants),
         "spearman_rho": rho,
-        "permutation_p": None
-        if is_constant
-        else _permutation_p(predicted_delta, measured_delta, rho, n=permutations, rng=rng),
-        "bootstrap_ci_95": None
-        if is_constant
-        else _bootstrap_ci(predicted_delta, measured_delta, n=bootstrap, rng=rng),
+        "permutation_p": permutation_p,
+        # Null unless EVERY bootstrap draw was defined; the draw accounting (and, if some draws
+        # were undefined, an explicitly conditional interval) is in ``bootstrap``.
+        "bootstrap_ci_95": boot["interval"],
+        "bootstrap": {key: value for key, value in boot.items() if key != "interval"},
         "sd_ratio": None if float(np.std(measured_delta)) == 0 else float(np.std(predicted_delta) / np.std(measured_delta)),
         # concordance() returns its full decomposition (wins/losses/ties/measured ties), which is
         # the point of using it here -- a bare agreement fraction hides how many pairs were
@@ -221,14 +268,15 @@ def evaluate_arm(
             "n": len(exploratory_idx),
             "spearman_rho": None,
             "sd_ratio": None,
-            "undefined_reason": undefined_reason or "no variants flagged exploratory",
+            "undefined_reason": constant_reason or "no variants flagged exploratory",
         }
 
     measured_a = np.array([m.measured_a for m in measurements], dtype=float)
     measured_b = np.array([m.measured_b for m in measurements], dtype=float)
     within = {
-        "condition_a": _spearman(a, measured_a),
-        "condition_b": _spearman(b, measured_b),
+        "condition_a": _spearman(-a if score_direction == "higher_is_tighter" else a, measured_a),
+        "condition_b": _spearman(-b if score_direction == "higher_is_tighter" else b, measured_b),
+        "orientation": "scores oriented to lower-is-tighter measurements; positive means agreement",
         "note": (
             "Reported beside the differential, never as a gate on it. A model with no usable "
             "within-condition ranking makes a null differential ambiguous between 'no antigen "

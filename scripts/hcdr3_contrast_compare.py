@@ -14,21 +14,25 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from smallAntibodyGen.evaluation.contrasts import digest, file_sha256, load_json, save_json, verify_manifest
+from smallAntibodyGen.evaluation.contrasts import digest, file_sha256, load_json, save_json
 from smallAntibodyGen.evaluation.contrast_statistics import (
     _bootstrap_pairs, cluster_bootstrap, drop_largest_group, equal_group_by_target,
-    group_stats, pair_pooled_by_target, paired_contrast,
+    group_stats, pair_pooled_by_target, paired_contrast, control_population, verify_scores,
 )
 
 
 def compare_scores(baseline, pll, manifest, *, n_resamples=20000, seed=42, alpha=.05):
-    """Refuse population drift before computing paired group differences."""
-    verify_manifest(manifest)
+    """Compare complete controls on identical native populations, refusing drift.
+
+    This four-condition comparison requires controls for every retained group.
+    ``contrast_statistics.analyze`` separately supports optional-control subsets.
+    """
     if baseline.get("scoring_mode", "full_span") != "full_span" or pll.get("scoring_mode") != "pll":
         raise ValueError("comparison requires full_span baseline and pll scores")
+    # Each run must be an authentic, fully accounted-for score file for THIS manifest (this
+    # also verifies the manifest). The checks below compare the two runs with each other.
     for document in (baseline, pll):
-        if document["manifest_sha256"] != manifest["manifest_sha256"]:
-            raise ValueError("scores do not match the frozen manifest")
+        verify_scores(document, manifest)
     if baseline["fold"] != pll["fold"]:
         raise ValueError("score folds differ")
     for key in ("checkpoint_sha256", "exposure_sha256", "reconstructed_train_config"):
@@ -57,6 +61,12 @@ def compare_scores(baseline, pll, manifest, *, n_resamples=20000, seed=42, alpha
         raise ValueError("scored groups, variants, or measurements differ")
     options = dict(n_resamples=n_resamples, seed=seed, alpha=alpha)
     native = [group_stats(doc, manifest) for doc in (baseline, pll)]
+    if not native[0]:
+        raise ValueError("no groups survive the population filters")
+    controls = control_population(native[0], manifest)
+    if controls["n_excluded_groups"]:
+        raise ValueError("readout comparison requires a declared antigen_control for every retained "
+                         "native group; use contrast_statistics.analyze for optional-control subsets")
     substituted = [group_stats(doc, manifest, score_key="substituted_unmeasured", verify=False)
                    for doc in (baseline, pll)]
     # All four conditions must contribute exactly the same paired groups.

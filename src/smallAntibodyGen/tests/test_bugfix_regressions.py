@@ -119,6 +119,7 @@ def test_mlm_loss_all_ignored_is_finite_zero(tokenizer):
     assert torch.isfinite(loss)  # pre-fix: 0/0 == NaN
     assert float(loss.detach()) == 0.0
     loss.backward()  # differentiable zero, no NaN gradients
+    torch.testing.assert_close(logits.grad, torch.zeros_like(logits))
 
 
 def test_cross_attention_mlm_loss_all_ignored_is_finite_zero(tokenizer):
@@ -130,31 +131,30 @@ def test_cross_attention_mlm_loss_all_ignored_is_finite_zero(tokenizer):
     loss = model.compute_mlm_loss(logits, labels)
     assert torch.isfinite(loss)
     assert float(loss.detach()) == 0.0
+    loss.backward()
+    torch.testing.assert_close(logits.grad, torch.zeros_like(logits))
 
 
 # --------------------------------------------------------------------------- #
 # Metric pooling
 # --------------------------------------------------------------------------- #
-def test_masked_accuracy_counts_pool_correctly(project_root):
+def test_masked_accuracy_counts_return_correct_and_total_per_batch(project_root):
+    # Pooling across batches is asserted on the real training and evaluation
+    # paths (test_training_objective_resume.py); this pins the per-batch counts
+    # they are built from, including that -100 labels are not counted at all.
     mlm_train = _load_script(project_root, "mlm_train")
     vocab = 4
-    # Batch 1: 1 masked token, correct. Batch 2: 3 masked tokens, all wrong.
-    logits1 = torch.zeros(1, 1, vocab)
-    logits1[0, 0, 2] = 10.0
-    labels1 = torch.tensor([[2]])
-    logits2 = torch.zeros(1, 3, vocab)
+    # Batch 1: 1 masked token, correct, plus 2 ignored positions.
+    logits1 = torch.zeros(1, 3, vocab)
+    logits1[0, 1, 2] = 10.0
+    labels1 = torch.tensor([[-100, 2, -100]])
+    # Batch 2: 3 masked tokens, all wrong, plus 1 ignored position.
+    logits2 = torch.zeros(1, 4, vocab)
     logits2[:, :, 0] = 10.0
-    labels2 = torch.tensor([[1, 1, 1]])
+    labels2 = torch.tensor([[1, -100, 1, 1]])
 
-    c1, t1 = mlm_train.masked_accuracy_counts(logits1, labels1)
-    c2, t2 = mlm_train.masked_accuracy_counts(logits2, labels2)
-    assert (c1, t1) == (1, 1)
-    assert (c2, t2) == (0, 3)
-    pooled = (c1 + c2) / (t1 + t2)
-    mean_of_means = (c1 / t1 + c2 / t2) / 2
-    assert pooled == pytest.approx(0.25)      # token-pooled truth
-    assert mean_of_means == pytest.approx(0.5)  # the biased value we removed
-    assert pooled != mean_of_means
+    assert mlm_train.masked_accuracy_counts(logits1, labels1) == (1, 1)
+    assert mlm_train.masked_accuracy_counts(logits2, labels2) == (0, 3)
 
 
 # --------------------------------------------------------------------------- #
@@ -163,15 +163,26 @@ def test_masked_accuracy_counts_pool_correctly(project_root):
 def test_build_optimizer_excludes_norms_and_biases_from_decay(project_root):
     mlm_train = _load_script(project_root, "mlm_train")
     model = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.LayerNorm(8))
-    cfg = mlm_train.TrainConfig(data_path="x", weight_decay=0.123)
+    cfg = mlm_train.TrainConfig(data_path="x", weight_decay=0.123, learning_rate=.1)
     opt = mlm_train.build_optimizer(model, cfg)
 
     groups = {g["weight_decay"]: g for g in opt.param_groups}
     assert set(groups) == {0.123, 0.0}
-    n_no_decay = sum(p.dim() < 2 for p in model.parameters())
-    n_decay = sum(p.dim() >= 2 for p in model.parameters())
-    assert len(groups[0.0]["params"]) == n_no_decay  # both biases + LayerNorm w/b
-    assert len(groups[0.123]["params"]) == n_decay
+    # Counts alone would miss swapping a bias with the linear matrix.
+    assert {id(p) for p in groups[0.0]["params"]} == {
+        id(model[0].bias), id(model[1].weight), id(model[1].bias),
+    }
+    assert {id(p) for p in groups[0.123]["params"]} == {id(model[0].weight)}
+    # With zero gradients the only update is AdamW's decoupled decay. Start
+    # biases away from zero so incorrect decay is observable there as well.
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.fill_(2.)
+            parameter.grad = torch.zeros_like(parameter)
+    opt.step()
+    torch.testing.assert_close(model[0].weight, torch.full_like(model[0].weight, 2 * (1 - .1 * .123)))
+    for parameter in (model[0].bias, model[1].weight, model[1].bias):
+        torch.testing.assert_close(parameter, torch.full_like(parameter, 2.), rtol=0, atol=0)
 
 
 # --------------------------------------------------------------------------- #
@@ -208,19 +219,49 @@ def test_warmup_disabled_returns_no_scheduler(project_root):
 # --------------------------------------------------------------------------- #
 # Checkpoint state: scaler + RNG round-trip (faithful resume)
 # --------------------------------------------------------------------------- #
-def test_checkpoint_persists_and_restores_rng_and_scaler(project_root, tmp_path):
+@pytest.fixture
+def restore_global_rng():
+    """Leave the process-global Python / NumPy / torch-CPU generators as found."""
+    py_state, np_state, th_state = random.getstate(), np.random.get_state(), torch.get_rng_state()
+    try:
+        yield
+    finally:
+        random.setstate(py_state)
+        np.random.set_state(np_state)
+        torch.set_rng_state(th_state)
+
+
+def _seed_cpu_generators(seed: int) -> None:
+    # torch.manual_seed would seed every CUDA device too; this touches the CPU generator only.
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.set_rng_state(torch.Generator().manual_seed(seed).get_state())
+
+
+def test_checkpoint_persists_and_restores_rng_and_scaler(
+    project_root, tmp_path, restore_global_rng, cpu_only_cuda
+):
     mlm_train = _load_script(project_root, "mlm_train")
     model = torch.nn.Linear(4, 4)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
-    scaler = torch.amp.GradScaler("cuda", enabled=False)
+    # An ENABLED scaler with a non-default state: a disabled one serializes to {},
+    # which would make the scale round-trip below a tautology.
+    scaler = torch.amp.GradScaler(
+        "cpu", init_scale=2.0**10, growth_factor=3.0, backoff_factor=0.25, growth_interval=7
+    )
+    assert scaler.is_enabled()
+    saved_scaler_state = scaler.state_dict()
+    assert saved_scaler_state
     cfg = mlm_train.TrainConfig(data_path="x")
 
-    random.seed(123)
-    np.random.seed(123)
-    torch.manual_seed(123)
+    _seed_cpu_generators(123)
+    # Advance every generator so the saved position is not simply "just seeded".
     _ = [random.random() for _ in range(5)]
+    _ = np.random.random(5)
+    _ = torch.rand(5)
     py_state, np_state, th_state = random.getstate(), np.random.get_state(), torch.get_rng_state()
     expected_py = [random.random() for _ in range(3)]
+    expected_np = np.random.random(3)
     expected_th = torch.rand(3)
     random.setstate(py_state)
     np.random.set_state(np_state)
@@ -231,16 +272,25 @@ def test_checkpoint_persists_and_restores_rng_and_scaler(project_root, tmp_path)
                               scaler=scaler, scheduler=None)
 
     payload = torch.load(ckpt_path, map_location="cpu")
-    assert "scaler_state_dict" in payload and payload["scaler_state_dict"] is not None
-    assert "scheduler_state_dict" in payload
+    assert payload["scaler_state_dict"] == saved_scaler_state
     assert payload["rng_state"] is not None
 
-    random.seed(999)
-    np.random.seed(999)
-    torch.manual_seed(999)
+    _seed_cpu_generators(999)
+    # Each generator really moved, so a restore that does nothing cannot pass below.
+    assert random.getstate() != py_state
+    assert not np.array_equal(np.random.get_state()[1], np_state[1])
+    assert not torch.equal(torch.get_rng_state(), th_state)
     mlm_train.restore_rng_state(payload["rng_state"])
     assert [random.random() for _ in range(3)] == expected_py
-    assert torch.allclose(torch.rand(3), expected_th)
+    np.testing.assert_array_equal(np.random.random(3), expected_np)
+    assert torch.equal(torch.rand(3), expected_th)
+
+    # The scale comes back through the production loader into a differently
+    # configured scaler, not merely into the payload.
+    fresh_scaler = torch.amp.GradScaler("cpu")
+    assert fresh_scaler.state_dict() != saved_scaler_state
+    mlm_train.load_checkpoint(ckpt_path, torch.nn.Linear(4, 4), scaler=fresh_scaler)
+    assert fresh_scaler.state_dict() == saved_scaler_state
 
 
 # --------------------------------------------------------------------------- #
@@ -419,22 +469,24 @@ def test_candidate_to_json_records_guidance_provenance(project_root):
 
     guided = hcdr3_infill.candidate_to_json(
         record=_Rec(), true_span=span, length_mode="fixed", candidate=candidate,
-        guidance_strength=5.0, guidance_order="confidence",
+        guidance_strength=5.0, guidance_order="confidence", guidance_target=0,
     )
     plain = hcdr3_infill.candidate_to_json(
         record=_Rec(), true_span=span, length_mode="fixed", candidate=candidate,
     )
     assert guided["guidance_strength"] == 5.0
     assert guided["guidance_order"] == "confidence"
+    assert guided["guidance_target"] == 0  # the steered-toward class, reported only while active
     assert plain["guidance_strength"] == 0.0
     assert plain["guidance_order"] is None
+    assert plain["guidance_target"] is None  # the default target is not reported for unguided rows
 
 
 # --------------------------------------------------------------------------- #
 # End-to-end: the coordinated train-loop / checkpoint cluster
 # --------------------------------------------------------------------------- #
 def test_train_one_epoch_evaluate_checkpoint_integration(
-    project_root, tmp_path, tokenizer, write_processed_jsonl_gz
+    project_root, tmp_path, tokenizer, write_processed_jsonl_gz, cpu_only_cuda
 ):
     mlm_train = _load_script(project_root, "mlm_train")
     from smallAntibodyGen.data.MLMCollator import OASSequenceDataset
@@ -561,13 +613,22 @@ def test_default_score_checkpoint_is_repo_anchored_and_matches_stage3(project_ro
 
 
 def test_prepare_antibody_antigen_has_strict_units_flag(project_root, monkeypatch):
-    # Mirror BUG-11: --strict-units was read via getattr but never defined, so the
-    # KD-unit escalation guard was unreachable.
+    # The historical flag remains accepted; explicit units are now the default
+    # and legacy magnitude inference requires a separate affirmative flag.
     paa = _load_script(project_root, "prepare_antibody_antigen")
     monkeypatch.setattr(sys, "argv", ["prepare_antibody_antigen", "--strict-units"])
     assert paa.parse_args().strict_units is True
     monkeypatch.setattr(sys, "argv", ["prepare_antibody_antigen"])
-    assert paa.parse_args().strict_units is False
+    defaults = paa.parse_args()
+    assert defaults.strict_units is False
+    assert defaults.legacy_kd_unit_heuristic is False
+    assert defaults.kd_units_json is None
+    monkeypatch.setattr(sys, "argv", ["prepare_antibody_antigen", "--legacy-kd-unit-heuristic"])
+    assert paa.parse_args().legacy_kd_unit_heuristic is True
+    monkeypatch.setattr(sys, "argv", ["prepare_antibody_antigen", "--strict-units",
+                                      "--legacy-kd-unit-heuristic"])
+    with pytest.raises(SystemExit):
+        paa.parse_args()
 
 
 def test_probe_size_never_swallows_small_training_sets(project_root):

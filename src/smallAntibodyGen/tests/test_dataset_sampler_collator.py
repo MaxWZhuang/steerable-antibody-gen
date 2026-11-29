@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 import torch
 
 from smallAntibodyGen.data.MLMCollator import (
@@ -275,13 +278,18 @@ def test_dataset_derives_bool_and_kd_threshold_affinity_strength_annotations(
 
 
 def test_sampler_batches_are_chain_homogeneous_and_length_bucketed(tmp_path: Path, tokenizer, write_processed_jsonl_gz):
+    """Batch encoded lengths, not raw residues; emit each loaded row exactly once.
+
+    Four and five residues share a raw-length bucket, but their seven/eight
+    tokens straddle its edge. Five and eight residues do the opposite. These
+    hand-enumerated buckets cannot pass if the sampler is empty or uses raw length.
+    """
     records = [
-        make_processed_record(tokenizer, "A" * 100, "IGH", "heavy"),
-        make_processed_record(tokenizer, "A" * 103, "IGH", "heavy"),
-        make_processed_record(tokenizer, "A" * 116, "IGH", "heavy"),
-        make_processed_record(tokenizer, "A" * 119, "IGH", "heavy"),
-        make_processed_record(tokenizer, "A" * 80, "IGK", "light"),
-        make_processed_record(tokenizer, "A" * 83, "IGK", "light"),
+        make_processed_record(tokenizer, "A" * 4, "IGH", "heavy"),
+        make_processed_record(tokenizer, "A" * 5, "IGH", "heavy"),
+        make_processed_record(tokenizer, "A" * 8, "IGH", "heavy"),
+        make_processed_record(tokenizer, "C" * 5, "IGK", "light"),
+        make_processed_record(tokenizer, "C" * 8, "IGK", "light"),
     ]
     data_path = write_processed_jsonl_gz(tmp_path / "processed.jsonl.gz", records)
     ds = OASSequenceDataset(data_path, split="train")
@@ -294,10 +302,82 @@ def test_sampler_batches_are_chain_homogeneous_and_length_bucketed(tmp_path: Pat
         seed=42,
     )
 
-    for batch_indices in sampler:
-        recs = [ds[i] for i in batch_indices]
-        assert len({r.chain_group for r in recs}) == 1
-        assert len({r.length // 8 for r in recs}) == 1
+    batches = list(sampler)
+    assert Counter(i for batch in batches for i in batch) == Counter(range(5))
+    assert len(sampler) == len(batches) == 3
+    assert {frozenset(batch) for batch in batches} == {
+        frozenset({0}), frozenset({1, 2}), frozenset({3, 4}),
+    }
+
+
+def _sampler_population():
+    # Four distinct (chain, token bucket) populations have 5, 3, 2 and 1 rows.
+    # The sampler only needs these record fields; no tokenizer or model is involved.
+    specifications = [("heavy", 10, 7)] * 5 + [("heavy", 18, 15)] * 3
+    specifications += [("light", 10, 7)] * 2 + [("paired", 10, 5)]
+    return SimpleNamespace(records=[
+        SimpleNamespace(chain_group=chain, token_length=tokens, length=residues)
+        for chain, tokens, residues in specifications
+    ])
+
+
+@pytest.mark.parametrize("drop_last, expected_batches, expected_rows", [
+    (False, 7, (5, 3, 2, 1)),
+    (True, 4, (4, 2, 2, 0)),
+])
+def test_sampler_counts_and_drop_last_preserve_the_expected_population(
+    drop_last, expected_batches, expected_rows
+):
+    """Drop only each bucket's residual, never duplicate rows or merge residuals.
+
+    With batches of two, populations 5/3/2/1 require 3/2/1/1 batches, or
+    2/1/1/0 when dropping residuals. Which shuffled rows are dropped is unspecified.
+    """
+    sampler = ChainLengthBucketBatchSampler(
+        _sampler_population(), batch_size=2, bucket_width=8,
+        drop_last=drop_last, seed=17,
+    )
+    assert len(sampler) == expected_batches
+    batches = list(sampler)
+    assert len(batches) == expected_batches
+    emitted = Counter(i for batch in batches for i in batch)
+    assert all(count == 1 for count in emitted.values()), "a training row was repeated"
+    assert set(emitted) <= set(range(11)), "sampler invented an index"
+    populations = [set(range(5)), set(range(5, 8)), {8, 9}, {10}]
+    assert tuple(sum(emitted[i] for i in group) for group in populations) == expected_rows
+    if not drop_last:
+        assert emitted == Counter(range(11))
+    for batch in batches:
+        assert 1 <= len(batch) <= 2
+        if drop_last:
+            assert len(batch) == 2
+        assert any(set(batch) <= group for group in populations)
+
+
+def test_sampler_epoch_shuffle_is_reproducible_without_changing_membership():
+    """Epoch changes can reorder batches, while a repeated seed/epoch replays them.
+
+    Compare observable orders without pinning random.Random's exact permutation.
+    Completeness is checked independently at every epoch.
+    """
+    dataset = _sampler_population()
+    first = ChainLengthBucketBatchSampler(dataset, batch_size=2, seed=47)
+    second = ChainLengthBucketBatchSampler(dataset, batch_size=2, seed=47)
+    initial = list(first)
+    assert initial == list(first) == list(second)
+    orders = [initial]
+    for epoch in (1, 2):
+        first.set_epoch(epoch)
+        second.set_epoch(epoch)
+        current = list(first)
+        assert current == list(second)
+        orders.append(current)
+    for batches in orders:
+        assert Counter(i for batch in batches for i in batch) == Counter(range(11))
+        assert len(batches) == 7
+    assert any(order != initial for order in orders[1:]), "set_epoch never changed the shuffle"
+    first.set_epoch(0)
+    assert list(first) == initial
 
 
 def test_collator_returns_expected_shapes(tmp_path: Path, tokenizer, write_processed_jsonl_gz):
@@ -454,6 +534,13 @@ def test_full_span_hcdr3_masking_masks_all_and_only_hcdr3_positions(
     assert batch["hcdr3_original"] == [cdr3]
     for pos in hcdr3_token_positions:
         assert input_ids[pos].item() == tokenizer.mask_id
+    # Target locations alone do not establish what the model is learning: the
+    # labels must be the original residues, and the unmasked scaffold must survive.
+    assert [labels[pos].item() for pos in sorted(hcdr3_token_positions)] == [
+        tokenizer.token_to_id[aa] for aa in cdr3
+    ]
+    expected_tokens = ["[CLS]", "[IGH]", *sequence[:4], *(["[MASK]"] * 8), *sequence[12:], "[EOS]"]
+    assert input_ids.tolist() == [tokenizer.token_to_id[token] for token in expected_tokens]
 
 
 def test_full_span_hcdr3_masking_uses_heavy_offsets_for_paired_records(
@@ -491,6 +578,14 @@ def test_full_span_hcdr3_masking_uses_heavy_offsets_for_paired_records(
     assert targeted_positions == expected_positions
     assert max(targeted_positions) < sep_position
     assert batch["input_ids"][0, sep_position].item() == tokenizer.sep_id
+    assert [labels[pos].item() for pos in sorted(expected_positions)] == [
+        tokenizer.token_to_id[aa] for aa in "CARDRST"
+    ]
+    expected_tokens = (
+        ["[CLS]", "[IGH]", *"HHHH", *(["[MASK]"] * 7), *"YYYY", "[SEP]", "[IGK]"]
+        + list(light_sequence) + ["[EOS]"]
+    )
+    assert batch["input_ids"][0].tolist() == [tokenizer.token_to_id[token] for token in expected_tokens]
 
 
 def test_attention_mask_matches_padding(tmp_path: Path, tokenizer, write_processed_jsonl_gz):
@@ -518,6 +613,10 @@ def test_attention_mask_matches_padding(tmp_path: Path, tokenizer, write_process
 
 
 def test_sampler_groups_paired_records_by_paired_bucket(tmp_path: Path, write_processed_jsonl_gz):
+    """Paired tokens include five specials: 195/197 share a bucket, 220 does not.
+
+    Raw residue lengths 190/192 would wrongly separate the first two records.
+    """
     records = [
         make_processed_pair_record("A" * 100, "C" * 90),
         make_processed_pair_record("A" * 101, "C" * 91),
@@ -534,10 +633,10 @@ def test_sampler_groups_paired_records_by_paired_bucket(tmp_path: Path, write_pr
         seed=42,
     )
 
-    for batch_indices in sampler:
-        recs = [ds[i] for i in batch_indices]
-        assert len({r.chain_group for r in recs}) == 1
-        assert {r.chain_group for r in recs} == {"paired"}
+    batches = list(sampler)
+    assert Counter(i for batch in batches for i in batch) == Counter(range(3))
+    assert len(sampler) == len(batches) == 2
+    assert {frozenset(batch) for batch in batches} == {frozenset({0, 1}), frozenset({2})}
 
 
 def test_collator_can_shuffle_paired_examples(tmp_path: Path, tokenizer, write_processed_jsonl_gz):

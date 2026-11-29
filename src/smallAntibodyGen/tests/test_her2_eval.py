@@ -4,6 +4,9 @@ Pure numpy; no model, no GPU, no download.
 """
 from __future__ import annotations
 
+import itertools
+import math
+
 import numpy as np
 import pytest
 
@@ -42,12 +45,46 @@ def test_auroc_is_undefined_with_a_single_class():
 
 
 def test_precision_at_k_breaks_ties_deterministically():
-    tied = np.array([1.0, 1.0, 1.0, 1.0])
-    first = evaluation.precision_at_k(tied, LABELS, KEYS, 2)
-    second = evaluation.precision_at_k(tied, LABELS, KEYS[::-1], 2)
-    assert first == pytest.approx(0.5)
-    assert second == pytest.approx(0.5)
-    assert evaluation.precision_at_k(tied, LABELS, KEYS, 99) is None
+    # The first slot is earned by score; a/b/c tie for the remaining slot.
+    # Only a is positive in that tie, so input order or reverse ordering changes
+    # the answer. Permute whole rows to preserve each sequence's label.
+    scores = np.array([1.0, 1.0, 1.0, 2.0])
+    labels = np.array([1, 0, 0, 1])
+    for order in itertools.permutations(range(4)):
+        rows = list(order)
+        assert evaluation.precision_at_k(scores[rows], labels[rows], KEYS[rows], 2) == 1.
+        assert evaluation.precision_at_k(scores[rows], labels[rows], KEYS[rows], 3) == pytest.approx(2 / 3)
+    assert evaluation.precision_at_k(scores, labels, KEYS, 99) is None
+
+
+def test_rank_metrics_use_threshold_groups_and_half_credit_for_partial_ties():
+    # Descending blocks have (positive, total) counts (1, 2), (1, 1), (0, 2).
+    # AP = (1/2 recall gained)*(1/2 precision) + (1/2)*(2/3) = 7/12.
+    # Across six positive/negative pairs there are four wins and one tie: 3/4 AUC.
+    scores = np.array([3., 3., 2., 1., 1.])
+    labels = np.array([1, 0, 1, 0, 0])
+    keys = np.array(["a", "b", "c", "d", "e"])
+    for order in itertools.permutations(range(5)):
+        rows = list(order)
+        result = evaluation.rank_metrics(scores[rows], labels[rows], keys[rows], k_values=(3,))
+        assert result["average_precision"] == pytest.approx(7 / 12)
+        assert result["auroc"] == pytest.approx(3 / 4)
+        assert result["precision_at_k"]["3"] == pytest.approx(2 / 3)
+        assert (result["n"], result["positives"], result["negatives"]) == (5, 2, 3)
+
+
+def test_paired_bootstrap_cancels_identically_ranked_scorers_in_every_draw():
+    # These have the same ranking, but mixed labels make each individual metric
+    # vary with the sampled rows. Independent resampling invents a difference.
+    scores = np.array([5., 1., 4., 2., 3.])
+    result = evaluation.bootstrap_paired_differences(
+        {"a": scores, "b": 7 * scores + 13}, np.array([1, 1, 0, 0, 1]),
+        np.array(list("abcde")), [("a", "b")], draws=60, seed=19)
+    assert 0 < result["draws_used"] <= 60
+    for metric in ("auroc", "average_precision"):
+        entry = result["differences"]["a_minus_b"][metric]
+        assert [entry[key] for key in ("observed", "bootstrap_mean", "ci_low", "ci_high")] == [0.] * 4
+        assert entry["excludes_zero"] is False
 
 
 def test_bootstrap_observed_is_the_point_difference_not_the_bootstrap_mean():
@@ -112,9 +149,23 @@ def test_unlabelled_splits_are_counted_but_not_rated():
 
 
 def test_clopper_pearson_handles_the_zero_and_full_branches():
-    assert evaluation.clopper_pearson(0, 10)["ci_low"] == 0.0
-    assert evaluation.clopper_pearson(10, 10)["ci_high"] == 1.0
+    # P(no successes)=(1-p)^10 and P(all successes)=p^10. Inverting
+    # their 2.5% tails gives independent endpoints without a beta-CDF oracle.
+    zero, full = evaluation.clopper_pearson(0, 10), evaluation.clopper_pearson(10, 10)
+    assert zero["ci_low"] == 0.0
+    assert zero["ci_high"] == pytest.approx(1 - 0.025 ** 0.1)
+    assert full["ci_high"] == 1.0
+    assert full["ci_low"] == pytest.approx(0.025 ** 0.1)
     assert evaluation.clopper_pearson(0, 0)["rate"] is None
+
+
+def test_monte_carlo_kl_reports_sample_standard_error_over_draws():
+    # Log ratios -2, 1, 4 have mean 1 and sample variance 9. This also
+    # distinguishes standard deviation from SE, and sample from population variance.
+    result = evaluation.monte_carlo_kl([-8., -4., -2.], [-6., -5., -6.])
+    assert result["kl_nats"] == 1.
+    assert result["standard_error"] == pytest.approx(math.sqrt(3))
+    assert result["draws"] == 3
 
 
 def test_generation_record_cannot_carry_an_affinity():
@@ -227,6 +278,42 @@ def test_a_tie_is_broken_toward_the_earlier_budget():
              "early": {"budget_seconds": 180.0, "eligible": True, "val_average_precision": 0.5}}
     chosen = evaluation.select_within_budget(table, budgets=[600])
     assert chosen["600"]["selected"] == "early"
+
+
+def test_equal_budget_equal_metric_selection_is_independent_of_record_order():
+    table = {
+        "zeta": {"budget_seconds": 180., "eligible": True, "val_average_precision": .7},
+        "alpha": {"budget_seconds": 180., "eligible": True, "val_average_precision": .7},
+        "higher": {"budget_seconds": 180., "eligible": False, "val_average_precision": .9},
+    }
+    for names in itertools.permutations(table):
+        chosen = evaluation.select_within_budget({name: table[name] for name in names}, budgets=[180])
+        assert chosen["180"]["selected"] == "alpha"
+        assert chosen["180"]["value"] == .7
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -float("inf")])
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError,
+    reason="select_within_budget currently accepts nonfinite validation metrics.")
+def test_nonfinite_validation_metric_cannot_be_promoted_to_a_checkpoint_winner(invalid):
+    # None already means unavailable. NaN/Infinity instead mean invalid evidence;
+    # Rejecting the input or explicitly excluding the invalid record are both
+    # acceptable. The contract is about the winner, not the exception policy.
+    table = {
+        "invalid": {"budget_seconds": 180., "eligible": True, "val_average_precision": invalid},
+        "valid": {"budget_seconds": 180., "eligible": True, "val_average_precision": .7},
+    }
+    for candidates in (table, {"invalid": table["invalid"]}):
+        try:
+            result = evaluation.select_within_budget(candidates, budgets=[180])["180"]
+        except ValueError:
+            continue
+        if "valid" in candidates:
+            assert result["selected"] == "valid" and math.isfinite(result["value"])
+        else:
+            assert result["selected"] is None and result.get("reason"), (
+                "an all-invalid population must have no winner and explain its absence")
 
 
 def test_a_missing_metric_is_not_selectable():

@@ -71,15 +71,31 @@ def test_esm_adapter_without_transformers_raises_helpful_error():
     not TRANSFORMERS_AVAILABLE,
     reason="transformers not installed (optional 'esm' extra)",
 )
-def test_esm_adapter_encodes_with_cls_and_respects_max_length():
-    try:
-        adapter = build_antigen_tokenizer(
-            "esm", AminoAcidTokenizer(), "facebook/esm2_t6_8M_UR50D"
-        )
-    except OSError:
-        pytest.skip("ESM tokenizer weights unavailable (offline)")
+@pytest.mark.parametrize("sequence, max_length, expected", [
+    ("  aCmW\n", 6, [0, 5, 6, 7, 4, 2]),  # exact fit, including both specials
+    ("ACMW", 5, [0, 5, 6, 7, 2]),          # one residue clipped, EOS retained
+    ("ACMW", 3, [0, 5, 2]),                # budget reserves CLS and EOS
+    ("ACMW", 2, [0, 2]),
+    ("", 2, [0, 2]),                      # empty antigen still has a summary token
+])
+def test_esm_adapter_preserves_native_ids_specials_and_truncation(
+    tmp_path, sequence, max_length, expected
+):
+    """Exercise the real native tokenizer and AutoTokenizer load entirely offline.
 
-    ids = adapter.encode(ANTIGEN, max_length=16)
-    assert isinstance(ids, list) and all(isinstance(i, int) for i in ids)
-    assert len(ids) <= 16
-    assert isinstance(adapter.pad_id, int)
+    IDs come from the literal vocabulary file order, not from another encode
+    call. Unequal residue IDs expose scratch-token substitution or reordering;
+    exact output exposes empty results, missing specials and wrong truncation.
+    This checks the adapter contract, not any pretrained model's quality.
+    """
+    from transformers import EsmTokenizer
+
+    local = tmp_path / "native-esm"
+    local.mkdir()
+    vocab = local / "vocab.txt"
+    vocab.write_text("<cls>\n<pad>\n<eos>\n<unk>\nW\nA\nC\nM\n<mask>\n", encoding="utf-8")
+    EsmTokenizer(vocab_file=str(vocab)).save_pretrained(local)
+    adapter = build_antigen_tokenizer("esm", AminoAcidTokenizer(), str(local))
+
+    assert adapter.pad_id == 1
+    assert adapter.encode(sequence, max_length=max_length) == expected

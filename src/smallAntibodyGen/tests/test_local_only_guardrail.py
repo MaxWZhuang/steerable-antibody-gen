@@ -12,6 +12,8 @@ under this policy. That turns the rule from a description into a standing check.
 from __future__ import annotations
 
 import importlib.util
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -37,7 +39,15 @@ def guard(project_root: Path):
         "docs/PLAN-steering-prerequisites.md",
         "docs/research/whatever.md",
         "CLAUDE.md",
+        "AGENTS.md",
+        "nested/AGENTS.md",
         ".claude/settings.local.json",
+        ".claude-codex-loop/runs/review.json",
+        ".venv/pyvenv.cfg",
+        ".env",
+        "nested/.env",
+        "models/model.safetensors",
+        "models/pytorch_model.bin",
         "outputs/J02-and-Ruling4-corpus-evidence.md",
         "outputs/gpu-memory-probe.json",
         "checkpoints/mlm_3m_unpaired_v5/best.pt",
@@ -138,29 +148,105 @@ def test_main_exits_zero_on_clean_paths(guard):
     assert guard.main(["src/a.py"]) == 0
 
 
-def test_this_repository_head_is_clean_under_the_policy(guard, project_root: Path):
+@pytest.fixture
+def git_repo(tmp_path, monkeypatch):
+    """Exercise real Git quoting and rename detection, independent of user config."""
+    if shutil.which("git") is None:
+        pytest.skip("git is unavailable")
+    monkeypatch.chdir(tmp_path)
+
+    def run(*args):
+        return subprocess.run(
+            ["git", "-c", "user.name=Guardrail test", "-c", "user.email=test@example.invalid",
+             "-c", "core.hooksPath=", "-c", "commit.gpgsign=false", *args],
+            check=True, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+
+    run("init", "-q")
+    run("config", "core.quotePath", "true")
+    run("config", "diff.renames", "true")
+    return tmp_path, run
+
+
+def test_staged_rename_into_internal_directory_is_blocked(guard, git_repo):
+    root, git = git_repo
+    (root / "allowed.py").write_text("value = 1\n", encoding="utf-8")
+    git("add", "allowed.py")
+    git("commit", "-qm", "initial")
+    (root / "docs").mkdir()
+    git("mv", "allowed.py", "docs/renamed.py")
+    assert guard.staged_paths() == ["docs/renamed.py"]
+    assert guard.main([]) == 1
+
+
+def test_private_outputs_and_credentials_stay_local_even_if_force_added(guard, git_repo, project_root):
+    """Ordinary Git discovery and the guard on a forced add must agree on the actual files."""
+    root, git = git_repo
+    shutil.copyfile(project_root.parents[1] / ".gitignore", root / ".gitignore")
+    private = {
+        "output/pdf/antibody-project-brief.pdf", "tmp/pdfs/review.png",
+        "nested/.env.production", "nested/.env.d/token", "nested/.netrc", ".pypirc",
+        "certs/identity.PEM", "certs/identity.key", "certs/identity.p12",
+        "certs/identity.pfx", "certs/identity.ppk", ".ssh/id_ed25519_sk",
+        "scripts/export_project_brief.py", "scripts/export_project_brief_pdf.py",
+        "src/smallAntibodyGen/tests/README.md", "src/smallAntibodyGen/tests/COVERAGE_MAP.md",
+        "src/smallAntibodyGen/tests/coverage/report.json",
+    }
+    public = {
+        "scripts/export_model.py", "src/smallAntibodyGen/tests/test_coverage.py",
+        "specs/benchmarks/example.json", "src/output.py", "src/tmp.py",
+        "fixtures/id_ed25519_sk.pub", "README.md",
+    }
+    for path in private | public:
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("fixture\n", encoding="utf-8")
+    visible = git("-c", "core.excludesFile=", "ls-files", "--others", "--exclude-standard")
+    assert set(visible.stdout.splitlines()) == public | {".gitignore"}
+
+    git("add", "--force", "--", ".")
+    assert {path for path, _ in guard.check(guard.staged_paths())} == private
+
+
+def test_unicode_internal_paths_are_checked_in_index_and_commit(guard, git_repo):
+    root, git = git_repo
+    path = "docs/内部 notes.md"
+    (root / "docs").mkdir()
+    (root / path).write_text("private\n", encoding="utf-8")
+    git("add", path)
+    assert guard.staged_paths() == [path]
+    assert guard.main([]) == 1
+    git("commit", "-qm", "fixture")
+    assert guard.tree_paths("HEAD") == [path]
+    assert guard.main(["--ref", "HEAD"]) == 1
+
+
+def test_deleting_an_internal_file_is_allowed(guard, git_repo):
+    root, git = git_repo
+    (root / "AGENTS.md").write_text("private\n", encoding="utf-8")
+    git("add", "AGENTS.md")
+    git("commit", "-qm", "fixture")
+    git("rm", "AGENTS.md")
+    assert guard.staged_paths() == []
+    assert guard.main([]) == 0
+
+
+def test_this_repository_head_is_clean_under_the_policy(guard, project_root: Path, monkeypatch):
     """
     The standing check: nothing local-only may be present in the committed tree.
 
     This is what would have caught the three internal docs being tracked, and it
     runs on every clone rather than only where a hook happens to be installed.
     """
-    import subprocess
-
     repo_root = project_root.parents[1]
     if not (repo_root / ".git").exists():
         pytest.skip("not a git checkout")
-    result = subprocess.run(
-        ["git", "ls-tree", "-r", "--name-only", "HEAD"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
+    monkeypatch.chdir(repo_root)
+    try:
+        paths = guard.tree_paths("HEAD")
+    except (OSError, subprocess.CalledProcessError):
         pytest.skip("git ls-tree unavailable")
-    offenders = guard.check(
-        [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    )
+    offenders = guard.check(paths)
     assert offenders == [], (
         "local-only files are committed in HEAD: "
         + ", ".join(f"{p} [{why}]" for p, why in offenders)

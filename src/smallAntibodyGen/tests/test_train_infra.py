@@ -703,36 +703,40 @@ def test_run_architecture_manifest_covers_the_mlmconfig_only_fields(
     assert fingerprint["manifests"]["architecture"]["model_class"] == "AntibodyMLM"
 
 
+# One objective-side and one architecture-side field. That every other result-affecting
+# field moves the fingerprint is pinned, exhaustively, by test_experiment_fingerprints.py.
 @pytest.mark.parametrize("overrides, expected_field", [
     ({"mask_probability": 0.4}, "mask_probability"),
-    ({"seed": 1234}, "seed"),
     ({"d_model": 64}, "d_model"),
-    ({"use_amp": True}, "use_amp"),
-    ({"eval_batch_size": 8}, "eval_batch_size"),
-    ({"train_num_workers": 1}, "train_num_workers"),
 ])
 def test_resume_is_refused_before_any_state_is_loaded_when_a_field_changed(
-    project_root: Path, tmp_path: Path, write_processed_jsonl_gz, capsys,
+    project_root: Path, tmp_path: Path, write_processed_jsonl_gz, capsys, monkeypatch,
     overrides, expected_field,
 ):
     from smallAntibodyGen import experiment
+    from smallAntibodyGen.tests.test_update_budget import install_state_spy
 
     mlm_train = load_mlm_train_module(project_root)
     data_path = _fp_dataset(write_processed_jsonl_gz, tmp_path)
     out_dir = tmp_path / "run"
     _drive_main(mlm_train, _fp_cfg(mlm_train, data_path, out_dir))
     capsys.readouterr()
+    spy = install_state_spy(mlm_train, monkeypatch)
 
-    edited = _fp_cfg(mlm_train, data_path, out_dir, epochs=2, resume_from_last=True,
-                     **overrides)
+    # Same training horizon as the parent (the `_fp_cfg` default), so the edited field is
+    # the only difference the guard can be reacting to.
+    edited = _fp_cfg(mlm_train, data_path, out_dir, resume_from_last=True, **overrides)
     with pytest.raises(experiment.ResumeFingerprintMismatch) as excinfo:
         _drive_main(mlm_train, edited)
 
     message = str(excinfo.value)
     assert expected_field in message
+    assert ".epochs:" not in message
     # Field names and both values, not two opaque hashes.
     assert "checkpoint=" in message and "run=" in message
-    # And nothing was restored: load_checkpoint never ran.
+    # And nothing was restored: no model / optimizer / scheduler / scaler / RNG state
+    # was applied (spied on the real calls), and the progress line never printed.
+    assert spy.labels == []
     assert "[checkpoint] loaded <-" not in capsys.readouterr().out
 
 
@@ -748,16 +752,18 @@ def test_resume_is_refused_when_the_corpus_content_changed(
     _drive_main(mlm_train, _fp_cfg(mlm_train, data_path, out_dir))
 
     _fp_dataset(write_processed_jsonl_gz, tmp_path, salt="c")  # regenerated in place
-    with pytest.raises(experiment.ResumeFingerprintMismatch, match="data"):
-        _drive_main(mlm_train, _fp_cfg(mlm_train, data_path, out_dir, epochs=2,
-                                       resume_from_last=True))
+    # Same training horizon as the parent; the refusal's boilerplate also contains the
+    # word "data", so the match is anchored to the diff line of the data component.
+    with pytest.raises(experiment.ResumeFingerprintMismatch, match=r"\n  data[.:]"):
+        _drive_main(mlm_train, _fp_cfg(mlm_train, data_path, out_dir, resume_from_last=True))
 
 
 def test_resume_against_a_legacy_checkpoint_is_a_hard_error(
-    project_root: Path, tmp_path: Path, write_processed_jsonl_gz, capsys
+    project_root: Path, tmp_path: Path, write_processed_jsonl_gz, capsys, monkeypatch
 ):
     """All six checkpoints on disk predate J03: 5 top-level keys, no fingerprint."""
     from smallAntibodyGen import experiment
+    from smallAntibodyGen.tests.test_update_budget import install_state_spy
 
     mlm_train = load_mlm_train_module(project_root)
     data_path = _fp_dataset(write_processed_jsonl_gz, tmp_path)
@@ -768,13 +774,14 @@ def test_resume_against_a_legacy_checkpoint_is_a_hard_error(
     payload.pop(experiment.RUN_FINGERPRINT_KEY)
     torch.save(payload, out_dir / "last.pt")
     capsys.readouterr()
+    spy = install_state_spy(mlm_train, monkeypatch)
 
     with pytest.raises(experiment.LegacyCheckpointResumeError) as excinfo:
-        _drive_main(mlm_train, _fp_cfg(mlm_train, data_path, out_dir, epochs=2,
-                                       resume_from_last=True))
+        _drive_main(mlm_train, _fp_cfg(mlm_train, data_path, out_dir, resume_from_last=True))
     message = str(excinfo.value)
     assert experiment.RUN_FINGERPRINT_KEY in message
     assert "--init-checkpoint" in message  # points at the supported alternative
+    assert spy.labels == []  # no state applied (the real calls, not a wrapper)
     assert "[checkpoint] loaded <-" not in capsys.readouterr().out
 
 

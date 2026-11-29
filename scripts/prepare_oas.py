@@ -6,8 +6,11 @@ import gzip # read + write compressed files like .gz
 import hashlib # deterministic train/validation splitting
 import json # parsing metadata + writing output recrods
 import math
+import numbers # numeric QC flags (pandas reads 1/0 columns with blanks as floats)
+import os # atomic replace when publishing staged outputs
 import re # sequence cleaning
 import sys
+import uuid # unique staging / backup sibling names
 from pathlib import Path #filesystem handling easier
 from collections import Counter
 from typing import Dict, Iterable, Iterator, Optional, TextIO, Tuple
@@ -146,10 +149,16 @@ def detect_delimiter(path: Path) -> str:
 
 def normalize_bool(value: object) -> Optional[bool]: # cleaning truthy, falsey
     """
-    Simply boolean normalizer (data cleaning): 
-    1. if it's in the Truthy set defined above, return True
-    2. If it's in the Falsey set defined above, return False
-    3. If it's not in either one of them, return None
+    Simply boolean normalizer (data cleaning):
+    1. a real number is a flag only when it is exactly 1 (True) or exactly 0 (False);
+       every other number (2, 0.5, NaN, inf) is None. pandas reads a 1/0 column that
+       has blanks as float64, so 1.0 / 0.0 must not fall through to the text path
+       ("1.0" is in neither set below)
+    2. if its text is in the Truthy set defined above, return True
+    3. If its text is in the Falsey set defined above, return False
+    4. If it's not in either one of them, return None
+
+    Numeric strings are not coerced: "1.0" stays None.
 
     Args:
         value (object): Any kind of object
@@ -158,6 +167,12 @@ def normalize_bool(value: object) -> Optional[bool]: # cleaning truthy, falsey
         Optional[bool]: Potentially returns True/False, can also return None
     """
     if value is None:
+        return None
+    if isinstance(value, numbers.Real):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
         return None
     value = str(value).strip().upper()
     if value in TRUTHY:
@@ -834,18 +849,104 @@ def iter_oas_records(path: Path) -> Iterator[Dict[str, object]]:
 
             yield record
 
+def staging_sibling(path: Path, kind: str) -> Path:
+    """A unique sibling of ``path`` (same directory, so ``os.replace`` stays atomic per file)."""
+    return path.with_name(f"{path.name}.{uuid.uuid4().hex[:12]}.{kind}")
+
+
 class JsonlGzWriter:
+    """Gzip JSONL writer that streams to a unique sibling of ``path``.
+
+    Nothing touches ``path`` until :func:`publish_staged` promotes the staged file, so a run
+    that fails (or finds nothing to write) leaves the previous corpus untouched.
+    """
+
     def __init__(self, path: Path) -> None:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.handle = gzip.open(self.path, "wt", encoding="utf-8")
+        self.tmp_path = staging_sibling(path, "tmp")
+        self.handle = gzip.open(self.tmp_path, "wt", encoding="utf-8")
 
     def write(self, record: Dict[str, object]) -> None:
         self.handle.write(json.dumps(record) + "\n")
 
     def close(self) -> None:
         self.handle.close()
-        
+
+    def discard(self) -> None:
+        """Close and delete the staged file; a no-op once it was published."""
+        try:
+            self.handle.close()
+        finally:
+            self.tmp_path.unlink(missing_ok=True)
+
+
+def same_file(a: Path, b: Path) -> bool:
+    """True when two spellings name one file: equal resolved paths, or a hard link to it."""
+    return a.resolve() == b.resolve() or (a.exists() and b.exists() and a.samefile(b))
+
+
+def require_publishable(destinations: Iterable[Path]) -> None:
+    """Refuse a destination that exists but is not a regular file, before anything is moved.
+
+    A directory would be renamed to a ``.bak`` and replaced by a file, and the backup could
+    then not be deleted; a dangling symlink reads as absent to ``exists()`` and could not be
+    restored. ``lexists`` sees both. A symlink to a regular file is fine (the link itself is
+    what gets backed up and restored).
+    """
+    for dest in destinations:
+        if os.path.lexists(dest) and not dest.is_file():
+            raise ValueError(f"{dest} exists but is not a regular file; refusing to replace it")
+
+
+def publish_staged(staged: list[tuple[Path, Path]]) -> None:
+    """Move every ``(staged, destination)`` pair into place, or put every destination back.
+
+    Each existing destination is first renamed to a unique ``.bak`` sibling, then its staged
+    file replaces it. If any rename raises, destinations already changed are restored in
+    reverse order (a destination that did not exist is removed). If a restore itself fails
+    its backup is kept and named in the error. Backups are deleted only after every
+    replacement succeeded. This is all-or-nothing for ordinary errors, e.g. Windows refusing
+    to replace a file a reader holds open; it is NOT crash-atomic -- a killed process can
+    leave a mix of old and new files, with the old ones still present as ``.bak`` siblings.
+    Every destination is checked by :func:`require_publishable` before the first rename.
+    """
+    require_publishable(dest for _, dest in staged)
+    done: list[tuple[Path, Path | None]] = []  # (destination, its backup if it existed)
+    try:
+        for tmp_path, dest in staged:
+            backup = None
+            if dest.exists():
+                backup = staging_sibling(dest, "bak")
+                os.replace(dest, backup)
+            done.append((dest, backup))
+            os.replace(tmp_path, dest)
+    except BaseException as exc:
+        unresolved: list[str] = []
+        for dest, backup in reversed(done):
+            try:
+                if backup is not None:
+                    os.replace(backup, dest)
+                else:
+                    dest.unlink(missing_ok=True)
+            except OSError:
+                unresolved.append(
+                    f"previous {dest.name} kept at {backup}" if backup is not None
+                    else f"new {dest} could not be removed"
+                )
+        if unresolved:
+            raise RuntimeError(
+                f"publishing the staged outputs failed ({exc!r}) and the rollback was incomplete: "
+                + "; ".join(unresolved)
+            ) from exc
+        raise
+    for _, backup in done:
+        if backup is not None:
+            try:
+                backup.unlink()
+            except OSError as exc:  # the new files are in place; a stray backup is harmless
+                print(f"[warn] could not delete backup {backup}: {exc}")
+
 
 def iter_kept_records_for_file(
     path: Path,
@@ -1123,7 +1224,14 @@ def _allocate_weighted_integer_quotas(
     return {key: value for key, value in quotas.items() if value > 0}
 
 
-def count_valid_records_per_file_and_locus(input_files, args):
+def count_valid_records_per_file_and_locus(input_files, args, errored=None):
+    """Count kept records per file and locus.
+
+    Every file is read here, so this is the only pass that sees a file with no kept records
+    (corrupt, or fully filtered) -- the sampling pass skips such files because their quota is 0.
+    When ``errored`` (a set) is given, the path of each unreadable file is added to it. Row and
+    drop counters of this pass are discarded; they belong to the sampling pass.
+    """
     counts = {}
 
     file_iter = tqdm(
@@ -1135,8 +1243,11 @@ def count_valid_records_per_file_and_locus(input_files, args):
     )
     for path in file_iter:
         per_locus = Counter()
-        for record in iter_kept_records_for_file(path, args, stats=None):
+        scratch = {"files_seen": 0, "records_seen": 0, "file_errors": 0, "drop_reasons": Counter()}
+        for record in iter_kept_records_for_file(path, args, stats=scratch):
             per_locus[str(record.get("locus", "OTHER"))] += 1
+        if scratch["file_errors"] and errored is not None:
+            errored.add(path)
         counts[path] = dict(per_locus)
         file_iter.set_postfix(file=path.name, kept=sum(per_locus.values()))
 
@@ -1340,7 +1451,8 @@ def sample_with_file_quotas(
     # --------
     # PASS 1: count valid records in each file and locus
     # --------
-    counts_by_file_locus = count_valid_records_per_file_and_locus(input_files, args)
+    errored: set[Path] = set()
+    counts_by_file_locus = count_valid_records_per_file_and_locus(input_files, args, errored=errored)
     stats["valid_records_per_file"] = {
         str(path): sum(file_counts.values())
         for path, file_counts in counts_by_file_locus.items()
@@ -1386,8 +1498,10 @@ def sample_with_file_quotas(
         # counting again made the reported total exactly 2x the truth in the
         # default round_robin mode -- and any records-per-file or coverage figure
         # derived from the stats manifest was wrong by the same factor.
+        # The file totals are reconciled from distinct paths after this loop.
         file_seed = stable_seed_from_path(path, base_seed=base_seed)
         quotas_by_locus = quotas_by_file_locus.get(path, counts_by_file_locus.get(path, {}))
+        errors_before = stats["file_errors"]
         sampled_records = reservoir_sample_file(
             path=path,
             args=args,
@@ -1395,10 +1509,19 @@ def sample_with_file_quotas(
             seed=file_seed,
             stats=stats,
         )
+        if stats["file_errors"] > errors_before:
+            errored.add(path)
         file_iter.set_postfix(file=path.name, quota=quota, sampled=len(sampled_records))
 
         for record in sampled_records:
             write_record(record, writers, stats, seen)
+
+    # The counting pass read EVERY input file, including those the sampling pass skips (zero
+    # quota: corrupt, or every row filtered), so it is the only pass that can say how many
+    # distinct files were attempted and which of them failed. A file that failed in both
+    # passes still counts once. Row/drop counters above stay sampling-pass-only.
+    stats["files_seen"] = len(set(input_files))
+    stats["file_errors"] = len(errored)
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -1453,13 +1576,32 @@ def main() -> None:
     if not input_files:
         raise FileNotFoundError(f"No .csv or .csv.gz files found under {args.input_dir}")
 
-    writers = {
-        "all": JsonlGzWriter(args.output_dir / "oas_all.jsonl.gz"),
-        "IGH": JsonlGzWriter(args.output_dir / "oas_igh.jsonl.gz"),
-        "IGK": JsonlGzWriter(args.output_dir / "oas_igk.jsonl.gz"),
-        "IGL": JsonlGzWriter(args.output_dir / "oas_igl.jsonl.gz"),
-        "PAIRED": JsonlGzWriter(args.output_dir / "oas_paired.jsonl.gz"),
+    destinations = {
+        "all": args.output_dir / "oas_all.jsonl.gz",
+        "IGH": args.output_dir / "oas_igh.jsonl.gz",
+        "IGK": args.output_dir / "oas_igk.jsonl.gz",
+        "IGL": args.output_dir / "oas_igl.jsonl.gz",
+        "PAIRED": args.output_dir / "oas_paired.jsonl.gz",
     }
+    # Everything below is refused before any writer exists, so a bad path costs nothing.
+    # The stats file is published in the same transaction as the data files, so it must not
+    # be one of their destinations (the second replacement would silently clobber the first).
+    if args.stats_output is not None and any(
+        same_file(args.stats_output, dest) for dest in destinations.values()
+    ):
+        parser.error(f"--stats-output {args.stats_output} is one of the data outputs in {args.output_dir}")
+    transaction = [*destinations.values(), *([args.stats_output] if args.stats_output is not None else [])]
+    try:
+        require_publishable(transaction)
+    except ValueError as exc:
+        parser.error(str(exc))
+    # No published file may be a raw input of this run (e.g. --output-dir inside --input-dir).
+    for dest in transaction:
+        for source in input_files:
+            if same_file(dest, source):
+                parser.error(f"{dest} is a raw input file selected for this run; refusing to replace it")
+
+    writers: dict[str, JsonlGzWriter] = {}
     
     stats = {
         "files_seen": 0,
@@ -1478,6 +1620,9 @@ def main() -> None:
     seen = set()
 
     try:
+        for name, destination in destinations.items():
+            writers[name] = JsonlGzWriter(destination)
+
         if args.sampling_mode == "greedy":
             # Old behavior: fill from file 1, then file 2, etc.
             file_iter = tqdm(
@@ -1510,34 +1655,62 @@ def main() -> None:
 
     except StopIteration:
         pass
-    finally:
+    except BaseException:
+        # Construction, read or write failed: nothing was published, so only staging is removed.
+        for writer in writers.values():
+            writer.discard()
+        raise
+    staged_stats = None
+    try:
         for writer in writers.values():
             writer.close()    
-    # Convert Counters to normal dicts for JSON serialization
-    serializable_stats = {
-        "files_seen": stats["files_seen"],
-        "records_seen": stats["records_seen"],
-        "records_kept": stats["records_kept"],
-        "duplicates_dropped": stats["duplicates_dropped"],
-        "file_errors": stats.get("file_errors", 0),
-        "drop_reasons": dict(stats["drop_reasons"]),
-        "kept_by_locus": dict(stats["kept_by_locus"]),
-        "kept_by_split": dict(stats["kept_by_split"]),
-        "sequence_source_counts": dict(stats["sequence_source_counts"]),
-        "redundancy_sum_by_locus": dict(stats["redundancy_sum_by_locus"]),
-        "kept_by_source_file": dict(stats["kept_by_source_file"]),
-        "allocated_quota_per_file": stats.get("allocated_quota_per_file", {}),
-        "allocated_quota_per_file_locus": stats.get("allocated_quota_per_file_locus", {}),
-        "allocated_quota_by_locus": stats.get("allocated_quota_by_locus", {}),
-        # Derived from `writers` so the manifest can never drift from what was
-        # actually written (previously the PAIRED output was silently omitted).
-        "outputs": {name: str(writer.path) for name, writer in writers.items()},
-    }
+        # An empty corpus is a legitimate result only when every input was readable (all rows
+        # filtered). Zero records together with unreadable inputs is a failed ingestion, and
+        # publishing it would replace a good corpus with empty files.
+        if stats["records_kept"] == 0 and stats["file_errors"] > 0:
+            raise SystemExit(
+                f"No records were produced and {stats['file_errors']} of {len(input_files)} input "
+                f"file(s) could not be read; the existing outputs under {args.output_dir} were "
+                "left untouched."
+            )
 
-    if args.stats_output is not None:
-        args.stats_output.parent.mkdir(parents=True, exist_ok=True)
-        with open(args.stats_output, "w", encoding="utf-8") as f:
-            json.dump(serializable_stats, f, indent=2)
+        # Convert Counters to normal dicts for JSON serialization
+        serializable_stats = {
+            "files_seen": stats["files_seen"],
+            "records_seen": stats["records_seen"],
+            "records_kept": stats["records_kept"],
+            "duplicates_dropped": stats["duplicates_dropped"],
+            "file_errors": stats.get("file_errors", 0),
+            "drop_reasons": dict(stats["drop_reasons"]),
+            "kept_by_locus": dict(stats["kept_by_locus"]),
+            "kept_by_split": dict(stats["kept_by_split"]),
+            "sequence_source_counts": dict(stats["sequence_source_counts"]),
+            "redundancy_sum_by_locus": dict(stats["redundancy_sum_by_locus"]),
+            "kept_by_source_file": dict(stats["kept_by_source_file"]),
+            "allocated_quota_per_file": stats.get("allocated_quota_per_file", {}),
+            "allocated_quota_per_file_locus": stats.get("allocated_quota_per_file_locus", {}),
+            "allocated_quota_by_locus": stats.get("allocated_quota_by_locus", {}),
+            # Derived from `writers` (final destinations, not staging names) so the manifest
+            # can never drift from what was actually written.
+            "outputs": {name: str(writer.path) for name, writer in writers.items()},
+        }
+
+        # The data files and the optional stats file are published as one transaction.
+        staged = [(writer.tmp_path, writer.path) for writer in writers.values()]
+        if args.stats_output is not None:
+            args.stats_output.parent.mkdir(parents=True, exist_ok=True)
+            staged_stats = staging_sibling(args.stats_output, "tmp")
+            with open(staged_stats, "w", encoding="utf-8") as f:
+                json.dump(serializable_stats, f, indent=2)
+            staged.append((staged_stats, args.stats_output))
+        publish_staged(staged)
+    finally:
+        # After a successful publish every staged path is already gone, so this removes only
+        # what a failure left behind.
+        for writer in writers.values():
+            writer.discard()
+        if staged_stats is not None:
+            staged_stats.unlink(missing_ok=True)
 
     print(json.dumps(serializable_stats, indent=2))
 

@@ -13,14 +13,15 @@ claim printed for no production run at all.
 The old code was untestable by construction: every assertion had to be written
 against the helpers, which were already correct, while the broken decision lived
 inline in `main()`. So the stage gate now lives inside `report_shortcut_baselines`
-and these tests drive the real decision -- plus one test that drives the real
-`main()`, because a helper nobody calls is exactly the failure being fixed.
+and these tests drive the real decision -- plus the additivity test, whose first
+arm drives the real `main()`, because a helper nobody calls is exactly the failure
+being fixed.
 
-The second contract here is RNG neutrality. The helpers iterate DataLoaders, and
-creating a DataLoader iterator draws from the global torch RNG. The block runs
-BEFORE `build_model`, so without a snapshot/restore, switching the baselines on
-for a stage would shift every freshly-initialized parameter and the dropout
-stream -- a read-only diagnostic silently changing training results.
+The second contract here is RNG neutrality. Evaluation loaders use private
+generators, so the real helpers must leave the global torch RNG unchanged. The
+block runs BEFORE `build_model`; its defensive snapshot/restore must also protect
+initialization and dropout if a helper later adds stochastic work. A deliberately
+RNG-consuming wrapper tests that protection without depending on the old loader bug.
 """
 
 from __future__ import annotations
@@ -192,12 +193,12 @@ def _cfg(mlm_train, *, data_path: Path, stage: str, tmp_path: Path):
 
 @pytest.mark.parametrize("stage", ANTIGEN_STAGES)
 def test_every_antigen_stage_gets_its_shortcut_baseline_floor(
-    stage: str, tmp_path: Path, project_root: Path
+    stage: str, tmp_path: Path, project_root: Path, capsys
 ):
     """
     THE defect. Pre-fix only `antigen_refine` reached the invocation, so the two
     production stages -- the only stages any checked-in config runs -- printed no
-    floor at all.
+    floor at all. The report is also PRINTED, line for line, not merely returned.
     """
     mlm_train = load_mlm_train_module(project_root)
     data_path = _mixed_label_corpus(tmp_path / f"corpus_{stage}.jsonl.gz")
@@ -210,9 +211,11 @@ def test_every_antigen_stage_gets_its_shortcut_baseline_floor(
     assert len(train_dataset) > 0
     assert len(val_dataset) > 0
 
+    capsys.readouterr()  # only what the report itself prints is under test
     lines = mlm_train.report_shortcut_baselines(
         train_dataset, val_dataset, None, None, tokenizer, cfg
     )
+    captured = capsys.readouterr().out
 
     assert lines, f"stage {stage!r} produced no baseline report at all"
     joined = "\n".join(lines)
@@ -222,23 +225,6 @@ def test_every_antigen_stage_gets_its_shortcut_baseline_floor(
         "the always-positive floor -- the number Rule 4 names explicitly -- is missing"
     )
     assert "val_canonical_target_majority_acc=" in joined
-
-
-def test_report_is_printed_not_merely_returned(tmp_path: Path, project_root: Path, capsys):
-    mlm_train = load_mlm_train_module(project_root)
-    data_path = _mixed_label_corpus(tmp_path / "corpus_print.jsonl.gz")
-    cfg = _cfg(
-        mlm_train, data_path=data_path, stage="antigen_real_label_refine", tmp_path=tmp_path
-    )
-    tokenizer = mlm_train.build_tokenizer()
-    train_dataset, val_dataset = mlm_train.build_datasets(cfg)
-
-    lines = mlm_train.report_shortcut_baselines(
-        train_dataset, val_dataset, None, None, tokenizer, cfg
-    )
-    captured = capsys.readouterr().out
-
-    assert lines
     for line in lines:
         assert line in captured
 
@@ -286,7 +272,7 @@ def test_non_antigen_stages_report_nothing(stage: str, tmp_path: Path, project_r
 
 
 def test_reporting_the_floor_does_not_advance_the_global_rng(
-    tmp_path: Path, project_root: Path
+    tmp_path: Path, project_root: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """
     `report_shortcut_baselines` runs BEFORE `build_model`. If it consumed global
@@ -302,17 +288,38 @@ def test_reporting_the_floor_does_not_advance_the_global_rng(
     tokenizer = mlm_train.build_tokenizer()
     train_dataset, val_dataset = mlm_train.build_datasets(cfg)
 
-    # Fixture power. If the raw helpers happened NOT to touch the global RNG on
-    # this fixture (too few rows to build a loader, say), then asserting the
-    # report leaves it unchanged would prove nothing at all.
+    # The real fitter iterates a private-generator loader without perturbing
+    # the training RNG. Keep that regression separate from wrapper restoration.
+    original_fit = mlm_train.fit_group_majority_baselines
     mlm_train.set_seed(cfg.seed)
     torch_before_raw = torch.get_rng_state().clone()
-    raw_fit = mlm_train.fit_group_majority_baselines(train_dataset, tokenizer, cfg)
+    raw_fit = original_fit(train_dataset, tokenizer, cfg)
     assert raw_fit, "powerless fixture: nothing to fit, so no loader was iterated"
-    assert not torch.equal(torch_before_raw, torch.get_rng_state()), (
-        "powerless fixture: the raw baseline helpers did not advance the global "
-        "torch RNG on this data, so restoring it around the report proves nothing"
-    )
+    assert raw_fit["fit_labeled_examples"] > 0
+    assert torch.equal(torch_before_raw, torch.get_rng_state())
+
+    fit_calls = []
+
+    def noisy_fit(*args, **kwargs):
+        fit_calls.append(True)
+        random.random()
+        np.random.random()
+        torch.rand(1)
+        return original_fit(*args, **kwargs)
+
+    # Demonstrate that the injected work consumes all three streams before
+    # asking the real report to protect them. The real fit still runs each time.
+    mlm_train.set_seed(cfg.seed)
+    python_before_raw = random.getstate()
+    numpy_before_raw = np.random.get_state()
+    torch_before_raw = torch.get_rng_state().clone()
+    assert noisy_fit(train_dataset, tokenizer, cfg)
+    assert random.getstate() != python_before_raw
+    numpy_after_raw = np.random.get_state()
+    assert not (np.array_equal(numpy_before_raw[1], numpy_after_raw[1])
+                and numpy_before_raw[2:] == numpy_after_raw[2:])
+    assert not torch.equal(torch_before_raw, torch.get_rng_state())
+    monkeypatch.setattr(mlm_train, "fit_group_majority_baselines", noisy_fit)
 
     mlm_train.set_seed(cfg.seed)
     python_before = random.getstate()
@@ -324,6 +331,7 @@ def test_reporting_the_floor_does_not_advance_the_global_rng(
     )
 
     assert lines  # the work really happened
+    assert len(fit_calls) == 2
     assert torch.equal(torch_before, torch.get_rng_state()), (
         "the baseline report advanced the global torch RNG; every parameter "
         "initialized after it would differ from a run without the report"
@@ -333,34 +341,6 @@ def test_reporting_the_floor_does_not_advance_the_global_rng(
     assert numpy_before[0] == numpy_after[0]
     assert np.array_equal(numpy_before[1], numpy_after[1])
     assert numpy_before[2:] == numpy_after[2:]
-
-
-def test_the_next_random_draw_is_identical_with_and_without_the_report(
-    tmp_path: Path, project_root: Path
-):
-    """
-    The consequence form of the RNG contract, stated the way `build_model` sees
-    it: the first draw after the preflight must not depend on whether the floor
-    was reported.
-    """
-    mlm_train = load_mlm_train_module(project_root)
-    data_path = _mixed_label_corpus(tmp_path / "corpus_draw.jsonl.gz")
-    cfg = _cfg(
-        mlm_train, data_path=data_path, stage="antigen_real_label_refine", tmp_path=tmp_path
-    )
-    tokenizer = mlm_train.build_tokenizer()
-    train_dataset, val_dataset = mlm_train.build_datasets(cfg)
-
-    mlm_train.set_seed(cfg.seed)
-    without = torch.randn(8)
-
-    mlm_train.set_seed(cfg.seed)
-    mlm_train.report_shortcut_baselines(
-        train_dataset, val_dataset, None, None, tokenizer, cfg
-    )
-    with_report = torch.randn(8)
-
-    assert torch.equal(without, with_report)
 
 
 # --------------------------------------------------------------------------- #
@@ -521,72 +501,6 @@ def test_probe_splits_are_reported_when_present(tmp_path: Path, project_root: Pa
 # --------------------------------------------------------------------------- #
 
 
-def test_main_prints_the_floor_for_the_production_stage(
-    tmp_path: Path, project_root: Path, monkeypatch, capsys
-):
-    """
-    Drives the real `main()`. Without this, deleting the call from `main()`
-    leaves every helper test above green -- which is exactly the shape of the
-    bug being fixed.
-    """
-    mlm_train = load_mlm_train_module(project_root)
-    data_path = _mixed_label_corpus(tmp_path / "corpus_main.jsonl.gz")
-
-    parent = tmp_path / "parent.pt"
-    parent_cfg = mlm_train.TrainConfig(
-        data_path=str(data_path),
-        training_stage="base",
-        max_length=192,
-        d_model=32,
-        n_heads=4,
-        n_layers=1,
-        d_ff=64,
-        dropout=0.0,
-    )
-    tokenizer = mlm_train.build_tokenizer()
-    parent_model = mlm_train.build_model(tokenizer, parent_cfg, torch.device("cpu"))
-    mlm_train.save_checkpoint(
-        parent,
-        parent_model,
-        mlm_train.build_optimizer(parent_model, parent_cfg),
-        parent_cfg,
-        epoch=1,
-        val_loss=1.0,
-    )
-
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "mlm_train",
-            "--data-path", str(data_path),
-            "--training-stage", "antigen_real_label_refine",
-            "--init-checkpoint", str(parent),
-            "--output-dir", str(tmp_path / "run"),
-            "--device", "cpu",
-            "--no-resume-from-last",
-            "--no-progress",
-            "--epochs", "1",
-            "--batch-size", "4",
-            "--eval-batch-size", "4",
-            "--max-length", "192",
-            "--d-model", "32",
-            "--n-heads", "4",
-            "--n-layers", "1",
-            "--d-ff", "64",
-            "--dropout", "0.0",
-        ],
-    )
-    mlm_train.main()
-
-    out = capsys.readouterr().out
-    assert "[compat-baseline-fit]" in out, (
-        "main() ran the production antigen stage without printing the Rule 4 floor"
-    )
-    assert "[compat-baseline] train_labeled=" in out
-    assert "val_always_pos_acc=" in out
-
-
 def _run_stage3(mlm_train, monkeypatch, data_path: Path, parent: Path, out_dir: Path) -> None:
     monkeypatch.setattr(
         sys,
@@ -615,7 +529,7 @@ def _run_stage3(mlm_train, monkeypatch, data_path: Path, parent: Path, out_dir: 
 
 
 def test_training_result_is_byte_identical_with_and_without_the_report(
-    tmp_path: Path, project_root: Path, monkeypatch
+    tmp_path: Path, project_root: Path, monkeypatch, capsys
 ):
     """
     ADDITIVITY PROOF, in the form the change has to satisfy: a stage that did not
@@ -626,6 +540,10 @@ def test_training_result_is_byte_identical_with_and_without_the_report(
     pre-change behavior for `antigen_real_label_refine` (the old gate skipped the
     whole block). Same seed, same corpus, same parent checkpoint; the only
     difference is whether the floor was computed.
+
+    The first arm is the real `main()` on the production stage, so it also pins the
+    invocation: without it, deleting the call from `main()` leaves every helper test
+    above green -- which is exactly the shape of the bug being fixed.
     """
     mlm_train = load_mlm_train_module(project_root)
     data_path = _mixed_label_corpus(tmp_path / "corpus_additive.jsonl.gz")
@@ -653,7 +571,14 @@ def test_training_result_is_byte_identical_with_and_without_the_report(
     )
 
     with_report_dir = tmp_path / "run_with_report"
+    capsys.readouterr()  # only what the training arm itself prints is checked below
     _run_stage3(mlm_train, monkeypatch, data_path, parent, with_report_dir)
+    out = capsys.readouterr().out
+    assert "[compat-baseline-fit]" in out, (
+        "main() ran the production antigen stage without printing the Rule 4 floor"
+    )
+    assert "[compat-baseline] train_labeled=" in out
+    assert "val_always_pos_acc=" in out
 
     real_report = mlm_train.report_shortcut_baselines
     monkeypatch.setattr(mlm_train, "report_shortcut_baselines", lambda *a, **k: [])

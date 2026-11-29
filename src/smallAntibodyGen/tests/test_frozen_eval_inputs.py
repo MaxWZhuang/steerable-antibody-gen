@@ -53,6 +53,11 @@ def _pool(records):
 
 
 def _paired(record_id: str, heavy: str, light: str) -> OASRecord:
+    # The HCDR3 annotation is the slice of THIS heavy chain at the same coordinates
+    # as before (20..30, clipped for the deliberately short one). The collator now
+    # reports a span as valid only when it really cuts the recorded CDR3 out of the
+    # sequence, so a made-up string here would silently empty every full-span probe.
+    cdr3_start, cdr3_end = 20, min(30, len(heavy))
     return OASRecord(
         sequence=heavy,
         locus="IGH",
@@ -65,9 +70,9 @@ def _paired(record_id: str, heavy: str, light: str) -> OASRecord:
         light_locus="IGK",
         is_paired=True,
         record_id=record_id,
-        cdr3_aa_heavy="ARGGYYYYDY",
-        cdr3_start_aa_heavy=20,
-        cdr3_end_aa_heavy=30,
+        cdr3_aa_heavy=heavy[cdr3_start:cdr3_end],
+        cdr3_start_aa_heavy=cdr3_start,
+        cdr3_end_aa_heavy=cdr3_end,
     )
 
 

@@ -51,7 +51,8 @@ def _config(tmp_path, **overrides):
 
 
 @pytest.fixture
-def context(tmp_path, monkeypatch):
+def context(tmp_path, monkeypatch, cpu_only_cuda):
+    """CPU source/evidence checks must not initialize a GPU for host metadata."""
     root = _write_repo(tmp_path)
     config_path = _config(root)
     # The snapshot records git state; this tree is not a repository, so the read

@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import torch
 
 from smallAntibodyGen.experiments import her2_ches as ches
 from smallAntibodyGen.experiments import her2_data as data
 from smallAntibodyGen.experiments import her2_policy as policy_lib
 
 transformers = pytest.importorskip("transformers", reason="CHES tests need transformers")
-torch = pytest.importorskip("torch")
 
 VOCAB = {"<PAD>": 0}
 VOCAB.update({residue: index + 1 for index, residue in enumerate(data.CANONICAL)})

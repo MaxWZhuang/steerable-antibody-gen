@@ -219,7 +219,6 @@ def test_end_to_end_writes_deterministic_json(probe, tmp_path: Path):
         for record in records:
             handle.write(json.dumps(record, sort_keys=True) + "\n")
 
-    pytest.importorskip("pyarrow")
     out_a, out_b = tmp_path / "a.json", tmp_path / "b.json"
     argv = ["--data-path", str(corpus), "--population", "all_rows"]
     assert probe.main(argv + ["--output-json", str(out_a)]) == 0

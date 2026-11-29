@@ -14,11 +14,8 @@ import pytest
 
 from smallAntibodyGen.experiments import her2_nf_metrics as metrics
 
-sklearn = pytest.importorskip("sklearn", reason="the AP cross-check runs against the installed "
-                                               "library, never against a remembered agreement")
-
-
 def test_average_precision_agrees_with_the_installed_sklearn_on_tie_heavy_cases():
+    pytest.importorskip("sklearn", reason="this cross-check requires the independent library")
     generator = np.random.default_rng(3)
     worst = 0.0
     for _ in range(80):
@@ -35,6 +32,7 @@ def test_average_precision_agrees_with_the_installed_sklearn_on_tie_heavy_cases(
 
 
 def test_the_two_apis_take_their_arguments_in_different_orders():
+    pytest.importorskip("sklearn", reason="this cross-check requires the independent library")
     from sklearn.metrics import average_precision_score
     labels = np.array([1, 0, 1, 0, 0])
     scores = np.array([0.9, 0.1, 0.8, 0.3, 0.3])
@@ -56,13 +54,19 @@ def test_rank_block_reports_counts_and_prevalence():
 
 
 def test_stratified_block_names_what_it_averaged_over():
-    scores = np.arange(9, dtype=float)
-    labels = np.array([1, 0, 0, 1, 0, 0, 1, 0, 0])
-    strata = np.array(["1"] * 3 + ["2"] * 3 + [">=3"] * 3)
+    # Unequal stratum sizes and qualities distinguish macro AP from both a
+    # row-weighted average and AP after pooling scores across strata.
+    scores = np.array([9., 8., 7., 6., 5., 4.])
+    labels = np.array([1, 0, 0, 0, 0, 1])
+    strata = np.array(["1"] * 2 + ["2"] * 4)
     block = metrics.stratified_rank_block(scores, labels, strata,
                                           categories=("1", "2", ">=3"))
     assert block["macro_over"] == ["1", "2", ">=3"]
-    assert block["macro_average_precision"] is not None
+    assert block["per_stratum"]["1"]["average_precision"] == 1.
+    assert block["per_stratum"]["2"]["average_precision"] == 0.25
+    assert block["macro_average_precision"] == pytest.approx(5 / 8)
+    assert block["pooled"]["average_precision"] == pytest.approx(2 / 3)
+    assert block["per_stratum"][">=3"]["average_precision"] is None
     assert "not comparable" in block["macro_note"]
 
 
@@ -82,6 +86,18 @@ def test_expected_distinct_yield_keeps_precision_at_both_ends():
     assert metrics.expected_distinct_yield([tiny], 1_000_000) == pytest.approx(expected,
                                                                                rel=1e-6)
     assert metrics.expected_distinct_yield([-2.0], 0) == 0.0
+
+
+def test_distinct_yield_matches_enumerated_two_draw_outcomes():
+    # Draw probabilities 1/2, 1/4, 1/4. Equal pairs occur with probability
+    # 3/8 (one distinct identity); the other 5/8 yield two: E[D] = 13/8.
+    logp = np.log([0.5, 0.25, 0.25])
+    assert metrics.expected_distinct_yield(logp, 1) == 1.
+    assert metrics.expected_distinct_yield(logp, 2) == pytest.approx(13 / 8)
+    # A panel can cover only part of the distribution; it must not be
+    # renormalized to one, or confused with total draws landing on the panel.
+    assert metrics.expected_distinct_yield(logp[1:], 2) == pytest.approx(7 / 8)
+    assert metrics.expected_distinct_yield([-np.inf, 0.], 2) == 1.
 
 
 def test_yield_is_defined_on_a_fixed_identity_set():

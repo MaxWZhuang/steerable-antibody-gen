@@ -13,6 +13,7 @@ were of the right type. Only asserting on the CONTENT catches it.
 from __future__ import annotations
 
 import importlib.util
+import math
 import sys
 from pathlib import Path
 
@@ -35,9 +36,12 @@ def load_mlm_train_module(project_root: Path):
     return module
 
 
-def _antigen_dataset(write_processed_jsonl_gz, tmp_path, heavy_seq, heavy_cdr3):
+def _antigen_dataset(write_processed_jsonl_gz, tmp_path, heavy_seq, heavy_cdr3, binder_of=None):
     """A tiny antigen-stage corpus: real binder labels, valid HCDR3 spans, and
-    graded strength quantiles, so the length AND strength heads both have rows."""
+    graded strength quantiles, so the length AND strength heads both have rows.
+
+    ``binder_of(idx)`` overrides the alternating binder pattern (``idx % 2``)."""
+    binder_of = binder_of or (lambda idx: idx % 2)
     start = heavy_seq.index(heavy_cdr3)
     records = []
     for idx in range(12):
@@ -62,7 +66,7 @@ def _antigen_dataset(write_processed_jsonl_gz, tmp_path, heavy_seq, heavy_cdr3):
                 "target_key": f"uniprot:p{idx % 3}",
                 "dataset": "ds",
                 "affinity_type": "bool",
-                "binder_label": idx % 2,
+                "binder_label": binder_of(idx),
                 "affinity_strength_quantile": (idx % 5) / 4.0,
             }
         )
@@ -164,3 +168,88 @@ def test_length_and_strength_keys_stay_absent_when_the_heads_are_off(
         "val_strength_spearman",
     ):
         assert key not in metrics
+
+
+def _seeded_epoch(mlm_train, cfg, tokenizer, data_path):
+    """One epoch from a FIXED initialization, the update counter reset first.
+
+    Returns ``(metrics, counter)``. Two calls with the same ``cfg`` data and seed
+    see the same first batch (the sampler and the collator are seeded), so their
+    metrics are comparable number for number."""
+    mlm_train.reset_update_counter()
+    device = torch.device("cpu")
+    train_ds = OASSequenceDataset(str(data_path), split="train")
+    torch.manual_seed(1234)
+    model = mlm_train.build_model(tokenizer, cfg, device)
+    optimizer = mlm_train.build_optimizer(model, cfg)
+    scaler = torch.amp.GradScaler("cuda", enabled=False)
+    scheduler = mlm_train.build_lr_scheduler(optimizer, cfg)
+    metrics = mlm_train.train_one_epoch(
+        model=model,
+        train_dataset=train_ds,
+        tokenizer=tokenizer,
+        optimizer=optimizer,
+        scaler=scaler,
+        scheduler=scheduler,
+        cfg=cfg,
+        device=device,
+        epoch=0,
+    )
+    return metrics, dict(mlm_train.UPDATE_COUNTER)
+
+
+def test_a_capped_one_update_antigen_epoch_matches_an_uncapped_one_batch_epoch(
+    project_root: Path, tmp_path: Path, tokenizer, write_processed_jsonl_gz,
+    heavy_seq, heavy_cdr3, monkeypatch,
+):
+    """
+    `max_updates=1` on an antigen stage with BOTH the length and the strength head
+    on, against the same single batch run with no cap at all.
+
+    The existing auxiliary-metric tests are uncapped. The cap ends the epoch inside
+    the loop, after the batch has been accumulated, so the eligibility census, the
+    length and strength accumulators and the HCDR3 counts all have to hold exactly
+    that one batch -- and the same numbers an epoch that simply HAS one batch
+    reports. The reference is the capped run's own first batch: the loader is cut
+    to its first element, from the same seeds, on the same initialization.
+
+    Six train rows are binders and two are not, under the stage's default
+    `binary_binders_only` policy: whichever four rows form the batch, at least two
+    are eligible (so the whole-epoch "nothing eligible" guard cannot fire) and the
+    eligible count is a genuine subset census rather than the batch size.
+    """
+    mlm_train = load_mlm_train_module(project_root)
+    data_path = _antigen_dataset(
+        write_processed_jsonl_gz, tmp_path, heavy_seq, heavy_cdr3,
+        binder_of=lambda idx: 0 if idx in (1, 6) else 1,
+    )
+    options = dict(length_loss_weight=1.0, strength_loss_weight=1.0, hcdr3_mask_mode="full_span")
+
+    capped_cfg = _cfg(mlm_train, data_path, tmp_path / "init.pt", max_updates=1, **options)
+    capped, capped_counter = _seeded_epoch(mlm_train, capped_cfg, tokenizer, data_path)
+
+    real_loader = mlm_train.build_train_loader
+    monkeypatch.setattr(
+        mlm_train, "build_train_loader",
+        lambda *args, **kwargs: [next(iter(real_loader(*args, **kwargs)))],
+    )
+    uncapped_cfg = _cfg(mlm_train, data_path, tmp_path / "init.pt", **options)
+    assert uncapped_cfg.max_updates == 0
+    reference, reference_counter = _seeded_epoch(mlm_train, uncapped_cfg, tokenizer, data_path)
+
+    assert capped_counter == reference_counter == {"updates": 1, "amp_skips": 0}
+    assert capped.keys() == reference.keys()
+    for key in capped:
+        if isinstance(capped[key], float) and math.isnan(capped[key]):
+            assert math.isnan(reference[key]), key
+        else:
+            assert capped[key] == pytest.approx(reference[key], rel=1e-6, abs=1e-9), key
+
+    # And the epoch really was ONE four-row batch with every accumulator live: a
+    # cap that let the second batch in would report 8 policy rows.
+    assert capped["conditional_denoising_policy_rows"] == 4.0
+    assert 2.0 <= capped["conditional_denoising_eligible_rows"] <= 4.0
+    assert capped["conditional_denoising_eligible_tokens"] > 0
+    assert 0 < capped["length_eligible_rows"] <= 4
+    assert 0 < capped["strength_eligible_rows"] <= 4
+    assert capped["hcdr3_valid_spans"] > 0 and capped["hcdr3_target_tokens"] > 0

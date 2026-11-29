@@ -1598,7 +1598,7 @@ def cpu_budget_clock(step_seconds=1.0):
 
 @pytest.mark.parametrize("outcome", ["failed", "exception", "stopped"])
 def test_outer_runner_preserves_controller_status_and_work(tmp_path, guarded, config,
-                                                         monkeypatch, outcome):
+                                                         monkeypatch, outcome, cpu_only_cuda):
     """The real summary/ledger boundary, with only controller work injected."""
     monkeypatch.setattr(guarded, "ROOT", tmp_path)
     policy = SimpleNamespace(model=torch.nn.Linear(1, 1))

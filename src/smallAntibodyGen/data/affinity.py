@@ -32,15 +32,17 @@ consolidation behavior-preserving rather than merely intended to be.
 
 The constants
 -------------
-``KD_MOLAR_NANOMOLAR_BOUNDARY`` (1e-3) is the magnitude disambiguator: a real
-antibody KD expressed in molar is always well below 1 mM, so any value at or
-above 1e-3 must already be in nanomolar. ``KD_STRONG_THRESHOLD_MOLAR`` (1e-9),
+``KD_MOLAR_NANOMOLAR_BOUNDARY`` (1e-3) preserves the historical magnitude
+heuristic for unversioned corpora. Magnitude cannot establish physical units;
+new producers require declarations or explicitly label legacy inference.
+``KD_STRONG_THRESHOLD_MOLAR`` (1e-9),
 ``KD_STRONG_THRESHOLD_NANOMOLAR`` (1.0) and ``NEG_LOG_KD_STRONG_THRESHOLD``
 (9.0) are the same 1 nM cut expressed in the three unit systems the corpus uses.
 """
 from __future__ import annotations
 
 import math
+from decimal import Decimal
 from typing import Any, Dict
 
 # 1 nM expressed three ways, plus the molar/nanomolar magnitude disambiguator.
@@ -51,6 +53,22 @@ NEG_LOG_KD_STRONG_THRESHOLD = 9.0
 
 # Floor applied before -log10 so a zero/denormal KD cannot produce -inf.
 KD_LOG_FLOOR_MOLAR = 1e-12
+
+KD_UNIT_POLICIES = frozenset({
+    "explicit-row-v1", "explicit-dataset-v1", "legacy-magnitude-v1",
+})
+
+
+class AffinityValidationError(ValueError):
+    """Invalid scientific supervision; producers must not silently skip it."""
+
+
+def normalize_kd_unit(unit: object) -> str:
+    """Validate a declaration for the processed measurement, without guessing."""
+    if not isinstance(unit, str) or unit.strip() not in {"M", "nM"}:
+        raise AffinityValidationError(f"unsupported KD unit {unit!r}; expected 'M' or 'nM'")
+    return unit.strip()
+
 
 AFFINITY_FAMILY_IDS = {
     "unknown": 0,
@@ -116,12 +134,65 @@ def finite_float(value: object) -> float | None:
     return result if math.isfinite(result) else None
 
 
+def _kd_components(record: Dict[str, Any]) -> tuple[float, str, bool] | None:
+    marked = "kd_unit" in record or "kd_unit_policy" in record
+    if normalize_affinity_type(record.get("affinity_type")) != "kd":
+        if marked:
+            raise AffinityValidationError("KD unit metadata requires affinity_type='kd'")
+        return None
+    value = finite_float(record.get("processed_measurement_float"))
+    if marked:
+        policy = record.get("kd_unit_policy")
+        if not isinstance(policy, str) or policy not in KD_UNIT_POLICIES:
+            raise AffinityValidationError(f"missing or unsupported kd_unit_policy {policy!r}")
+        unit = normalize_kd_unit(record.get("kd_unit"))
+        if value is None or value <= 0:
+            raise AffinityValidationError("marked KD requires a finite positive numeric measurement")
+        inferred = "nM" if value >= KD_MOLAR_NANOMOLAR_BOUNDARY else "M"
+        if policy == "legacy-magnitude-v1" and unit != inferred:
+            raise AffinityValidationError("legacy KD unit disagrees with its recorded inference policy")
+        return value, unit, True
+    if value is None or value <= 0:
+        return None
+    return value, "nM" if value >= KD_MOLAR_NANOMOLAR_BOUNDARY else "M", False
+
+
+def kd_molar_from_record(record: Dict[str, Any]) -> float | None:
+    """Normalize KD, validating marked rows and preserving unversioned readers.
+
+    New rows carry both ``kd_unit`` and ``kd_unit_policy``. A partial or invalid
+    declaration is an error, even when a stored strong-binder flag is present.
+    Decimal unit scaling makes equivalent declared M/nM values normalize alike;
+    unversioned rows retain the historical floating-point calculation exactly.
+    """
+    parts = _kd_components(record)
+    if parts is None:
+        return None
+    value, unit, marked = parts
+    if marked:
+        result = float(Decimal(str(value)) * (Decimal("1e-9") if unit == "nM" else Decimal(1)))
+        if not math.isfinite(result) or result <= 0:
+            raise AffinityValidationError("declared KD cannot be represented as positive finite molar")
+        return result
+    return value * 1e-9 if unit == "nM" else value
+
+
+def kd_molar_decimal_from_record(record: Dict[str, Any]) -> Decimal | None:
+    """Exact dimensional equality key, without a tolerance or the pKD floor."""
+    # Use the same validation as training, including representability checks.
+    if kd_molar_from_record(record) is None:
+        return None
+    value, unit, _ = _kd_components(record)
+    return Decimal(str(value)) * (Decimal("1e-9") if unit == "nM" else Decimal(1))
+
+
 def is_strong_binder_from_fields(
     *,
     affinity_type: str,
     marker: str,
     measurement: float | None,
     binder_label: int | None,
+    normalized_kd_molar: float | None = None,
 ) -> bool:
     """
     The strong-binder decision tree, expressed once, over pre-coerced inputs.
@@ -147,6 +218,9 @@ def is_strong_binder_from_fields(
             Already-coerced finite measurement, or ``None``.
         binder_label:
             Already-parsed 0/1 boolean-assay label, or ``None``.
+        normalized_kd_molar:
+            Validated declared KD from ``kd_molar_from_record``. Omission keeps
+            the historical field-only API and its magnitude heuristic.
     """
     if affinity_type == "bool":
         return binder_label == 1
@@ -158,6 +232,8 @@ def is_strong_binder_from_fields(
         return False
 
     if affinity_type == "kd":
+        if normalized_kd_molar is not None:
+            return 0 < normalized_kd_molar <= KD_STRONG_THRESHOLD_MOLAR
         # KD may be stored in molar (e.g. 1e-9) or already in nanomolar (e.g.
         # 1.0); a strong binder is KD <= 1 nM. Disambiguate by magnitude.
         if measurement <= 0:
@@ -176,9 +252,11 @@ def infer_is_strong_binder(record: Dict[str, Any]) -> bool:
     """
     Reader-side entry point: the strong-binder flag for one decoded JSONL row.
 
-    A stored ``is_strong_binder`` wins outright; everything else is the legacy
-    fallback for JSONL written before that field existed.
+    A stored ``is_strong_binder`` wins after validating any new KD metadata;
+    unversioned JSONL keeps its historical eligibility and fallback behavior.
     """
+    kd_molar = (kd_molar_from_record(record)
+                if "kd_unit" in record or "kd_unit_policy" in record else None)
     if "is_strong_binder" in record:
         return bool(record.get("is_strong_binder"))
 
@@ -192,6 +270,7 @@ def infer_is_strong_binder(record: Dict[str, Any]) -> bool:
         marker=marker,
         measurement=finite_float(record.get("processed_measurement_float")),
         binder_label=binder_label if binder_label in (0, 1) else None,
+        normalized_kd_molar=kd_molar if "kd_unit_policy" in record else None,
     )
 
 
@@ -206,6 +285,7 @@ def base_affinity_strength_score(record: Dict[str, Any]) -> float | None:
     ``>= 9.0`` threshold. Every other family returns ``None``: a ddG and an ELISA
     ratio are not on a shared scale and must not be pooled into one target.
     """
+    kd_molar = kd_molar_from_record(record)
     affinity_type = normalize_affinity_type(record.get("affinity_type"))
     family = affinity_family_for_type(affinity_type)
     binder_label = record.get("binder_label")
@@ -223,11 +303,9 @@ def base_affinity_strength_score(record: Dict[str, Any]) -> float | None:
         return None
 
     if affinity_type == "kd":
-        if value <= 0:
+        if kd_molar is None:
             return None
-        if value >= KD_MOLAR_NANOMOLAR_BOUNDARY:
-            value = value * 1e-9
-        return -math.log10(max(value, KD_LOG_FLOOR_MOLAR))
+        return -math.log10(max(kd_molar, KD_LOG_FLOOR_MOLAR))
     return value
 
 

@@ -8,6 +8,7 @@ to count masks rather than predict a length.
 from __future__ import annotations
 
 import importlib.util
+import math
 import random
 import sys
 from pathlib import Path
@@ -151,21 +152,22 @@ def test_predict_length_logits_without_a_head_fails_loud(tokenizer):
 
 
 def test_length_loss_is_masked_and_differentiable_at_zero(tokenizer):
-    model = _model(tokenizer)
-    logits = torch.randn(3, 32, requires_grad=True)
-    labels = torch.tensor([0, 5, 9])
+    model = _model(tokenizer, length_head_max=3)
+    logits = torch.tensor([[.5, .25, .25], [.01, .98, .01], [.1, .2, .7]], dtype=torch.float64).log().requires_grad_()
+    labels = torch.tensor([0, -100, 2])
     empty = model.compute_length_loss(logits, labels, torch.zeros(3, dtype=torch.bool))
     assert float(empty) == 0.0
     assert empty.requires_grad
     empty.backward()
+    torch.testing.assert_close(logits.grad, torch.zeros_like(logits))
 
     partial = model.compute_length_loss(
         logits, labels, torch.tensor([True, False, True])
     )
-    reference = torch.nn.functional.cross_entropy(
-        logits[[0, 2]], labels[[0, 2]]
-    )
-    assert float(partial) == pytest.approx(float(reference))
+    assert float(partial) == pytest.approx(-(math.log(.5) + math.log(.7)) / 2)
+    partial.backward()
+    expected_gradient = torch.tensor([[-.5, .25, .25], [0., 0., 0.], [.1, .2, -.3]], dtype=torch.float64) / 2
+    torch.testing.assert_close(logits.grad, expected_gradient, rtol=1e-12, atol=1e-12)
 
 
 # ------------------------------------------------------- the no-leak contract
@@ -273,7 +275,10 @@ def test_shuffled_antigen_rows_are_excluded_from_length_supervision(
             ),
             _record(
                 tokenizer,
-                heavy_seq,
+                # A different antibody: one antibody against two antigens is an
+                # observed-positive collision, and the collator refuses to swap
+                # either row into its sibling's positive (B04).
+                "Q" + heavy_seq[1:],
                 heavy_cdr3,
                 record_id="b",
                 target_key="uniprot:p2",
@@ -370,6 +375,30 @@ def test_learned_proposal_returns_empty_when_nothing_fits(
         )
         == []
     )
+
+
+def test_learned_proposal_conditions_on_the_feasible_lengths_before_normalizing(
+    tokenizer, heavy_seq, heavy_cdr3, monkeypatch
+):
+    """Lengths 3-4 are impossible here (``length_head_max=2``) yet carry logits of ~1000. A softmax
+    over every class first gave lengths 1-2 probability exactly 0 and the scaffold no proposals;
+    conditioning on the feasible support gives softmax([0, 1])."""
+    model = _model(tokenizer, length_head_max=16)
+    logits = torch.zeros(1, 16)
+    logits[0, :4] = torch.tensor([0.0, 1.0, 1000.0, 999.0])
+    monkeypatch.setattr(model, "forward_length_query", lambda **_: logits)
+    infiller = _infiller(tokenizer, model)
+    record = _record(tokenizer, heavy_seq, heavy_cdr3)
+
+    proposal = LearnedLengthProposal(infiller, length_head_max=2)
+    lengths, probs = proposal._renormalized_posterior(record, HCDR3Span.from_record(record))
+    assert lengths == [1, 2]
+    assert probs == pytest.approx([0.2689414, 0.7310586], abs=1e-6)
+
+    sampled = proposal.propose_lengths(record, num_lengths=20, rng=random.Random(0))
+    assert len(sampled) == 20 and set(sampled) <= {1, 2}
+    top_k = LearnedLengthProposal(infiller, length_head_max=2, mode="top_k")
+    assert top_k.propose_lengths(record, num_lengths=2, rng=random.Random(0)) == [2, 1]
 
 
 def test_learned_proposal_top_k_is_deterministic(tokenizer, heavy_seq, heavy_cdr3):

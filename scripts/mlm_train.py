@@ -323,6 +323,12 @@ class TrainConfig:
     # Counted as UPDATES, not batches: AMP skips the optimizer step on inf/NaN
     # gradients, and a batch counter would silently let one arm take fewer real
     # updates than the other.
+    #
+    # The count is saved in every checkpoint (`update_counter`, with its
+    # completeness in `update_history`) and restored by a training resume, so a
+    # restarted process spends only what is left. A checkpoint whose count is
+    # missing or known to be partial cannot resume under a cap (the spent budget
+    # is unrecoverable); warm-start from it with `init_checkpoint`.
     max_updates: int = 0
     # Apply J11's paired initialization before the first update: re-derive every
     # parameter from a seed hashed on its module NAME, then reset the training
@@ -1600,15 +1606,12 @@ def report_shortcut_baselines(
     Nothing about the baselines themselves changed: same fit sample, same
     splits, same order, same metrics, same log-line format.
 
-    RNG, and why this is additive rather than behavior-changing: the helpers
-    iterate DataLoaders, and creating a DataLoader ITERATOR draws once from the
-    global torch RNG (`_BaseDataLoaderIter.__init__` seeds `_base_seed` from it),
-    with num_workers=0 included. This runs BEFORE `build_model`, so on a stage
-    that did not previously reach it those extra draws would shift every
-    freshly-initialized antigen-side parameter and the whole dropout stream -- a
-    read-only diagnostic silently changing what gets trained. The global RNG is
-    therefore snapshotted and restored around the entire computation, so
-    enabling the baselines leaves the training run byte-identical.
+    RNG, and why this is additive rather than behavior-changing: evaluation
+    DataLoaders use private generators, so iterating them does not consume the
+    global torch RNG. This report runs BEFORE `build_model`. A defensive
+    snapshot and restore around the entire computation also protects the Python,
+    NumPy and torch training streams if a helper adds stochastic work later.
+    Enabling this diagnostic must not shift parameter initialization or dropout.
 
     Args:
         train_dataset:
@@ -1890,6 +1893,17 @@ def build_eval_loader(
             mask_rate_schedule=(cfg.eval_mask_rate_schedule or cfg.mask_rate_schedule),
         )
 
+    # Every ``iter(loader)`` draws its base seed from the loader's generator, and
+    # with ``generator=None`` that generator is the GLOBAL CPU one. A validation
+    # pass therefore advanced the training run's dropout/sampling stream by one
+    # draw per iterator, so an uninterrupted run and a run resumed from an
+    # epoch-end checkpoint (which evaluates once more before its first epoch)
+    # ended on different RNG positions. A private generator, freshly seeded for
+    # every loader, keeps evaluation off the training stream and makes the
+    # evaluation loader itself repeatable. The global RNG is neither read nor
+    # reseeded, and the train loader is untouched.
+    eval_generator = torch.Generator()
+    eval_generator.manual_seed(cfg.seed + 30_000)
     loader = DataLoader(
         dataset,
         batch_sampler=sampler,
@@ -1897,6 +1911,7 @@ def build_eval_loader(
         num_workers=cfg.eval_num_workers,
         pin_memory=((device.type == "cuda") if device is not None else torch.cuda.is_available()),
         worker_init_fn=seed_worker if cfg.eval_num_workers > 0 else None,
+        generator=eval_generator,
     )
     return loader
 
@@ -2181,6 +2196,79 @@ def early_stopping_decision(
         return 0, False
     new_count = epochs_without_improvement + 1
     return new_count, new_count >= patience
+
+
+#: Checkpoint payload key holding the early-stopping decision as of the last
+#: COMPLETED epoch: ``{"epochs_without_improvement": int, "stopped": bool}``.
+#:
+#: Computed before both epoch-end saves; carried unchanged through partial epochs.
+EARLY_STOPPING_STATE_KEY = "early_stopping_state"
+_EARLY_STOPPING_STATE_FIELDS = frozenset({"epochs_without_improvement", "stopped"})
+
+
+def parse_early_stopping_state(state: Any, patience: int) -> Dict[str, Any]:
+    """Validate exact field types and the stop decision implied by patience."""
+    if not isinstance(state, Mapping):
+        raise ValueError(
+            f"{EARLY_STOPPING_STATE_KEY} must be a mapping, got {type(state).__name__}"
+        )
+    if set(state) != _EARLY_STOPPING_STATE_FIELDS:
+        raise ValueError(
+            f"{EARLY_STOPPING_STATE_KEY} must have exactly the keys "
+            f"{sorted(_EARLY_STOPPING_STATE_FIELDS)}, got {sorted(map(str, state))}"
+        )
+    count = state["epochs_without_improvement"]
+    stopped = state["stopped"]
+    if not _is_plain_nonnegative_int(count):
+        raise ValueError(
+            f"{EARLY_STOPPING_STATE_KEY}['epochs_without_improvement'] must be a "
+            f"non-negative integer, got {count!r}"
+        )
+    if not isinstance(stopped, bool):
+        raise ValueError(
+            f"{EARLY_STOPPING_STATE_KEY}['stopped'] must be a bool, got {stopped!r}"
+        )
+    if patience <= 0:
+        if count != 0 or stopped:
+            raise ValueError(
+                f"{EARLY_STOPPING_STATE_KEY} records count={count} stopped={stopped} "
+                "but early stopping is off (patience=0), which can only be (0, False)"
+            )
+    elif stopped != (count >= patience):
+        raise ValueError(
+            f"{EARLY_STOPPING_STATE_KEY} records count={count} stopped={stopped}, which "
+            f"contradicts patience={patience} (stopped must be exactly count >= patience)"
+        )
+    return {"epochs_without_improvement": int(count), "stopped": stopped}
+
+
+def resolve_resume_early_stopping_state(
+    checkpoint: Mapping[str, Any],
+    cfg: TrainConfig,
+    path: Path,
+) -> Dict[str, Any]:
+    """Validate before applying state; missing legacy counters require disabled patience."""
+    if EARLY_STOPPING_STATE_KEY not in checkpoint:
+        if cfg.early_stopping_patience > 0:
+            raise ValueError(
+                f"cannot resume from {path}: it predates early-stopping state "
+                f"persistence (no {EARLY_STOPPING_STATE_KEY!r} field) and this run sets "
+                f"early_stopping_patience={cfg.early_stopping_patience}. How many "
+                "epochs it had already gone without improving is unrecoverable, and "
+                "restarting the counter at 0 would silently extend the run. "
+                "Warm-start a new run from it with `init_checkpoint` (weights only) "
+                "instead of resuming."
+            )
+        return {"epochs_without_improvement": 0, "stopped": False}
+    try:
+        return parse_early_stopping_state(
+            checkpoint[EARLY_STOPPING_STATE_KEY], cfg.early_stopping_patience
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"cannot resume from {path}: malformed saved early-stopping state "
+            f"({exc}). Refusing to guess the counter."
+        ) from exc
 
 
 def build_tensorboard_writer(cfg: TrainConfig, output_dir: Path):
@@ -2805,6 +2893,115 @@ def _make_progress_bar(
     return tqdm(iterable, total=total, desc=desc, leave=False, dynamic_ncols=True, disable=disable)
 
 
+#: The terms of the weighted objective, in summation order. ``aux`` is the pair
+#: loss on the non-antigen stages and the compatibility loss on the antigen stages.
+OBJECTIVE_TERMS = ("mlm", "aux", "strength", "length")
+
+#: Metric key for the pre-versioning ``loss``: ``mlm_w * mlm + aux_w * aux`` with
+#: the strength and length terms left out. Emitted only while one of those heads
+#: is active, as a diagnostic; selection and the headline ``loss`` use the full
+#: weighted objective.
+CORE_LOSS_KEY = "core_loss_without_aux_heads"
+
+
+def auxiliary_heads_active(cfg: TrainConfig) -> tuple[str, ...]:
+    """The graded-strength / length heads whose loss term the run optimizes."""
+    if not is_antigen_stage(cfg.training_stage):
+        return ()
+    heads = []
+    if cfg.strength_loss_weight > 0:
+        heads.append("strength")
+    if cfg.length_loss_weight > 0:
+        heads.append("length")
+    return tuple(heads)
+
+
+class ObjectiveLedger:
+    """Pool each objective over its eligible items, then apply its loss weight.
+
+    MLM uses token counts; the other terms use labelled row counts. Zero-weight
+    terms are skipped before arithmetic (0 * NaN is NaN). An unobserved term is
+    unavailable, except the historical non-antigen pair task: heavy-only base
+    training legitimately has no paired rows and retains its zero contribution.
+    """
+
+    def __init__(
+        self,
+        weights: Mapping[str, float],
+        *,
+        zero_when_empty: Sequence[str] = (),
+    ) -> None:
+        self.weights = {name: float(weights.get(name, 0.0)) for name in OBJECTIVE_TERMS}
+        self.zero_when_empty = frozenset(zero_when_empty)
+        self.totals = {name: 0.0 for name in OBJECTIVE_TERMS}
+        self.counts = {name: 0 for name in OBJECTIVE_TERMS}
+
+    def add(self, name: str, batch_mean: Any, count: int) -> None:
+        """Pool one batch: ``batch_mean`` is the mean over ``count`` eligible items."""
+        count = int(count)
+        if count <= 0:
+            return
+        self.totals[name] += float(batch_mean) * count
+        self.counts[name] += count
+
+    def mean(self, name: str) -> float:
+        """The pooled mean of one term; NaN if it saw nothing (0.0 for ``zero_when_empty``)."""
+        if self.counts[name] > 0:
+            return self.totals[name] / self.counts[name]
+        return 0.0 if name in self.zero_when_empty else float("nan")
+
+    def weighted_loss(self, terms: Sequence[str] = OBJECTIVE_TERMS) -> float:
+        """``sum(weight * mean)`` over the enabled terms among ``terms``."""
+        total = 0.0
+        for name in OBJECTIVE_TERMS:
+            if name not in terms or self.weights[name] == 0.0:
+                continue
+            total += self.weights[name] * self.mean(name)
+        return total
+
+    def core_loss(self) -> float:
+        """The pre-versioning objective: MLM + pair/compatibility only."""
+        return self.weighted_loss(("mlm", "aux"))
+
+
+def build_objective_ledger(cfg: TrainConfig) -> ObjectiveLedger:
+    """A fresh ledger weighted exactly as ``cfg`` weights the optimized loss."""
+    antigen = is_antigen_stage(cfg.training_stage)
+    return ObjectiveLedger(
+        {
+            # 1.0 on every non-antigen stage (validate() forbids anything else there).
+            "mlm": cfg.mlm_loss_weight if antigen else 1.0,
+            "aux": cfg.compatibility_loss_weight if antigen else cfg.pair_loss_weight,
+            "strength": cfg.strength_loss_weight if antigen else 0.0,
+            "length": cfg.length_loss_weight if antigen else 0.0,
+        },
+        zero_when_empty=() if antigen else ("aux",),
+    )
+
+
+def objective_metrics(ledger: ObjectiveLedger, cfg: TrainConfig) -> Dict[str, float]:
+    """Full objective plus active-head losses and the historical core diagnostic."""
+    metrics: Dict[str, float] = {"loss": ledger.weighted_loss()}
+    heads = auxiliary_heads_active(cfg)
+    if heads:
+        metrics[CORE_LOSS_KEY] = ledger.core_loss()
+        for head in heads:
+            metrics[f"{head}_loss"] = ledger.mean(head)
+    return metrics
+
+
+def empty_objective_metrics(cfg: TrainConfig) -> Dict[str, float]:
+    """The same keys as ``objective_metrics`` for a pass with no batches: all NaN."""
+    keys = ["loss"]
+    heads = auxiliary_heads_active(cfg)
+    if heads:
+        keys += [CORE_LOSS_KEY] + [f"{head}_loss" for head in heads]
+    metrics = {key: float("nan") for key in keys}
+    for head in heads:
+        metrics[f"{head}_eligible_rows"] = 0.0
+    return metrics
+
+
 
 
 def run_smoke_test(
@@ -2954,21 +3151,14 @@ def evaluate(
     model.eval()
     val_loader = build_eval_loader(val_dataset, tokenizer, cfg, device=device)
 
-    total_mlm_loss_weighted = 0.0
+    # Each objective term is pooled over its own eligible items (MLM tokens,
+    # compatibility/pair rows, strength rows, length rows); see ObjectiveLedger.
+    ledger = build_objective_ledger(cfg)
     total_mlm_correct = 0
     total_mlm_tokens = 0
-    total_aux_loss_weighted = 0.0
     total_aux_correct = 0
     total_aux_labeled = 0
     total_batches = 0
-    _aux_weight = (
-        cfg.compatibility_loss_weight
-        if is_antigen_stage(cfg.training_stage)
-        else cfg.pair_loss_weight
-    )
-    # 1.0 on every non-antigen stage (validate() forbids anything else there), so
-    # the reported/selection loss is unchanged unless the knob is set.
-    _mlm_weight = cfg.mlm_loss_weight if is_antigen_stage(cfg.training_stage) else 1.0
     compatibility_labels_all: list[int] = []
     compatibility_scores_all: list[float] = []
     compatibility_preds_all: list[int] = []
@@ -3072,6 +3262,9 @@ def evaluate(
                     length_nll_sum += float(
                         F.cross_entropy(_lq, _labels, reduction="sum").item()
                     )
+                    # The batch mean over exactly the rows `compute_losses` was
+                    # given (the same mask), pooled by row count below.
+                    ledger.add("length", losses["length_loss"], int(_lm.sum().item()))
             if want_strength and strength_predictions is not None:
                 _sm = batch["strength_mask"]
                 if bool(_sm.any()):
@@ -3081,12 +3274,16 @@ def evaluate(
                     strength_target_all.extend(
                         batch["strength_targets"][_sm].float().cpu().tolist()
                     )
-            # NOTE: losses["loss"] (the optimized total, which DOES include the
-            # weighted strength/length terms) is intentionally not used here. The
-            # reported/selection loss is rebuilt below from the token- and
-            # row-pooled MLM and aux terms so it stays comparable across batches
-            # of unequal supervision counts -- which is also why it omits the
-            # strength/length terms. See select_checkpoint_metric_value.
+                    ledger.add("strength", losses["strength_loss"], int(_sm.sum().item()))
+            # NOTE: losses["loss"] (the optimized total) is still not used as the
+            # reported/selection loss, because it is a per-BATCH mean of terms
+            # with different denominators and would not stay comparable across
+            # batches of unequal supervision counts. The ledger rebuilds the same
+            # weighted objective from the token- and row-pooled terms -- INCLUDING
+            # the strength and length terms the optimizer is minimizing, which the
+            # earlier core-only reconstruction left out (so best.pt could advance
+            # on an epoch where an active head got worse). See ObjectiveLedger and
+            # select_checkpoint_metric_value.
             mlm_loss = losses["mlm_loss"]
             aux_loss = losses["compatibility_loss"]
             mlm_correct, mlm_tokens = masked_accuracy_counts(logits, batch["antibody_labels"])
@@ -3169,10 +3366,10 @@ def evaluate(
             aux_loss_name = "pair_loss"
             aux_acc_name = "pair_acc"
 
-        total_mlm_loss_weighted += float(mlm_loss.item()) * mlm_tokens
+        ledger.add("mlm", mlm_loss, mlm_tokens)
         total_mlm_correct += mlm_correct
         total_mlm_tokens += mlm_tokens
-        total_aux_loss_weighted += float(aux_loss.item()) * aux_labeled
+        ledger.add("aux", aux_loss, aux_labeled)
         total_aux_correct += aux_correct
         total_aux_labeled += aux_labeled
         total_batches += 1
@@ -3183,12 +3380,14 @@ def evaluate(
             # inventing zeros for a partition that was never computed.
             hcdr3_counts[key] = hcdr3_counts.get(key, 0) + value
         running_aux_acc = (total_aux_correct / total_aux_labeled) if total_aux_labeled > 0 else 0.0
-        running_mlm_loss = (total_mlm_loss_weighted / total_mlm_tokens) if total_mlm_tokens > 0 else float("nan")
+        running_mlm_loss = ledger.mean("mlm")
         running_mlm_acc = (total_mlm_correct / total_mlm_tokens) if total_mlm_tokens > 0 else float("nan")
-        running_aux_loss = (total_aux_loss_weighted / total_aux_labeled) if total_aux_labeled > 0 else 0.0
+        running_aux_loss = ledger.mean("aux")
         running_hcdr3 = finalize_hcdr3_metrics(hcdr3_counts)
         progress.set_postfix(
-            loss=f"{_mlm_weight * running_mlm_loss + _aux_weight * running_aux_loss:.4f}",
+            # The same weighted objective the final record reports (not the
+            # core-only sum this bar used to show).
+            loss=f"{ledger.weighted_loss():.4f}",
             mlm_loss=f"{running_mlm_loss:.4f}",
             **{aux_loss_name: f"{running_aux_loss:.4f}"},
             mlm_acc=f"{running_mlm_acc:.4f}",
@@ -3204,6 +3403,7 @@ def evaluate(
             "mlm_loss": float("nan"),
             "mlm_acc": float("nan"),
         }
+        metrics.update(empty_objective_metrics(cfg))
         if is_antigen_stage(cfg.training_stage):
             metrics["compatibility_loss"] = float("nan")
             metrics["compatibility_acc"] = float("nan")
@@ -3219,14 +3419,17 @@ def evaluate(
         metrics.update(finalize_hcdr3_metrics(hcdr3_counts))
         return metrics
 
-    mlm_loss = (total_mlm_loss_weighted / total_mlm_tokens) if total_mlm_tokens > 0 else float("nan")
+    mlm_loss = ledger.mean("mlm")
     mlm_acc = (total_mlm_correct / total_mlm_tokens) if total_mlm_tokens > 0 else float("nan")
-    aux_loss = (total_aux_loss_weighted / total_aux_labeled) if total_aux_labeled > 0 else 0.0
+    aux_loss = ledger.mean("aux")
     metrics = {
-        "loss": _mlm_weight * mlm_loss + _aux_weight * aux_loss,
+        "loss": ledger.weighted_loss(),
         "mlm_loss": mlm_loss,
         "mlm_acc": mlm_acc,
     }
+    # While a strength/length head is active: the core-only diagnostic and each
+    # head's pooled loss. Nothing extra with both heads off.
+    metrics.update(objective_metrics(ledger, cfg))
     if want_fraction_bins:
         metrics.update(finalize_masked_fraction_bins(fraction_bin_counts))
     if want_length:
@@ -3279,7 +3482,357 @@ def evaluate(
 #: epoch loop and `main` share one count without threading it through every
 #: signature. `amp_skips` is tracked beside it because a run with unexplained
 #: skips is one of J11's disqualifying conditions.
+#:
+#: The counts are RUN state, so they follow the run's lifecycle: `main` zeroes
+#: them on entry, `save_checkpoint` persists them under `UPDATE_COUNTER_KEY`, and
+#: only a TRAINING RESUME restores them. A weights-only `init_checkpoint` load
+#: must not -- the new run gets its own full `max_updates` budget.
 UPDATE_COUNTER: Dict[str, int] = {"updates": 0, "amp_skips": 0}
+
+#: Checkpoint payload key holding the counters above.
+UPDATE_COUNTER_KEY = "update_counter"
+_UPDATE_COUNTER_FIELDS = frozenset(UPDATE_COUNTER)
+
+#: Whether `UPDATE_COUNTER` covers EVERY update the weights have taken.
+#:
+#: The counts are only a budget if they start at the run's first update. A
+#: checkpoint written before the counters existed carries no history, and an
+#: uncapped training resume from one restarts the counts at zero -- so from then
+#: on they are a LOWER BOUND ("updates since epoch N"), not the lifetime total.
+#: That qualification has to survive the next save and every later resume, or a
+#: partial count would read as a complete one the first time it is written back:
+#: `complete` is the flag, `restarted_at_epoch` records where the count began.
+#: A fresh run, or a warm start from `init_checkpoint` (its own budget), is
+#: complete. A capped resume refuses an incomplete history, because it cannot
+#: establish how much of the budget is already spent.
+UPDATE_HISTORY: Dict[str, Any] = {"complete": True, "restarted_at_epoch": None}
+
+#: Checkpoint payload key holding the history flag above.
+UPDATE_HISTORY_KEY = "update_history"
+_UPDATE_HISTORY_FIELDS = frozenset(UPDATE_HISTORY)
+
+
+def reset_update_counter() -> None:
+    """
+    Zero the counters and mark the history complete, IN PLACE: other modules may
+    hold a reference to either dict. A new run has no prior history to be
+    incomplete about.
+    """
+    UPDATE_COUNTER["updates"] = 0
+    UPDATE_COUNTER["amp_skips"] = 0
+    UPDATE_HISTORY.update(complete=True, restarted_at_epoch=None)
+
+
+def parse_update_counter(state: Any) -> Dict[str, int]:
+    """
+    Validate one persisted counter payload and return it as a clean ``dict``.
+
+    Raises ``ValueError`` unless ``state`` is a mapping with EXACTLY the keys
+    ``updates`` and ``amp_skips``, each a non-negative ``int`` (``bool`` is
+    rejected: ``True`` would read as one update). Nothing is coerced -- a float,
+    a string or a negative count means the checkpoint was corrupted or written
+    by something that is not this trainer, and guessing a budget from it is worse
+    than refusing.
+    """
+    if not isinstance(state, Mapping):
+        raise ValueError(
+            f"{UPDATE_COUNTER_KEY} must be a mapping, got {type(state).__name__}"
+        )
+    if set(state) != _UPDATE_COUNTER_FIELDS:
+        raise ValueError(
+            f"{UPDATE_COUNTER_KEY} must have exactly the keys "
+            f"{sorted(_UPDATE_COUNTER_FIELDS)}, got {sorted(map(str, state))}"
+        )
+    parsed: Dict[str, int] = {}
+    for name in sorted(_UPDATE_COUNTER_FIELDS):
+        value = state[name]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(
+                f"{UPDATE_COUNTER_KEY}[{name!r}] must be a non-negative integer, "
+                f"got {value!r}"
+            )
+        parsed[name] = int(value)
+    return parsed
+
+
+def _is_plain_nonnegative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def parse_update_history(state: Any) -> Dict[str, Any]:
+    """
+    Validate one persisted history flag and return it as a clean ``dict``.
+
+    Raises ``ValueError`` unless ``state`` is a mapping with EXACTLY the keys
+    ``complete`` and ``restarted_at_epoch`` in one of the two consistent shapes:
+
+    - ``complete`` is ``True`` (a real ``bool``) and ``restarted_at_epoch`` is
+      ``None``: the counters cover every update;
+    - ``complete`` is ``False`` and ``restarted_at_epoch`` is a non-negative
+      ``int`` (not ``bool``): the counters began at a resume from that epoch.
+
+    Nothing is coerced. ``1`` is not ``True``, and a flag that says complete
+    while also naming a restart epoch contradicts itself; either means the
+    checkpoint was damaged or not written by this trainer.
+    """
+    if not isinstance(state, Mapping):
+        raise ValueError(
+            f"{UPDATE_HISTORY_KEY} must be a mapping, got {type(state).__name__}"
+        )
+    if set(state) != _UPDATE_HISTORY_FIELDS:
+        raise ValueError(
+            f"{UPDATE_HISTORY_KEY} must have exactly the keys "
+            f"{sorted(_UPDATE_HISTORY_FIELDS)}, got {sorted(map(str, state))}"
+        )
+    complete = state["complete"]
+    restarted = state["restarted_at_epoch"]
+    if not isinstance(complete, bool):
+        raise ValueError(
+            f"{UPDATE_HISTORY_KEY}['complete'] must be a bool, got {complete!r}"
+        )
+    if complete:
+        if restarted is not None:
+            raise ValueError(
+                f"{UPDATE_HISTORY_KEY} is marked complete but names a restart "
+                f"epoch ({restarted!r})"
+            )
+        return {"complete": True, "restarted_at_epoch": None}
+    if not _is_plain_nonnegative_int(restarted):
+        raise ValueError(
+            f"{UPDATE_HISTORY_KEY}['restarted_at_epoch'] must be a non-negative "
+            f"integer when the history is incomplete, got {restarted!r}"
+        )
+    return {"complete": False, "restarted_at_epoch": int(restarted)}
+
+
+def restore_update_counter(
+    counters: Mapping[str, int], history: Mapping[str, Any] | None = None
+) -> None:
+    """
+    Set the global counters (and, when given, the history flag) IN PLACE from
+    already-resolved payloads. ``history=None`` leaves the flag as it is, which
+    after ``reset_update_counter`` means complete.
+    """
+    UPDATE_COUNTER.update(parse_update_counter(counters))
+    if history is not None:
+        UPDATE_HISTORY.update(parse_update_history(history))
+
+
+def update_evidence() -> Dict[str, Any]:
+    """
+    A validated COPY of the cumulative counter and its history flag, keyed as the
+    checkpoint keys them (``UPDATE_COUNTER_KEY`` / ``UPDATE_HISTORY_KEY``), for a
+    ``metrics.jsonl`` record.
+
+    It goes through ``parse_update_counter`` / ``parse_update_history``, the same
+    gate ``save_checkpoint`` uses, so a record can never carry a count the
+    checkpoint would refuse to write -- and the copy keeps a later in-place
+    ``UPDATE_COUNTER`` update from rewriting a record already built from it.
+
+    The values are LIFETIME state: every update the weights have taken, as of the
+    call. The ``train`` dict beside them in a ``train_eval`` record describes only
+    the batches of the epoch that just ran (after a partial-epoch resume, the
+    resumed segment), so the two are different quantities and are not mixed.
+    ``update_history`` says whether the counter is a lifetime total at all: a
+    resume from a checkpoint that predates the counters restarts it at zero and
+    marks it incomplete, and a reader must keep that qualification rather than
+    read the count as authoritative.
+    """
+    return {
+        UPDATE_COUNTER_KEY: parse_update_counter(UPDATE_COUNTER),
+        UPDATE_HISTORY_KEY: parse_update_history(UPDATE_HISTORY),
+    }
+
+
+def update_budget_spent(cfg: TrainConfig) -> bool:
+    """True when ``cfg.max_updates`` is set and that many updates were already applied."""
+    return bool(cfg.max_updates) and UPDATE_COUNTER["updates"] >= cfg.max_updates
+
+
+def resolve_resume_update_state(
+    checkpoint: Mapping[str, Any],
+    cfg: TrainConfig,
+    path: Path,
+) -> tuple[Dict[str, int], Dict[str, Any]]:
+    """
+    The ``(counters, history)`` a TRAINING RESUME from ``checkpoint`` must restore.
+
+    Called BEFORE any model/optimizer state is applied, on the very payload that
+    is about to be applied, so a refusal leaves nothing half-restored and the
+    budget checked is the budget of the weights loaded.
+
+    - Counter and history present and valid, history complete: returned as saved.
+    - Both present, history INCOMPLETE (an earlier uncapped resume from a
+      checkpoint with no counters): returned as saved, so the qualification
+      survives the next save and every later resume -- the counts are a lower
+      bound and must not be written back as a lifetime total. With
+      ``cfg.max_updates`` set: ``ValueError``, because the spent budget cannot be
+      established from a partial count.
+    - Present but malformed, or only ONE of the pair present: ``ValueError``
+      whether or not a cap is set. A damaged field is corruption, not a legacy
+      file; a counter with no history cannot say whether it is a lifetime total,
+      and a history with no counter has nothing to qualify.
+    - Neither present (a checkpoint written before the counters were persisted)
+      with ``cfg.max_updates`` set: ``ValueError``. The updates already applied
+      cannot be recovered -- the epoch index is wrong after a partial epoch, and
+      the scheduler steps only on applied updates so it cannot reveal AMP skips --
+      and restarting at zero would silently re-grant the whole budget, the bug
+      this field exists to prevent.
+    - Neither present with no cap: zeros, a history marked incomplete from this
+      checkpoint's epoch, and an explicit warning. The counters are
+      informational there, so refusing would only strand uncapped runs.
+
+    (``max_updates`` is result-affecting in the run fingerprint, so a normal
+    resume cannot add a cap that the original run did not have. The refusals
+    above are accounting and provenance: they keep a partial count from being
+    presented as a complete one.)
+    """
+    has_counter = UPDATE_COUNTER_KEY in checkpoint
+    has_history = UPDATE_HISTORY_KEY in checkpoint
+    if has_counter != has_history:
+        present, missing = (
+            (UPDATE_COUNTER_KEY, UPDATE_HISTORY_KEY)
+            if has_counter
+            else (UPDATE_HISTORY_KEY, UPDATE_COUNTER_KEY)
+        )
+        raise ValueError(
+            f"cannot resume from {path}: malformed saved update counter -- it has "
+            f"{present!r} but not {missing!r}, so the budget already spent cannot "
+            "be established. Refusing to guess it."
+        )
+    if has_counter:
+        try:
+            counters = parse_update_counter(checkpoint[UPDATE_COUNTER_KEY])
+            history = parse_update_history(checkpoint[UPDATE_HISTORY_KEY])
+        except ValueError as exc:
+            raise ValueError(
+                f"cannot resume from {path}: malformed saved update counter or "
+                f"history ({exc}). Refusing to guess the budget already spent."
+            ) from exc
+        if history["complete"]:
+            return counters, history
+        if cfg.max_updates:
+            raise ValueError(
+                f"cannot resume from {path}: its update counter is a lower bound, "
+                f"not a lifetime total (counting restarted at epoch "
+                f"{history['restarted_at_epoch']} after a resume from a checkpoint "
+                f"with no counters) and this run sets max_updates={cfg.max_updates}. "
+                "How much of the budget the weights already spent is unrecoverable. "
+                "Warm-start a new run from it with `init_checkpoint` (weights only; "
+                "the new run gets a fresh budget) instead of resuming."
+            )
+        print(
+            f"[warn] {path.name}: optimizer-update and AMP-skip counts are a lower "
+            f"bound (counting restarted at epoch {history['restarted_at_epoch']}; "
+            "earlier history is unavailable). Informational only: this run sets no "
+            "max_updates cap."
+        )
+        return counters, history
+    if cfg.max_updates:
+        raise ValueError(
+            f"cannot resume from {path}: it predates update-counter persistence "
+            f"(no {UPDATE_COUNTER_KEY!r} field) and this run sets "
+            f"max_updates={cfg.max_updates}. How many optimizer updates it already "
+            "applied is unrecoverable, and resuming from zero would silently grant "
+            "the full budget again. Warm-start a new run from it with "
+            "`init_checkpoint` (weights only; the new run gets a fresh budget) "
+            "instead of resuming."
+        )
+    try:
+        history = parse_update_history(
+            {"complete": False, "restarted_at_epoch": checkpoint.get("epoch")}
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"cannot resume from {path}: its epoch field is unreadable ({exc})."
+        ) from exc
+    print(
+        f"[warn] {path.name} predates update-counter persistence; optimizer-update "
+        "and AMP-skip history is unavailable, so the counters restart at 0 and are "
+        f"recorded as a lower bound from epoch {history['restarted_at_epoch']} "
+        "(informational only: this run sets no max_updates cap)."
+    )
+    return {"updates": 0, "amp_skips": 0}, history
+
+
+def check_resume_scheduler_state(
+    checkpoint: Mapping[str, Any],
+    scheduler: torch.optim.lr_scheduler.LambdaLR | None,
+    counters: Mapping[str, int],
+    history: Mapping[str, Any],
+    path: Path,
+) -> None:
+    """
+    Refuse a TRAINING RESUME whose LR-scheduler position is missing or cannot be
+    trusted. ``main`` calls it right after ``resolve_resume_update_state``, i.e.
+    BEFORE any model/optimizer state is applied, with the counters and history
+    that function resolved.
+
+    Only a training resume is checked. ``apply_checkpoint_state`` and
+    ``load_checkpoint`` still skip a missing or ``None`` ``scheduler_state_dict``
+    (a weights-only warm start passes no scheduler, and a direct caller may
+    deliberately omit it), and still load any state that is there.
+
+    A run with no scheduler (``scheduler is None``: no warmup, constant schedule)
+    has nothing to restore and nothing is checked. Otherwise:
+
+    - **No saved scheduler state** (key absent or ``None``): ``ValueError``. The
+      optimizer state would still be applied, carrying the advanced learning rate
+      the weights were last updated at, while the fresh scheduler sat at position
+      0 -- so the next applied update would re-enter the initial warmup. The
+      position cannot be recovered, so it is not guessed.
+    - **Malformed state**: not a mapping, or a ``last_epoch`` that is not a
+      non-negative ``int`` (``bool`` is rejected): ``ValueError``, for any history.
+    - **History complete**: ``last_epoch`` must equal ``counters["updates"]``,
+      else ``ValueError``. Both advance together, on an applied update and
+      nowhere else (``train_one_epoch`` steps the scheduler and counts the update
+      under the same ``applied_update`` test; an AMP skip does neither), so a
+      disagreement means the scheduler state and the counters come from different
+      histories. ``amp_skips`` is not part of the comparison.
+    - **History incomplete** (an uncapped resume from a checkpoint that predates
+      the counters): the position is accepted as saved. The counters are only a
+      lower bound there ("updates since epoch N"), not the lifetime total the
+      scheduler position follows, so equating the two would refuse a good
+      checkpoint or invite a guess.
+    """
+    if scheduler is None:
+        return
+    state = checkpoint.get("scheduler_state_dict")
+    if state is None:
+        how = "has no" if "scheduler_state_dict" not in checkpoint else "carries a None"
+        raise ValueError(
+            f"cannot resume from {path}: this run schedules the learning rate but the "
+            f"checkpoint {how} 'scheduler_state_dict'. Its optimizer state would "
+            "still be applied with the advanced learning rate while the schedule "
+            "restarted at position 0, so the next update would jump back to the "
+            "initial warmup. The position it should resume from is not recoverable "
+            "and is not guessed. Warm-start a new run from it with "
+            "`init_checkpoint` (weights only; fresh optimizer and schedule) instead "
+            "of resuming."
+        )
+    if not isinstance(state, Mapping):
+        raise ValueError(
+            f"cannot resume from {path}: 'scheduler_state_dict' must be a mapping, "
+            f"got {type(state).__name__}. Refusing to guess the schedule position."
+        )
+    position = state.get("last_epoch")
+    if not _is_plain_nonnegative_int(position):
+        raise ValueError(
+            f"cannot resume from {path}: the saved scheduler position "
+            f"(last_epoch) must be a non-negative integer, got {position!r}. "
+            "Refusing to guess the schedule position."
+        )
+    if history["complete"] and position != counters["updates"]:
+        raise ValueError(
+            f"cannot resume from {path}: its scheduler position (last_epoch="
+            f"{position}) disagrees with its update counter (updates="
+            f"{counters['updates']}, amp_skips={counters['amp_skips']}). The "
+            "scheduler steps exactly once per APPLIED optimizer update (an AMP skip "
+            "does not step it), so the two must be equal; the scheduler state and "
+            "the counters were not written by one run. Refusing to resume rather "
+            "than reschedule the learning rate. Warm-start a new run from it with "
+            "`init_checkpoint` (weights only; fresh optimizer and schedule) instead."
+        )
 
 
 def train_one_epoch(
@@ -3295,9 +3848,15 @@ def train_one_epoch(
     output_dir: Optional[Path] = None,
     best_val_loss: float = float("inf"),
     run_fingerprint: Optional[Dict[str, Any]] = None,
+    early_stopping_state: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, float]:
     """
     Train the model for one epoch.
+
+    With ``cfg.max_updates`` set the epoch also stops, mid-epoch if need be, on the
+    batch whose optimizer update reaches that count in ``UPDATE_COUNTER`` -- after
+    that batch is included in the returned metrics. If the budget is already spent
+    on entry, no loader is built and no step is taken.
 
     Args:
         model:
@@ -3323,31 +3882,40 @@ def train_one_epoch(
             Best validation loss observed so far. Written into any intra-epoch
             ``last.pt`` so that a resume restores best-tracking correctly instead
             of resetting it to this in-progress epoch's (unknown) loss.
+        early_stopping_state:
+            The early-stopping state as of the last COMPLETED epoch
+            (``{"epochs_without_improvement", "stopped"}``), written unchanged into
+            every intra-epoch ``last.pt``. This epoch has no decision of its own
+            yet, and a resume re-enters it from batch 0, so the previous epoch's
+            counter is exactly the state that resume needs. ``None`` (the default)
+            writes no state, the legacy shape.
 
     Returns:
         Dictionary containing averaged training metrics for the epoch.
     """
     model.train()
-    train_loader = build_train_loader(train_dataset, tokenizer, cfg, epoch=epoch, device=device)
+    if update_budget_spent(cfg):
+        # The budget is already spent (a resume from a run that reached its cap,
+        # or a caller re-entering after it). Not one more optimizer step may be
+        # taken, so no loader is built and the loop below never runs; the epoch
+        # reports through the empty-epoch path (NaN metrics, no batches).
+        train_loader = ()
+    else:
+        train_loader = build_train_loader(
+            train_dataset, tokenizer, cfg, epoch=epoch, device=device
+        )
     # The GradScaler and warmup scheduler are created once in main() and reused
     # across epochs so the adaptive loss scale and warmup step count are not
     # reset at every epoch boundary (and survive --resume-from-last).
 
-    total_mlm_loss_weighted = 0.0
+    # Same pooling as `evaluate`, so the train and validation `loss` mean the
+    # same thing: each objective term over its own eligible items.
+    ledger = build_objective_ledger(cfg)
     total_mlm_correct = 0
     total_mlm_tokens = 0
-    total_aux_loss_weighted = 0.0
     total_aux_correct = 0
     total_aux_labeled = 0
     total_batches = 0
-    _aux_weight = (
-        cfg.compatibility_loss_weight
-        if is_antigen_stage(cfg.training_stage)
-        else cfg.pair_loss_weight
-    )
-    # 1.0 on every non-antigen stage (validate() forbids anything else there), so
-    # the reported/selection loss is unchanged unless the knob is set.
-    _mlm_weight = cfg.mlm_loss_weight if is_antigen_stage(cfg.training_stage) else 1.0
     compatibility_labels_all: list[int] = []
     compatibility_scores_all: list[float] = []
     compatibility_preds_all: list[int] = []
@@ -3484,21 +4052,31 @@ def train_one_epoch(
         else:
             UPDATE_COUNTER["amp_skips"] += 1
 
-        if cfg.max_updates and UPDATE_COUNTER["updates"] >= cfg.max_updates:
-            # Stop EXACTLY at the frozen update count. The comparison is defined
-            # at this step; running one arm past it would compare different
-            # amounts of training.
-            break
+        # Reaching the frozen update count ends the epoch, but only AFTER this
+        # batch has been accumulated into the epoch metrics (the `break` is at
+        # the bottom of the loop body): the update was applied, so its loss,
+        # accuracy and HCDR3 counts belong in what the epoch reports. Breaking
+        # here instead dropped the last permitted batch and, when the cap landed
+        # on the first batch, produced NaN metrics for an epoch that trained.
+        cap_reached = update_budget_spent(cfg)
 
         # Intra-epoch checkpoint (epoch-granular resume). Save the current
         # 0-based epoch index so a resumed run re-enters this epoch from batch 0
         # with these advanced weights; best_val_loss is carried through so
         # best-tracking survives the resume. Disabled unless both an output_dir
         # and cfg.checkpoint_every_steps > 0 are provided.
+        #
+        # Skipped on the step that reaches the cap, as it always was: `main`
+        # writes the authoritative end-of-epoch `last.pt` (epoch + 1, with the
+        # evaluated val_loss and best-tracking) right after this function
+        # returns. An in-progress-epoch checkpoint at the cap would, if the
+        # process died before that save, resume into an already-spent budget and
+        # stop without ever evaluating the final weights.
         if (
             output_dir is not None
             and cfg.checkpoint_every_steps > 0
             and (step + 1) % cfg.checkpoint_every_steps == 0
+            and not cap_reached
         ):
             save_checkpoint(
                 path=output_dir / "last.pt",
@@ -3515,6 +4093,9 @@ def train_one_epoch(
                 # An intra-epoch last.pt is the checkpoint most likely to be
                 # resumed from, so it needs the fingerprint most.
                 run_fingerprint=run_fingerprint,
+                # ...and the early-stopping counter: omitting it would turn this
+                # file into a legacy checkpoint that a patience>0 resume refuses.
+                early_stopping_state=early_stopping_state,
             )
 
         if is_antigen_stage(cfg.training_stage):
@@ -3566,6 +4147,8 @@ def train_one_epoch(
                     length_nll_sum += float(
                         F.cross_entropy(_lq.float(), _labels, reduction="sum").item()
                     )
+                    # The loss the optimizer just minimized, pooled by row count.
+                    ledger.add("length", losses["length_loss"].detach(), int(_lm.sum().item()))
             if want_strength and strength_predictions is not None:
                 _sm = batch["strength_mask"]
                 if bool(_sm.any()):
@@ -3575,6 +4158,7 @@ def train_one_epoch(
                     strength_target_all.extend(
                         batch["strength_targets"][_sm].float().cpu().tolist()
                     )
+                    ledger.add("strength", losses["strength_loss"].detach(), int(_sm.sum().item()))
             aux_loss_name = "compatibility_loss"
             aux_acc_name = "compatibility_acc"
         else:
@@ -3603,10 +4187,10 @@ def train_one_epoch(
             aux_loss_name = "pair_loss"
             aux_acc_name = "pair_acc"
 
-        total_mlm_loss_weighted += float(mlm_loss.item()) * mlm_tokens
+        ledger.add("mlm", mlm_loss.detach(), mlm_tokens)
         total_mlm_correct += mlm_correct
         total_mlm_tokens += mlm_tokens
-        total_aux_loss_weighted += float(aux_loss.item()) * aux_labeled
+        ledger.add("aux", aux_loss.detach(), aux_labeled)
         total_aux_correct += aux_correct
         total_aux_labeled += aux_labeled
         total_batches += 1
@@ -3617,18 +4201,24 @@ def train_one_epoch(
             # inventing zeros for a partition that was never computed.
             hcdr3_counts[key] = hcdr3_counts.get(key, 0) + value
         running_aux_acc = (total_aux_correct / total_aux_labeled) if total_aux_labeled > 0 else 0.0
-        running_mlm_loss = (total_mlm_loss_weighted / total_mlm_tokens) if total_mlm_tokens > 0 else float("nan")
+        running_mlm_loss = ledger.mean("mlm")
         running_mlm_acc = (total_mlm_correct / total_mlm_tokens) if total_mlm_tokens > 0 else float("nan")
-        running_aux_loss = (total_aux_loss_weighted / total_aux_labeled) if total_aux_labeled > 0 else 0.0
+        running_aux_loss = ledger.mean("aux")
         running_hcdr3 = finalize_hcdr3_metrics(hcdr3_counts)
         progress.set_postfix(
-            loss=f"{_mlm_weight * running_mlm_loss + _aux_weight * running_aux_loss:.4f}",
+            loss=f"{ledger.weighted_loss():.4f}",
             mlm_loss=f"{running_mlm_loss:.4f}",
             **{aux_loss_name: f"{running_aux_loss:.4f}"},
             mlm_acc=f"{running_mlm_acc:.4f}",
             **{aux_acc_name: f"{running_aux_acc:.4f}"},
             hcdr3_acc=f"{running_hcdr3['hcdr3_token_acc']:.4f}",
         )
+
+        if cap_reached:
+            # Stop EXACTLY at the frozen update count. The comparison is defined
+            # at this step; running one arm past it would compare different
+            # amounts of training.
+            break
 
     progress.close()
 
@@ -3638,6 +4228,7 @@ def train_one_epoch(
             "mlm_loss": float("nan"),
             "mlm_acc": float("nan"),
         }
+        metrics.update(empty_objective_metrics(cfg))
         if is_antigen_stage(cfg.training_stage):
             metrics["compatibility_loss"] = float("nan")
             metrics["compatibility_acc"] = float("nan")
@@ -3653,14 +4244,17 @@ def train_one_epoch(
         metrics.update(finalize_hcdr3_metrics(hcdr3_counts))
         return metrics
 
-    mlm_loss = (total_mlm_loss_weighted / total_mlm_tokens) if total_mlm_tokens > 0 else float("nan")
+    mlm_loss = ledger.mean("mlm")
     mlm_acc = (total_mlm_correct / total_mlm_tokens) if total_mlm_tokens > 0 else float("nan")
-    aux_loss = (total_aux_loss_weighted / total_aux_labeled) if total_aux_labeled > 0 else 0.0
+    aux_loss = ledger.mean("aux")
     metrics = {
-        "loss": _mlm_weight * mlm_loss + _aux_weight * aux_loss,
+        "loss": ledger.weighted_loss(),
         "mlm_loss": mlm_loss,
         "mlm_acc": mlm_acc,
     }
+    # While a strength/length head is active: the core-only diagnostic and each
+    # head's pooled loss. Nothing extra with both heads off.
+    metrics.update(objective_metrics(ledger, cfg))
     if want_fraction_bins:
         metrics.update(finalize_masked_fraction_bins(fraction_bin_counts))
     if want_length:
@@ -3738,6 +4332,9 @@ def save_checkpoint(
     scheduler: torch.optim.lr_scheduler.LambdaLR | None = None,
     best_val_loss: float | None = None,
     run_fingerprint: Dict[str, Any] | None = None,
+    update_counter: Mapping[str, int] | None = None,
+    update_history: Mapping[str, Any] | None = None,
+    early_stopping_state: Mapping[str, Any] | None = None,
 ) -> None:
     """
     Save a training checkpoint to disk.
@@ -3781,10 +4378,46 @@ def save_checkpoint(
             object to every save. ``None`` writes a checkpoint with no
             fingerprint, which ``resume_from_last`` then refuses; that is the
             legacy shape and only direct callers (tests, tools) produce it.
+        update_counter:
+            The ``{"updates", "amp_skips"}`` counts to persist. ``None`` (the
+            default) snapshots the process-global ``UPDATE_COUNTER`` -- what
+            ``main`` and the intra-epoch save want, since the checkpoint's
+            weights have taken exactly that many updates. Validated before
+            anything is written: a malformed count raises ``ValueError`` instead
+            of becoming a checkpoint a resume would have to refuse. Only a
+            training resume reads it back; see ``resolve_resume_update_state``.
+        update_history:
+            Whether those counts cover every update the weights have taken, as
+            ``{"complete", "restarted_at_epoch"}``. ``None`` (the default)
+            snapshots the process-global ``UPDATE_HISTORY``. Written beside the
+            counter and validated the same way, so a partial count (an uncapped
+            resume from a checkpoint with no counters) stays marked partial in
+            every later save. A caller that passes its own ``update_counter``
+            should pass the matching history too.
+        early_stopping_state:
+            The ``{"epochs_without_improvement", "stopped"}`` decision as of the
+            last completed epoch, validated against ``cfg.early_stopping_patience``
+            before anything is written. ``None`` (the default) writes no state --
+            the legacy shape, which a resume with ``early_stopping_patience > 0``
+            refuses rather than guess a counter. At an epoch boundary ``main``
+            passes the decision for the epoch just finished, computed BEFORE this
+            call so ``best.pt`` and ``last.pt`` both carry it.
+
+    Every payload also carries ``selection_definition`` (see
+    ``selection_definition``), derived from ``cfg`` alone, so a later resume can
+    tell which meaning of ``val_loss`` the stored ``best_val_loss`` was tracked
+    under.
 
     Returns:
         None.
     """
+    counters = parse_update_counter(UPDATE_COUNTER if update_counter is None else update_counter)
+    history = parse_update_history(UPDATE_HISTORY if update_history is None else update_history)
+    early_state = (
+        None
+        if early_stopping_state is None
+        else parse_early_stopping_state(early_stopping_state, cfg.early_stopping_patience)
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     # Serialize the numpy RNG state as plain primitives rather than the raw
     # ndarray it returns, so the checkpoint loads under torch.load's default
@@ -3814,7 +4447,12 @@ def save_checkpoint(
         # resume restores best-tracking rather than the last epoch's score.
         "best_val_loss": (val_loss if best_val_loss is None else best_val_loss),
         "train_config": asdict(cfg),
+        UPDATE_COUNTER_KEY: counters,
+        UPDATE_HISTORY_KEY: history,
+        SELECTION_DEFINITION_KEY: selection_definition(cfg),
     }
+    if early_state is not None:
+        payload[EARLY_STOPPING_STATE_KEY] = early_state
     if run_fingerprint is not None:
         payload[experiment.RUN_FINGERPRINT_KEY] = run_fingerprint
     # Atomic write: serialize to a temp file on the same filesystem, then
@@ -3850,6 +4488,42 @@ def load_checkpoint(
         The full checkpoint dictionary.
     """
     checkpoint = torch.load(path, map_location=map_location)
+    return apply_checkpoint_state(
+        checkpoint,
+        path,
+        model,
+        optimizer=optimizer,
+        scaler=scaler,
+        scheduler=scheduler,
+        strict=strict,
+    )
+
+
+def apply_checkpoint_state(
+    checkpoint: dict,
+    path: Path,
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer | None = None,
+    scaler: torch.amp.GradScaler | None = None,
+    scheduler: torch.optim.lr_scheduler.LambdaLR | None = None,
+    strict: bool = True,
+) -> dict:
+    """
+    Apply an ALREADY-READ checkpoint payload to the model (and, optionally, the
+    optimizer, scaler and scheduler). Reads nothing from disk.
+
+    ``load_checkpoint`` is this plus the ``torch.load``; its behaviour, including
+    for a weights-only ``init_checkpoint`` warm start, is unchanged. A training
+    resume calls this directly, on the one payload it has just validated
+    (fingerprint, update counter and history). Re-reading the pathname after
+    validating would let a replacement of ``last.pt`` in between pair one
+    checkpoint's authorization and budget with another's weights and optimizer.
+
+    ``path`` is used for the progress line only.
+
+    Returns:
+        ``checkpoint``, unchanged.
+    """
     incompatible = model.load_state_dict(checkpoint["model_state_dict"], strict=strict)
 
     if optimizer is not None and "optimizer_state_dict" in checkpoint:
@@ -4323,12 +4997,21 @@ def select_checkpoint_metric_value(cfg: TrainConfig, val_metrics: Dict[str, floa
     The scalar that drives best.pt selection, early stopping, and the
     checkpoint's tracked ``val_loss`` payload.
 
-    Default ``"val_loss"`` returns the combined validation loss -- the historical
-    behavior, byte-identical. ``"val_compat_loss"`` returns the validation
-    compatibility term instead; the checkpoint's ``"val_loss"`` field then stores
-    that selection value, which is exactly what the resume path restores into
-    best-tracking (``main`` reads ``checkpoint["val_loss"]``), so resume stays
-    coherent under either metric.
+    Default ``"val_loss"`` returns the combined validation loss: the weighted
+    FULL objective (MLM + compatibility/pair + strength + length, each pooled over
+    its own eligible items and weighted as the optimizer weights it; see
+    ``ObjectiveLedger``). With the strength and length heads off and the enabled
+    terms measured, that is the historical MLM + compatibility/pair value. With either
+    head on it now includes that head's term -- it used to leave it out, so a
+    checkpoint could be selected on an epoch where an active head got worse. The
+    old core-only number is still reported as ``core_loss_without_aux_heads``.
+    ``"val_compat_loss"`` returns the validation compatibility term instead; the
+    checkpoint's ``"val_loss"`` field then stores that selection value, which is
+    exactly what the resume path restores into best-tracking (``main`` reads
+    ``checkpoint["val_loss"]``), so resume stays coherent under either metric.
+
+    A resume refuses a checkpoint tracked under the old core-only meaning when
+    the new one differs (``resolve_resume_selection_definition``).
 
     Why the knob exists: on the antigen stages the combined loss is dominated by
     the MLM term, so "best" can advance on an epoch where the compatibility head
@@ -4338,6 +5021,146 @@ def select_checkpoint_metric_value(cfg: TrainConfig, val_metrics: Dict[str, floa
     if cfg.best_checkpoint_metric == "val_compat_loss":
         return float(val_metrics["compatibility_loss"])
     return float(val_metrics["loss"])
+
+
+#: Checkpoint payload key naming the meaning of the tracked ``val_loss`` /
+#: ``best_val_loss``. Deliberately NOT a ``TrainConfig`` field: every field is
+#: part of the run fingerprint, so adding one would change the identity of every
+#: existing run and make all their checkpoints un-resumable.
+SELECTION_DEFINITION_KEY = "selection_definition"
+
+#: Version 1 (never written; the implicit meaning of a checkpoint with no
+#: ``selection_definition``): ``val_loss`` = MLM + compatibility/pair only.
+#: Version 2: ``val_loss`` = the weighted full objective, strength and length
+#: terms included.
+SELECTION_DEFINITION_VERSION = 2
+
+
+def selection_definition(cfg: TrainConfig) -> Dict[str, Any]:
+    """The selection definition a checkpoint written under ``cfg`` is tracked with."""
+    return {"version": SELECTION_DEFINITION_VERSION, "metric": cfg.best_checkpoint_metric}
+
+
+def resolve_resume_selection_definition(
+    checkpoint: Mapping[str, Any],
+    cfg: TrainConfig,
+    path: Path,
+) -> None:
+    """
+    Refuse a TRAINING RESUME whose tracked best was measured under a different
+    meaning of the selection metric. Called BEFORE any state is applied.
+
+    - ``selection_definition`` present: must be a mapping with exactly ``version``
+      and ``metric``, ``version`` the current one and ``metric`` this run's
+      ``best_checkpoint_metric``; anything else is ``ValueError``.
+    - Absent (written before versioning, i.e. under version 1): compatible exactly
+      when version 1 and version 2 agree on this run -- ``val_compat_loss``
+      selection (the compatibility term was never affected), or no strength/length
+      head active (the extra terms are absent). With ``val_loss`` and an active
+      head the stored ``best_val_loss`` is a core-only number; comparing it with
+      weighted-objective values would let the first resumed epoch beat or lose to
+      a threshold of a different quantity, and silently continuing the old
+      selection is the thing this field exists to stop. ``ValueError``.
+
+    A weights-only ``init_checkpoint`` warm start never reads any of this.
+    """
+    if SELECTION_DEFINITION_KEY not in checkpoint:
+        if cfg.best_checkpoint_metric == "val_compat_loss" or not auxiliary_heads_active(cfg):
+            return
+        heads = "/".join(auxiliary_heads_active(cfg))
+        raise ValueError(
+            f"cannot resume from {path}: it predates selection-definition versioning "
+            f"(no {SELECTION_DEFINITION_KEY!r} field), so its tracked val_loss / "
+            f"best_val_loss is the old core-only MLM + compatibility number, while this "
+            f"run (best_checkpoint_metric='val_loss', active head(s): {heads}) selects on "
+            "the weighted full objective that includes them. The two are different "
+            "quantities and the stored best cannot be converted. Warm-start a new run "
+            "from it with `init_checkpoint` (weights only; best-tracking starts fresh) "
+            "instead of resuming."
+        )
+    stored = checkpoint[SELECTION_DEFINITION_KEY]
+    if not isinstance(stored, Mapping) or set(stored) != {"version", "metric"}:
+        raise ValueError(
+            f"cannot resume from {path}: malformed {SELECTION_DEFINITION_KEY!r} "
+            f"({stored!r}); expected a mapping with exactly 'version' and 'metric'."
+        )
+    version, metric = stored["version"], stored["metric"]
+    if type(version) is not int or version != SELECTION_DEFINITION_VERSION:
+        raise ValueError(
+            f"cannot resume from {path}: its selection definition is version "
+            f"{version!r} but this trainer tracks version {SELECTION_DEFINITION_VERSION}; "
+            "the stored best_val_loss cannot be compared. Warm-start with "
+            "`init_checkpoint` (weights only) instead of resuming."
+        )
+    if metric != cfg.best_checkpoint_metric:
+        raise ValueError(
+            f"cannot resume from {path}: it tracked best_checkpoint_metric={metric!r} "
+            f"but this run selects on {cfg.best_checkpoint_metric!r}; the stored "
+            "best_val_loss is a different quantity."
+        )
+
+
+def unmeasured_selection_terms(
+    cfg: TrainConfig, val_metrics: Mapping[str, float]
+) -> Dict[str, int]:
+    """
+    Enabled terms of the SELECTED validation objective that saw no eligible item,
+    as ``{term: eligible_count}`` (the count is always 0).
+
+    Explicit compatibility selection requires measured compatibility labels,
+    even when its optimization weight is zero. The base stage's optional pair
+    task retains its historical zero over unpaired rows.
+    """
+    if cfg.best_checkpoint_metric == "val_compat_loss":
+        return ({"compatibility": 0}
+                if not val_metrics.get("compatibility_labeled_count", 0) else {})
+    antigen = is_antigen_stage(cfg.training_stage)
+    missing: Dict[str, int] = {}
+    if (antigen and cfg.compatibility_loss_weight > 0
+            and not val_metrics.get("compatibility_labeled_count", 0)):
+        missing["compatibility"] = 0
+    if (cfg.mlm_loss_weight if antigen else 1.0) > 0 and math.isnan(
+        float(val_metrics.get("mlm_loss", float("nan")))
+    ):
+        missing["mlm"] = 0
+    for head in auxiliary_heads_active(cfg):
+        if not val_metrics.get(f"{head}_eligible_rows", 0):
+            missing[head] = 0
+    return missing
+
+
+def require_measurable_selection(cfg: TrainConfig, val_metrics: Mapping[str, float]) -> None:
+    """
+    Fail at startup if the selected validation objective cannot be measured.
+
+    Run on the pre-training validation pass, before the first epoch and before
+    any checkpoint is written, so a split that has no strength/length labels (or
+    no MLM target tokens) stops the run in seconds with ``last.pt`` / ``best.pt``
+    untouched -- instead of training for hours to an objective that is NaN every
+    epoch and therefore never selects a ``best.pt``.
+    """
+    missing = unmeasured_selection_terms(cfg, val_metrics)
+    if not missing:
+        value = select_checkpoint_metric_value(cfg, val_metrics)
+        if not math.isfinite(value):
+            raise ValueError(
+                f"selected validation metric {cfg.best_checkpoint_metric!r} is "
+                f"non-finite at startup ({value}); no training checkpoint can be selected"
+            )
+        return
+    detail = ", ".join(f"{name} (eligible items: {count})" for name, count in missing.items())
+    remedy = (
+        "Provide validation compatibility labels or choose a measured selection metric. "
+        "A zero compatibility optimization weight does not disable explicit val_compat_loss selection."
+        if cfg.best_checkpoint_metric == "val_compat_loss"
+        else "Provide the missing validation supervision or set that objective's loss weight to 0."
+    )
+    raise ValueError(
+        f"best_checkpoint_metric={cfg.best_checkpoint_metric!r} is unavailable: "
+        f"the validation split has no eligible items for: {detail}. An enabled term "
+        "with nothing to measure is unavailable (NaN), not a perfect 0.0, so no epoch "
+        f"could ever be selected. {remedy} These changes require a new run configuration."
+    )
 
 
 def validate_checkpoint_plan(
@@ -4391,6 +5214,11 @@ def main() -> None:
     """
     
     cfg = parse_args()
+    # UPDATE_COUNTER is process-global, so a second `main()` in one process (tests,
+    # sweep drivers) would otherwise start from the previous run's count and see
+    # its `max_updates` budget as already spent. Each invocation is a fresh run
+    # unless it RESUMES, which restores the saved counts further down.
+    reset_update_counter()
     set_seed(cfg.seed)
 
     device = choose_device(cfg.device)
@@ -4544,10 +5372,11 @@ def main() -> None:
     steps_per_epoch = len(build_train_loader(train_dataset, tokenizer, cfg, epoch=0, device=device))
     total_training_steps = steps_per_epoch * cfg.epochs
     scheduler = build_lr_scheduler(optimizer, cfg, total_steps=total_training_steps)
-    tb_writer = build_tensorboard_writer(cfg, output_dir)
+    tb_writer = None
 
     best_val_loss = float("inf")
     epochs_without_improvement = 0
+    early_stopping_state = {"epochs_without_improvement": 0, "stopped": False}
     start_epoch = 0
 
     print(f"training_stage: {cfg.training_stage}")
@@ -4555,10 +5384,17 @@ def main() -> None:
     # Resume from last checkpoint if configured and available.
     last_ckpt_path = output_dir / "last.pt"
     if cfg.resume_from_last and last_ckpt_path.exists():
-        # PROVENANCE GATE (J03 step 4). This runs BEFORE `load_checkpoint`, so
-        # model/optimizer/scaler/scheduler are still pristine when it raises: a
-        # rejected resume leaves nothing half-restored. `torch.load` here reads
-        # only the fingerprint payload; no state is applied to anything.
+        # PROVENANCE GATE (J03 step 4). The checkpoint is read ONCE, here, and
+        # that one payload is validated below and then applied. This runs BEFORE
+        # any state is applied, so model/optimizer/scaler/scheduler are still
+        # pristine when it raises: a rejected resume leaves nothing
+        # half-restored. Reading the pathname a second time after validating
+        # would let a replacement of `last.pt` in between pair one checkpoint's
+        # fingerprint and budget with another's weights and optimizer.
+        #
+        # Loaded on the CPU: validation must not allocate on the accelerator for
+        # a payload that may be refused, and `load_state_dict` copies each tensor
+        # onto its parameter's device anyway.
         #
         # Effective config, architecture, tokenizer and data must match. Source
         # and contract revisions warn and remain in the provenance history.
@@ -4567,23 +5403,52 @@ def main() -> None:
         # error rather than a warning -- there is nothing to verify against, and
         # every shipped config sets `resume_from_last: true`, so a silent
         # legacy resume is exactly the accident this ticket exists to prevent.
-        stored_fingerprint = experiment.read_fingerprint(
-            torch.load(last_ckpt_path, map_location="cpu")
-        )
+        resume_payload = torch.load(last_ckpt_path, map_location="cpu")
+        stored_fingerprint = experiment.read_fingerprint(resume_payload)
         experiment.check_resume_fingerprint(
             stored_fingerprint,
             run_fingerprint,
             last_ckpt_path,
         )
-        checkpoint = load_checkpoint(
-            path=last_ckpt_path,
+        # The budget already spent travels with the run, so it is restored HERE,
+        # on a training resume, and nowhere else (an `init_checkpoint` warm start
+        # below starts its own budget). Validated before any state is applied so a
+        # malformed field, a legacy checkpoint or a partial history under a
+        # `max_updates` cap is refused with model/optimizer/scaler/scheduler
+        # still pristine.
+        resume_update_counter, resume_update_history = resolve_resume_update_state(
+            resume_payload, cfg, last_ckpt_path
+        )
+        # The scheduler's saved position is part of the same gate: without it the
+        # optimizer would be restored at its advanced learning rate under a
+        # scheduler still at position 0 (see `check_resume_scheduler_state`). A
+        # main-resume check only; `apply_checkpoint_state` itself keeps skipping a
+        # missing scheduler state for weights-only and direct loader calls.
+        check_resume_scheduler_state(
+            resume_payload,
+            scheduler,
+            resume_update_counter,
+            resume_update_history,
+            last_ckpt_path,
+        )
+        resolve_resume_selection_definition(resume_payload, cfg, last_ckpt_path)
+        early_stopping_state = resolve_resume_early_stopping_state(
+            resume_payload, cfg, last_ckpt_path
+        )
+        epochs_without_improvement = early_stopping_state["epochs_without_improvement"]
+        if early_stopping_state["stopped"]:
+            print(f"[early-stop] {last_ckpt_path} already records a stopped run; no work to resume")
+            return
+        checkpoint = apply_checkpoint_state(
+            resume_payload,
+            last_ckpt_path,
             model=model,
             optimizer=optimizer,
             scaler=scaler,
             scheduler=scheduler,
-            map_location=device,
         )
         start_epoch = checkpoint["epoch"]
+        restore_update_counter(resume_update_counter, resume_update_history)
         run_fingerprint = experiment.record_resume_provenance(
             stored_fingerprint, run_fingerprint, checkpoint_epoch=start_epoch,
         )
@@ -4607,30 +5472,31 @@ def main() -> None:
                 f"from its val_loss ({best_val_loss}). If best.pt currently holds a "
                 "better model, this resume may overwrite it -- back best.pt up first."
             )
-        # Resume is EPOCH-granular: `start_epoch` is re-entered from batch 0, so an
-        # intra-epoch `last.pt` (written by checkpoint_every_steps, which stores the
-        # 0-based in-progress epoch) has a scheduler step count ahead of the epoch
-        # boundary we are restarting from. Left alone, those steps are taken twice
-        # and the LR curve runs ahead of real training progress -- with cosine that
-        # pins the tail of the run at min_lr_ratio (0.0 by default) while training
-        # continues, and every further interrupt shifts it more. Rewind to the
-        # boundary so scheduler position and data position agree.
-        if scheduler is not None:
-            boundary_step = start_epoch * steps_per_epoch
-            if scheduler.last_epoch > boundary_step:
-                print(
-                    f"[checkpoint] rewinding LR scheduler {scheduler.last_epoch} -> "
-                    f"{boundary_step} to match the epoch-granular resume "
-                    f"(epoch {start_epoch} restarts from batch 0)"
-                )
-                scheduler.last_epoch = boundary_step
-                # Recompute each group's LR from its OWN base_lr and lambda:
-                # new_module_lr_multiplier gives the fusion/head groups a different
-                # base LR, so a single shared lambda/base would corrupt them.
-                for group, base_lr, lr_lambda in zip(
-                    optimizer.param_groups, scheduler.base_lrs, scheduler.lr_lambdas
-                ):
-                    group["lr"] = base_lr * lr_lambda(boundary_step)
+        # Resume is EPOCH-granular for DATA: `start_epoch` is re-entered from batch
+        # 0, so an intra-epoch `last.pt` (written by checkpoint_every_steps, which
+        # stores the 0-based in-progress epoch) replays the batches of that
+        # partial epoch. The LR scheduler is deliberately NOT rewound to match.
+        #
+        # The restored weights and optimizer state have already taken
+        # `scheduler.last_epoch` successful updates, and showing them the same
+        # batches again does not undo any of them. The scheduler advances only on
+        # an applied update (never on an AMP skip), so its restored position is
+        # exactly the position of the NEXT update -- the one the restored
+        # optimizer state points at, and (for a checkpoint with a complete update
+        # history) `UPDATE_COUNTER["updates"]` too. A rewind to the epoch boundary
+        # re-applied warmup / early-schedule learning rates to weights that were
+        # already past them, and left the LR position disagreeing with the update
+        # budget. The same holds for a checkpoint with NO saved position, so that
+        # one is refused (`check_resume_scheduler_state`) instead of being
+        # restored under a scheduler at position 0.
+        #
+        # What this does NOT claim: a resumed run is not the uninterrupted run.
+        # The data cursor restarts at the epoch boundary, so the replayed batches
+        # are extra updates and the run can take more than
+        # `steps_per_epoch * epochs` of them; with cosine the tail then sits at
+        # `min_lr_ratio` for up to the replayed amount, because the horizon was
+        # fixed from the uninterrupted step count. That is the price of an
+        # epoch-granular data cursor, not of the scheduler.
         # Restore RNG last so the resumed run reproduces the interrupted run's
         # dropout/sampling stream instead of the fresh set_seed(cfg.seed) stream.
         restore_rng_state(checkpoint.get("rng_state"))
@@ -4686,6 +5552,7 @@ def main() -> None:
         cfg=cfg,
         device=device,
     )
+    require_measurable_selection(cfg, pretrain_val_metrics)
     if train_known_target_probe is not None and len(train_known_target_probe) > 0:
         pretrain_train_probe_metrics = evaluate(
             model=model,
@@ -4741,8 +5608,9 @@ def main() -> None:
                 "metric."
             )
 
+    tb_writer = build_tensorboard_writer(cfg, output_dir)
     for epoch in range(start_epoch, cfg.epochs):
-        if cfg.max_updates and UPDATE_COUNTER["updates"] >= cfg.max_updates:
+        if update_budget_spent(cfg):
             print(
                 f"[max-updates] reached {UPDATE_COUNTER['updates']} optimizer updates; "
                 "stopping before epoch "
@@ -4762,6 +5630,7 @@ def main() -> None:
             output_dir=output_dir,
             best_val_loss=best_val_loss,
             run_fingerprint=run_fingerprint,
+            early_stopping_state=early_stopping_state,
         )
 
         train_known_target_metrics = None
@@ -4809,6 +5678,11 @@ def main() -> None:
             "training_stage": cfg.training_stage,
             "train": train_metrics,
             "val": val_metrics,
+            # Lifetime optimizer-update / AMP-skip evidence as of this epoch's end.
+            # Appended before this epoch's checkpoints are saved, but no counter
+            # moves in between, so it equals what `last.pt` is about to record.
+            # (The two writes are separate files and are not atomic together.)
+            **update_evidence(),
         }
         if train_known_target_metrics is not None:
             epoch_metrics_record["known_target_probe"] = train_known_target_metrics
@@ -4827,6 +5701,17 @@ def main() -> None:
         # Early stopping keys off the best *before* this epoch's update, so
         # capture it before best_val_loss potentially advances below.
         prev_best_val_loss = best_val_loss
+        epochs_without_improvement, should_stop = early_stopping_decision(
+            val_loss=selection_value,
+            best_val_loss=prev_best_val_loss,
+            epochs_without_improvement=epochs_without_improvement,
+            patience=cfg.early_stopping_patience,
+            min_delta=cfg.early_stopping_min_delta,
+        )
+        early_stopping_state = {
+            "epochs_without_improvement": epochs_without_improvement,
+            "stopped": should_stop,
+        }
 
         # Guard against NaN/Inf: `NaN < best` is always False, so a non-finite
         # val_loss would silently neither win nor warn. Skip and report instead.
@@ -4861,6 +5746,7 @@ def main() -> None:
                 scheduler=scheduler,
                 best_val_loss=best_val_loss,
                 run_fingerprint=run_fingerprint,
+                early_stopping_state=early_stopping_state,
             )
 
         save_checkpoint(
@@ -4874,15 +5760,9 @@ def main() -> None:
             scheduler=scheduler,
             best_val_loss=best_val_loss,
             run_fingerprint=run_fingerprint,
+            early_stopping_state=early_stopping_state,
         )
 
-        epochs_without_improvement, should_stop = early_stopping_decision(
-            val_loss=selection_value,
-            best_val_loss=prev_best_val_loss,
-            epochs_without_improvement=epochs_without_improvement,
-            patience=cfg.early_stopping_patience,
-            min_delta=cfg.early_stopping_min_delta,
-        )
         if should_stop:
             print(
                 f"[early-stop] no {cfg.best_checkpoint_metric} improvement for {epochs_without_improvement} "

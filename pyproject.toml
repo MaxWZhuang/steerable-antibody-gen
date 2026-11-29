@@ -29,7 +29,7 @@ dependencies = [
     # rank would need its own numerical proof.
     "scipy>=1.10",
     "tabulate>=0.9",
-    "torch>=2.1",
+    "torch>=2.4",
     "tqdm>=4.66",
 ]
 
@@ -92,4 +92,5 @@ where = ["src"]
 [tool.pytest.ini_options]
 markers = [
     "her2_nf_native: explicit opt-in checks using the pinned HER2 weights and data",
+    "resource_qualification: opt-in full-model memory and runtime probes",
 ]

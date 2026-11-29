@@ -339,14 +339,17 @@ class MLMCollator:
                 for the auxiliary pair head. Defaults to 0.5; the stage-2 config
                 also uses 0.5, and every other stage sets it to 0.0.
 
-                What a ``0`` label MEANS, precisely: this VH and this VL were not
-                observed together in the corpus. It does NOT mean they were
-                measured not to pair -- no negative here carries any experimental
-                evidence, and most VH/VL combinations do in fact assemble. The
-                head therefore learns to separate observed-cognate pairings from
-                unobserved ones, which is a repertoire-co-occurrence signal
-                (germline pairing preferences, donor and clonal statistics)
-                rather than a measured compatibility one. See
+                What a ``0`` label MEANS, precisely: no pairable row of the same
+                BATCH carries this VH and this VL together. Only the batch is
+                checked, so the combination may well be recorded in another batch
+                or elsewhere in the corpus; a ``0`` is not "never observed
+                together in the corpus". It does NOT mean they were measured not
+                to pair -- no negative here carries any experimental evidence,
+                and most VH/VL combinations do in fact assemble. The head
+                therefore learns to separate native pairings from in-batch
+                swaps, which is a repertoire-co-occurrence signal (germline
+                pairing preferences, donor and clonal statistics) rather than
+                a measured compatibility one. See
                 `_build_pairing_batch` for how the negatives are drawn.
             rng_seed (int, optional): seed for the Python random number generator used by this collator Defaults to 42.
             mask_rate_schedule:
@@ -462,6 +465,18 @@ class MLMCollator:
         ``encode_sequence`` and the heavy side of ``encode_paired_sequences``
         begin with ``[CLS]`` followed by a chain token before the first heavy
         residue.
+
+        A span is returned only if it is a REAL one: it is checked with the same
+        ``HCDR3Span`` rules the infiller applies to the same record, against the
+        heavy-chain string this collator actually encodes
+        (``_encoded_heavy_sequence``). Integer (not ``bool``) coordinates with
+        ``0 <= start < end``, a recorded CDR3 of exactly the span's width, a span
+        inside the sequence, and ``sequence[start:end]`` equal to that CDR3
+        (case-insensitively). Anything else returns ``(None, None, cdr3)`` -- no
+        span, so every mask built from it is empty and ``hcdr3_valid_mask`` is
+        False -- instead of silently targeting whatever residues the coordinates
+        happen to land on. The third element still echoes the recorded string;
+        whether it names a usable HCDR3 is what the first two say.
         """
         start = getattr(record, "cdr3_start_aa_heavy", None)
         end = getattr(record, "cdr3_end_aa_heavy", None)
@@ -474,9 +489,48 @@ class MLMCollator:
             start = getattr(record, "cdr3_start_aa", None)
             end = getattr(record, "cdr3_end_aa", None)
             cdr3 = getattr(record, "cdr3_aa", None)
-        if not isinstance(start, int) or not isinstance(end, int) or end <= start:
+        if not self._span_matches_encoded_heavy(record, start, end, cdr3):
             return None, None, cdr3
         return start, end, cdr3
+
+    @staticmethod
+    def _encoded_heavy_sequence(record) -> str:
+        """
+        The heavy-chain string ``_encode_record`` places after ``[CLS]`` and the
+        chain token, i.e. the string HCDR3 coordinates must index to be of any use
+        to a mask over the encoded row.
+
+        A record with both chains encodes ``sequence_heavy``; anything else
+        encodes ``sequence`` (a heavy-only antibody-antigen record carries the
+        same string in both). A record with no ``sequence`` at all falls back to
+        ``sequence_heavy`` rather than to the empty string, so a minimal record
+        that only names its heavy chain is judged on that chain. Stripped, as the
+        encoder does; the comparison against the CDR3 is case-insensitive.
+        """
+        heavy = (getattr(record, "sequence_heavy", None) or "").strip()
+        light = (getattr(record, "sequence_light", None) or "").strip()
+        if heavy and light:
+            return heavy
+        return (getattr(record, "sequence", None) or heavy or "").strip()
+
+    @classmethod
+    def _span_matches_encoded_heavy(cls, record, start, end, cdr3) -> bool:
+        """
+        Whether ``(start, end, cdr3)`` is a well-formed HCDR3 that the record's
+        encoded heavy chain actually contains at those coordinates.
+
+        The rules are ``HCDR3Span``'s, not a second copy: construction rejects a
+        non-integer or ``bool`` coordinate, a negative start, a reversed or empty
+        span and a CDR3 string of the wrong width (or missing); ``validate_against``
+        rejects a span past the sequence and a slice that is not the CDR3.
+        """
+        try:
+            HCDR3Span(aa_start=start, aa_end=end, original_hcdr3=cdr3).validate_against(
+                cls._encoded_heavy_sequence(record)
+            )
+        except ValueError:
+            return False
+        return True
 
     def _heavy_hcdr3_token_span(
         self,
@@ -488,11 +542,14 @@ class MLMCollator:
 
         The returned token start/end are also zero-based and end-exclusive, but
         now they index the already-padded token row. A span is considered valid
-        only when the entire HCDR3 is present inside the encoded row and every
-        position in that interval is a residue token rather than a tokenizer
-        special token. This strictness matters for fixed-length infilling:
-        masking a partial truncated HCDR3 would quietly train the model on a
-        different problem from the one the metadata claims.
+        only when (a) the record's amino-acid span is itself well-formed and
+        really cuts the recorded HCDR3 out of the encoded heavy chain (see
+        ``_heavy_hcdr3_aa_span``), (b) the entire HCDR3 is present inside the
+        encoded row, and (c) every position in that interval is a residue token
+        rather than a tokenizer special token. This strictness matters for
+        fixed-length infilling: masking a partial truncated HCDR3, or a region
+        the coordinates only happen to land on, would quietly train the model on
+        a different problem from the one the metadata claims.
         """
         start, end, _ = self._heavy_hcdr3_aa_span(record)
         if start is None or end is None:
@@ -651,6 +708,25 @@ class MLMCollator:
         light_seq = (item.sequence_light or "").strip()
         return bool(item.is_paired and heavy_seq and light_seq)
 
+    @staticmethod
+    def _chain_identity(sequence: str | None) -> str:
+        """
+        Identity of one chain for every "is this combination already observed in
+        this batch?" question: the upper-cased, whitespace-stripped FULL sequence.
+
+        The tokenizer upper-cases and strips before encoding, so two strings that
+        differ only in case or surrounding whitespace are the same chain to the
+        model, and are the same chain here. This is a sequence identity, NOT an
+        equivalence of encoded inputs: the chain token (locus), truncation to
+        ``max_length`` and the UNK substitution of a residue outside the
+        vocabulary are not part of the key. Two chains with the same sequence but
+        different loci are one chain here; two sequences that differ only in
+        out-of-vocabulary residues are two chains here although they encode
+        alike. Compared by sequence, never by record id or other metadata: the
+        corpus repeats one antibody across many rows.
+        """
+        return (sequence or "").upper().strip()
+
     def _build_pairing_batch(
         self,
         batch: Sequence[OASRecord],
@@ -666,9 +742,18 @@ class MLMCollator:
         Two properties of these negatives that the label alone does not say, and
         that any interpretation of the pair head has to carry:
 
-        - **Unobserved, not incompatible.** A ``0`` row is a VH and a VL that
-          this corpus never recorded together. Nothing measured them as a
-          non-pairing combination. The head's decision boundary is
+        - **Not observed together in this batch; not incompatible.** A ``0`` row
+          is a VH and a VL that no pairable row of the CURRENT BATCH carries
+          together: a donor light is rejected when any pairable row of the
+          batch carries it with the receiver's heavy chain, so a shared heavy
+          with several lights cannot swap into another row's positive. Only the
+          batch is checked. The same combination may be recorded in a row of
+          another batch or elsewhere in the corpus and nothing here can see it,
+          so a ``0`` does NOT mean "never recorded together"; that claim would
+          need a corpus-wide reference. "Same chain" is the normalized FULL
+          SEQUENCE (upper-cased, stripped; see ``_chain_identity``), not the
+          same encoded input. Nothing measured the pair as a non-pairing
+          combination. The head's decision boundary is
           "co-occurring in the repertoire" -- which the germline pairing
           preferences, the donor, and the clonal structure all feed -- and
           reading it as a physical VH/VL compatibility score claims more than
@@ -739,20 +824,35 @@ class MLMCollator:
             # rather than "fixed" in passing.
             shuffled_indices = []
 
+        # Every (heavy, light) combination this batch OBSERVES, as heavy -> lights.
+        # One VH routinely appears with several VLs in a batch, so "a different
+        # light than my own" is not the same as "a light this heavy has not been
+        # observed with".
+        observed_lights: dict[str, set[str]] = {}
+        for pairable_idx in pairable_indices:
+            observed = native_batch[pairable_idx]
+            observed_lights.setdefault(
+                self._chain_identity(observed.sequence_heavy), set()
+            ).add(self._chain_identity(observed.sequence_light))
+
         for idx in shuffled_indices:
-            receiver_light = (native_batch[idx].sequence_light or "").strip()
-            # Exclude donors that carry the receiver's own light chain (shared VL
-            # genes are common), so a "shuffled negative" is never accidentally a
-            # cognate-equivalent pair (same heavy + same light) mislabeled as 0.
+            # The lights this receiver's heavy chain is already observed with: its
+            # own (shared VL genes are common) AND any other row's that shares the
+            # heavy chain. Swapping one of those in would hand the model an
+            # OBSERVED positive combination labeled 0. Batch-local by construction:
+            # a combination observed elsewhere in the corpus is not visible here.
+            blocked_lights = observed_lights[self._chain_identity(native_batch[idx].sequence_heavy)]
             donor_candidates = [
                 candidate
                 for candidate in pairable_indices
                 if candidate != idx
-                and (native_batch[candidate].sequence_light or "").strip() != receiver_light
+                and self._chain_identity(native_batch[candidate].sequence_light)
+                not in blocked_lights
             ]
             if not donor_candidates:
-                # No valid distinct-light donor; keep this example native rather
-                # than mislabeling an equivalent light chain as a negative.
+                # No donor whose light is unobserved with this heavy; keep this
+                # example native rather than mislabeling an observed (or
+                # equivalent) combination as a negative.
                 continue
             donor_idx = self.rng.choice(donor_candidates)
             donor_record = native_batch[donor_idx]
@@ -1125,6 +1225,26 @@ class AntibodyAntigenCollator(MLMCollator):
             antigen_len = len((item.sequence_antigen or "").strip())
         return int(antigen_len) // self.antigen_length_bucket_width
 
+    def _antibody_identity(self, item: OASRecord) -> tuple[str, str]:
+        """
+        The antibody as a normalized full-sequence identity, choosing its
+        sequence fields the way ``_encode_record`` does.
+
+        A row with both chains is the ``(heavy, light)`` pair; anything else is a
+        single chain, and ``_encode_record`` encodes ``item.sequence`` for it, so
+        that is what is keyed. Following the encoder's choice of field, rather
+        than whichever metadata field a producer filled, makes "same antibody"
+        follow the sequences the model is shown. It is still only the sequence
+        identity of ``_chain_identity``: chain tokens (locus), truncation to
+        ``max_length`` and UNK substitution are not in the key, so this is not a
+        literal comparison of encoded inputs.
+        """
+        heavy = self._chain_identity(item.sequence_heavy)
+        light = self._chain_identity(item.sequence_light)
+        if heavy and light:
+            return heavy, light
+        return self._chain_identity(item.sequence), ""
+
     def _find_antigen_donor(
         self,
         idx: int,
@@ -1133,6 +1253,16 @@ class AntibodyAntigenCollator(MLMCollator):
     ) -> int | None:
         """
         Choose one constrained donor antigen for a shuffled negative.
+
+        A donor is rejected when swapping its antigen in would recreate a
+        positive this batch already contains: the same antibody (by the
+        normalized full-sequence identity of ``_antibody_identity``) observed as
+        a positive -- on ANY eligible row, not only the
+        receiver's own -- with that antigen's sequence or with its canonical
+        target. One antibody listed against several antigens is routine, and
+        without this a row swaps into its sibling's positive and is labeled 0.
+        Batch-local: a positive recorded elsewhere in the corpus is not visible
+        here, and held-out outcomes are never consulted.
         """
         item = native_batch[idx]
         format_group = self._antibody_format_group(item)
@@ -1144,6 +1274,21 @@ class AntibodyAntigenCollator(MLMCollator):
         same_target = item.canonical_target_id or item.target_key
         same_antigen = (item.sequence_antigen or "").strip()
         same_record = item.record_id
+
+        # Antigens (by normalized sequence) and targets this antibody is already
+        # a positive for in the batch. The receiver is itself eligible, so its own
+        # antigen and target are included.
+        antibody = self._antibody_identity(item)
+        observed_antigens: set[str] = set()
+        observed_targets: set[str] = set()
+        for eligible_idx in eligible_indices:
+            observed = native_batch[eligible_idx]
+            if self._antibody_identity(observed) != antibody:
+                continue
+            observed_antigens.add(self._chain_identity(observed.sequence_antigen))
+            observed_target = observed.canonical_target_id or observed.target_key
+            if observed_target:
+                observed_targets.add(observed_target)
 
         def valid(candidate_idx: int, require_same_bucket: bool) -> bool:
             if candidate_idx == idx:
@@ -1159,6 +1304,10 @@ class AntibodyAntigenCollator(MLMCollator):
             if same_antigen and (candidate.sequence_antigen or "").strip() == same_antigen:
                 return False
             if same_record and candidate.record_id == same_record:
+                return False
+            if self._chain_identity(candidate.sequence_antigen) in observed_antigens:
+                return False
+            if candidate_target and candidate_target in observed_targets:
                 return False
             return True
 

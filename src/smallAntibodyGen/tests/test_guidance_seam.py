@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -536,8 +538,22 @@ def test_candidate_row_records_the_guidance_checkpoint(project_root: Path, token
         guidance_strength=2.0,
         guidance_order="confidence",
         guidance_checkpoint="checkpoints/guide/best.pt",
+        guidance_target=0,
     )
     assert row["guidance_checkpoint"] == "checkpoints/guide/best.pt"
+    # Class 0 is falsy; it must be recorded as the steering target, not read as "unset".
+    assert row["guidance_target"] == 0
+
+    # A direct caller that omits the target gets the sampler's own default (binder = 1).
+    default = hcdr3_infill.candidate_to_json(
+        record=_Record(),
+        true_span=_Span(),
+        length_mode="fixed",
+        candidate=_Candidate(),
+        guidance_strength=2.0,
+        guidance_order="confidence",
+    )
+    assert default["guidance_target"] == 1
 
     off = hcdr3_infill.candidate_to_json(
         record=_Record(),
@@ -546,8 +562,142 @@ def test_candidate_row_records_the_guidance_checkpoint(project_root: Path, token
         candidate=_Candidate(),
         guidance_strength=0.0,
         guidance_checkpoint="checkpoints/guide/best.pt",
+        guidance_target=0,
     )
     assert off["guidance_checkpoint"] is None
+    assert off["guidance_target"] is None
+
+
+@pytest.fixture
+def fake_cli(project_root: Path, tmp_path: Path, monkeypatch):
+    """``hcdr3_infill.main`` with every heavy collaborator faked.
+
+    ``run(*extra, no_score=True, output=None)`` invokes the real ``main`` (argument handling,
+    alias guard, sampler dispatch, row serialisation, writing) and returns the rows written.
+    ``infiller.calls`` records which sampler ran with which keyword arguments.
+    """
+    hcdr3_infill = _load_hcdr3_infill(project_root)
+
+    class _Candidate:
+        length = 5
+        generated_hcdr3 = "ARDYW"
+        heavy_sequence = "XXARDYWXX"
+        log_probability = -1.0
+        mean_log_probability = -0.2
+        compatibility_score = None
+
+    class _Record:
+        record_id = "r0"
+        target_key = "uniprot:p1"
+        target_name = "t"
+        split = "val"
+
+    class _Span:
+        original_hcdr3 = "ARDYW"
+        length = 5
+
+        @classmethod
+        def from_record(cls, record):
+            return cls()
+
+    class _Infiller:
+        def __init__(self):
+            self.calls = []
+
+        def guided_infill(self, record, **kwargs):
+            self.calls.append(("guided", kwargs))
+            return [_Candidate()]
+
+        def infill(self, record, **kwargs):
+            self.calls.append(("plain", kwargs))
+            return [_Candidate()]
+
+    infiller = _Infiller()
+    stub_cfg = type("Cfg", (), {"compatibility_loss_weight": 1.0, "training_stage": "stub"})()
+    monkeypatch.setattr(hcdr3_infill, "load_dual_stream_model", lambda *a, **k: (object(), stub_cfg))
+    monkeypatch.setattr(hcdr3_infill, "build_infiller", lambda *a, **k: infiller)
+    monkeypatch.setattr(hcdr3_infill, "OASSequenceDataset", lambda *a, **k: object())
+    monkeypatch.setattr(hcdr3_infill, "select_records", lambda *a, **k: [_Record()])
+    monkeypatch.setattr(hcdr3_infill, "HCDR3Span", _Span)
+
+    def run(*extra, no_score=True, output=None):
+        output = output or tmp_path / f"rows_{len(infiller.calls)}.jsonl"
+        hcdr3_infill.main(["--checkpoint", "gen.pt", "--data-path", "data.jsonl.gz",
+                           *(["--no-score"] if no_score else []), "--device", "cpu",
+                           "--num-samples", "1", "--output-path", str(output), *extra])
+        return [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+
+    return SimpleNamespace(module=hcdr3_infill, infiller=infiller, run=run)
+
+
+def test_main_forwards_guidance_target_to_the_sampler_and_the_row(fake_cli):
+    """The target the CLI hands the sampler is the one the row records, and an unguided run
+    records none. This is also the non-aliased positive control for the output-path guard."""
+    (guided,) = fake_cli.run("--guidance-strength", "1.0", "--guidance-target", "0")
+    assert fake_cli.infiller.calls[0][0] == "guided"
+    assert fake_cli.infiller.calls[0][1]["guidance_target"] == 0
+    assert guided["guidance_target"] == 0 and guided["guidance_strength"] == 1.0
+
+    (plain,) = fake_cli.run()
+    assert fake_cli.infiller.calls[1][0] == "plain"
+    assert plain["guidance_target"] is None and plain["guidance_strength"] == 0.0
+
+
+def test_implicit_default_scorer_is_protected_only_when_it_exists(fake_cli, tmp_path, monkeypatch):
+    default = tmp_path / "default_scorer.pt"
+    monkeypatch.setattr(fake_cli.module, "DEFAULT_SCORE_CHECKPOINT", default)
+    # Absent: scorer loading deliberately skips it, so nothing is read and writing there is fine.
+    (row,) = fake_cli.run(no_score=False, output=default)
+    assert row["compatibility_score"] is None and default.is_file()
+    # Present: it would be loaded as the scorer, so writing there is refused before any load.
+    with pytest.raises(SystemExit, match="--score-checkpoint"):
+        fake_cli.run(no_score=False, output=default)
+    # --no-score reads no scorer at all, so the same path is an ordinary output again.
+    assert len(fake_cli.run(output=default)) == 1
+
+
+# --------------------------------------------- output path must not alias an input
+
+
+def test_refuse_output_alias_compares_resolved_paths(project_root: Path, tmp_path: Path):
+    hcdr3_infill = _load_hcdr3_infill(project_root)
+    source = tmp_path / "data" / "corpus.jsonl.gz"
+    source.parent.mkdir()
+    source.write_bytes(b"corpus")
+    inputs = {"--data-path": source, "--guidance-checkpoint": None}
+
+    # stdout and an unrelated or not-yet-existing file are legitimate outputs
+    hcdr3_infill.refuse_output_alias(None, inputs)
+    hcdr3_infill.refuse_output_alias(str(tmp_path / "rows.jsonl"), inputs)
+    for spelling in (source, tmp_path / "data" / ".." / "data" / "corpus.jsonl.gz"):
+        with pytest.raises(SystemExit, match="--data-path"):
+            hcdr3_infill.refuse_output_alias(str(spelling), inputs)
+    assert source.read_bytes() == b"corpus"
+
+
+
+
+@pytest.mark.parametrize("role", ["data", "checkpoint", "guidance", "score"])
+def test_main_refuses_an_output_path_that_is_one_of_its_inputs(
+    project_root: Path, tmp_path: Path, role: str
+):
+    """Each consumed artifact once, through ``main`` and before any model is loaded (the files
+    hold junk, so a run that got past the guard would die loading them instead)."""
+    hcdr3_infill = _load_hcdr3_infill(project_root)
+    files = {name: tmp_path / f"{name}.bin" for name in ("data", "checkpoint", "guidance", "score")}
+    for name, path in files.items():
+        path.write_bytes(f"{name} bytes".encode())
+
+    with pytest.raises(SystemExit) as excinfo:
+        hcdr3_infill.main([
+            "--checkpoint", str(files["checkpoint"]), "--data-path", str(files["data"]),
+            "--guidance-checkpoint", str(files["guidance"]), "--guidance-strength", "1.0",
+            "--score-checkpoint", str(files["score"]), "--output-path", str(files[role]),
+        ])
+
+    assert "same file as" in str(excinfo.value) and str(files[role]) in str(excinfo.value)
+    assert {name: path.read_bytes() for name, path in files.items()} == {
+        name: f"{name} bytes".encode() for name in files}
 
 
 # ------------------------------------------ stale-compat-head guidance guard
@@ -587,9 +737,9 @@ def _stage4_checkpoint(hcdr3_infill, tmp_path, *, compatibility_loss_weight, nam
     return path
 
 
-def _run_guided_cli(hcdr3_infill, checkpoint, *extra):
+def _run_guided_cli(hcdr3_infill, checkpoint, *extra, expected_exception=SystemExit):
     """Invoke the CLI far enough to reach the guard, returning the raised error."""
-    with pytest.raises(BaseException) as excinfo:
+    with pytest.raises(expected_exception) as excinfo:
         hcdr3_infill.main(
             [
                 "--checkpoint",
@@ -599,6 +749,8 @@ def _run_guided_cli(hcdr3_infill, checkpoint, *extra):
                 "--guidance-strength",
                 "1.0",
                 "--no-score",
+                "--device",
+                "cpu",
                 *extra,
             ]
         )
@@ -632,8 +784,8 @@ def test_guidance_guard_passes_when_the_compat_head_was_trained(
     trained = _stage4_checkpoint(
         hcdr3_infill, tmp_path, compatibility_loss_weight=1.0, name="stage4_trained.pt"
     )
-    message = _run_guided_cli(hcdr3_infill, trained)
-    assert "refusing to guide" not in message
+    message = _run_guided_cli(hcdr3_infill, trained, expected_exception=FileNotFoundError)
+    assert "no_such_dataset.jsonl.gz" in message
 
 
 def test_guidance_guard_is_overridable_for_a_deliberate_negative_control(
@@ -646,9 +798,9 @@ def test_guidance_guard_is_overridable_for_a_deliberate_negative_control(
         hcdr3_infill, tmp_path, compatibility_loss_weight=0.0, name="stage4_override.pt"
     )
     message = _run_guided_cli(
-        hcdr3_infill, stale, "--allow-untrained-guidance-head"
+        hcdr3_infill, stale, "--allow-untrained-guidance-head", expected_exception=FileNotFoundError
     )
-    assert "refusing to guide" not in message
+    assert "no_such_dataset.jsonl.gz" in message
 
 
 def test_guidance_guard_is_not_consulted_at_gamma_zero(
@@ -661,7 +813,7 @@ def test_guidance_guard_is_not_consulted_at_gamma_zero(
     stale = _stage4_checkpoint(
         hcdr3_infill, tmp_path, compatibility_loss_weight=0.0, name="stage4_gamma0.pt"
     )
-    with pytest.raises(BaseException) as excinfo:
+    with pytest.raises(FileNotFoundError, match="no_such_dataset.jsonl.gz"):
         hcdr3_infill.main(
             [
                 "--checkpoint",
@@ -671,9 +823,10 @@ def test_guidance_guard_is_not_consulted_at_gamma_zero(
                 "--guidance-strength",
                 "0",
                 "--no-score",
+                "--device",
+                "cpu",
             ]
         )
-    assert "refusing to guide" not in str(excinfo.value)
 
 
 def test_guidance_guard_also_covers_an_external_guidance_checkpoint(

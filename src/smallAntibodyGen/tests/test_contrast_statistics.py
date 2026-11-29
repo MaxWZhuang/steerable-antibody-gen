@@ -12,7 +12,7 @@ import pytest
 
 from smallAntibodyGen.evaluation.contrasts import concordance
 from smallAntibodyGen.evaluation.contrast_statistics import (
-    cluster_bootstrap, drop_largest_group, equal_group_by_target, group_stats,
+    GroupStat, cluster_bootstrap, drop_largest_group, equal_group_by_target, group_stats,
     paired_contrast, pair_pooled_by_target, permutation_null, power_simulation,
     primary_endpoint, primary_endpoint_se, weight_concentration,
 )
@@ -26,7 +26,8 @@ def make_group(group_id, target, measurements, native, substituted=None, directi
                  "scores": {"native": float(n), "substituted_unmeasured": float(s)}}
                 for i, (m, n, s) in enumerate(zip(measurements, native, substituted))]
     values = [v["measurement"] for v in variants]
-    manifest_group = {"group_id": group_id, "target": target, "direction": direction}
+    manifest_group = {"group_id": group_id, "target": target, "direction": direction,
+                      "antigen_control": {"target": "control", "sequence": "AAAA"}}
     scores_group = {"group_id": group_id, "target": target, "fold": "validation",
                     "variants": variants,
                     "native_ranking": concordance(values, [v["scores"]["native"] for v in variants],
@@ -130,7 +131,7 @@ def test_permutation_null_centres_on_the_floor():
     assert null == permutation_null(scores, manifest, n_permutations=400, seed=3)
 
 
-def test_power_rises_with_effect_size_and_is_labelled_an_upper_bound():
+def test_power_rises_with_effect_size_and_is_labelled_an_approximate_diagnostic():
     # Mixed panels, so the observed groups actually carry between-group variance.
     manifest, scores = make_docs([("g{}".format(i), "t1", ladder(3),
                                    ladder(3) if i % 3 else list(reversed(ladder(3))))
@@ -139,8 +140,67 @@ def test_power_rises_with_effect_size_and_is_labelled_an_upper_bound():
     weak = power_simulation(stats, effect=0.01, n_simulations=300, seed=5)
     strong = power_simulation(stats, effect=0.20, n_simulations=300, seed=5)
     assert weak["power"] < strong["power"]
-    assert "upper bound" in weak["caveat"]
+    assert weak["zero_se_simulations"] == 0
+    caveat = weak["caveat"]
+    assert "approximate sensitivity diagnostic" in caveat and "not a bound" in caveat
+    assert "Wald z" in caveat and "uncalibrated" in caveat
+    assert "upper bound" not in caveat
     assert primary_endpoint_se(stats) > 0
+
+
+def sized_stats(design):
+    """GroupStats that carry what the power simulation reads: a target and a pair count."""
+    return [GroupStat(target, f"{target}{index}", pairs, 0, 0, pairs, 2)
+            for target, sizes in design.items() for index, pairs in enumerate(sizes)]
+
+
+def test_power_is_unchanged_when_no_draw_has_zero_se():
+    # Captured on b8beeea, before zero-SE draws were counted: 84 of 128 draws rejected. The
+    # 300-pair group takes the Gaussian branch, the rest the exact one.
+    stats = [GroupStat("t", str(i), 1, 1, 0, 300 if i == 11 else 100 + 20 * (i % 3), 3)
+             for i in range(12)]
+    result = power_simulation(stats, effect=0.03, n_simulations=128, seed=17)
+    assert result["power"] == 0.65625
+    assert result["status"] == "ok" and result["completed_simulations"] == 128
+    assert result["zero_se_simulations"] == 0 and result["usable_simulations"] == 128
+    assert result["conditional_power"] is None
+
+
+@pytest.mark.parametrize("effect", [0.5, -0.5])
+def test_power_is_withheld_when_every_draw_has_zero_se(effect):
+    # At either endpoint every pair wins (or none does), in the exact branch (100 pairs) and the
+    # Gaussian one (300 pairs) alike, so every group scores the same and the across-group SE is 0.
+    stats = sized_stats({"a": [100, 300], "b": [100, 300]})
+    result = power_simulation(stats, effect=effect, n_simulations=50, seed=3)
+    assert result["power"] is None and result["conditional_power"] is None
+    assert result["status"] == "not_estimable"
+    assert "50 of 50 draws had zero across-group SE" in result["reason"]
+    assert result["completed_simulations"] == 50
+    assert result["zero_se_simulations"] == 50 and result["usable_simulations"] == 0
+
+
+@pytest.mark.parametrize("design, effect, conditional, share", [
+    # Three near-certain groups tie at 100, 99 or 98 wins about 11% of the time; every draw that
+    # does not tie rejects.
+    ({"t": [100, 100, 100]}, 0.49, 1.0, (0.04, 0.18)),
+    # Two single-pair groups tie half the time. Counting those as rejections (the division-free
+    # convention: an estimate off 0.5 beats a zero SE) would report about 0.5 false positives
+    # here, and counting them as non-rejections would report 0.0. The draws that do not tie
+    # never reject at an effect of zero, so the conditional rate is 0.0.
+    ({"t": [1, 1]}, 0.0, 0.0, (0.35, 0.65)),
+], ids=["interior_ties_always_reject", "single_pairs_never_reject"])
+def test_mixed_zero_se_draws_withhold_power_and_label_the_conditional_rate(
+        design, effect, conditional, share):
+    n = 2000
+    result = power_simulation(sized_stats(design), effect=effect, n_simulations=n, seed=42)
+    zero = result["zero_se_simulations"]
+    assert share[0] < zero / n < share[1]
+    assert result["usable_simulations"] == n - zero
+    assert result["completed_simulations"] == n
+    assert result["power"] is None and result["status"] == "not_estimable"
+    assert result["conditional_power"] == conditional
+    assert f"{zero} of {n} draws had zero across-group SE" in result["reason"]
+    assert "not the requested power" in result["reason"]
 
 
 def test_paired_contrast_compares_native_against_substituted_on_the_same_groups():

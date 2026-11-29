@@ -12,9 +12,10 @@ component gets one id and therefore one split.
 
 These tests are fixture-only by construction. There is no ``data/raw/`` and no
 ASD parquet in this checkout, so nothing here exercises the real corpus. The
-end-to-end CLI tests additionally need ``pyarrow``, which is absent from the
-local environment; the identity engine itself is therefore also tested directly
-against the imported module so the contract is provable without parquet.
+end-to-end CLI tests additionally need ``pyarrow``, a required dependency, so a
+missing install fails them rather than skipping; the identity engine itself is
+also tested directly against the imported module so the contract is provable
+without parquet.
 """
 
 from __future__ import annotations
@@ -577,7 +578,7 @@ def test_build_processed_record_without_an_index_is_a_singleton(paa, prepare_arg
 
 
 # --------------------------------------------------------------------------- #
-# End-to-end CLI (needs pyarrow; skipped where parquet support is unavailable)
+# End-to-end CLI (needs pyarrow, a required dependency; fails where parquet support is missing)
 # --------------------------------------------------------------------------- #
 @pytest.fixture
 def antigen_script_path() -> Path:
@@ -625,10 +626,9 @@ def test_main_runs_two_passes_and_merges_aliases(paa, tmp_path: Path, monkeypatc
     """
     Drive the real ``main()`` with parquet reading stubbed out.
 
-    This is the only local coverage of the two-pass driver itself: ``pyarrow``
-    is absent here, so the subprocess CLI tests below are skipped. It also pins
-    the pass count -- the identity pass and the write pass must each read every
-    shard exactly once.
+    This is the in-process coverage of the two-pass driver itself; the subprocess
+    CLI tests below need real parquet. It also pins the pass count -- the
+    identity pass and the write pass must each read every shard exactly once.
     """
     shard = tmp_path / "part-00000.parquet"
     frame = pd.DataFrame(
@@ -720,7 +720,7 @@ def test_dedupe_semantics_are_unchanged_but_identity_sees_dropped_duplicates(
 
 
 def test_cli_merges_aliases_and_reports_identity_counts(tmp_path: Path, antigen_script_path: Path):
-    pytest.importorskip("pyarrow")
+    import pyarrow  # noqa: F401  (a required dependency: the CLI reads real parquet shards)
 
     rows, stdout = _run_cli(
         antigen_script_path,
@@ -749,7 +749,7 @@ def test_cli_merges_aliases_and_reports_identity_counts(tmp_path: Path, antigen_
 def test_cli_canonical_ids_are_independent_of_shard_row_order(
     tmp_path: Path, antigen_script_path: Path
 ):
-    pytest.importorskip("pyarrow")
+    import pyarrow  # noqa: F401  (a required dependency: the CLI reads real parquet shards)
 
     corpus = _mixed_corpus()
     forward, _ = _run_cli(antigen_script_path, tmp_path, corpus, "cli_forward")

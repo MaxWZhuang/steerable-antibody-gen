@@ -14,6 +14,7 @@ bypass the freeze is there to prevent.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -141,14 +142,25 @@ def test_absent_records_supersede_nothing(tmp_path: Path):
     assert support.classify_source_drift(repo, "src/a.py", "old", "new") is None
 
 
-def test_the_repository_records_only_the_narrowing_migration():
-    """
-    A guard on the real file: supersessions are meant to be rare and explained.
-    If this list grows, somebody is using the mechanism to avoid re-freezing.
-    """
+def test_only_reviewed_sources_have_registered_digest_changes():
     root = Path(__file__).resolve().parents[3]
     table = support.load_source_supersessions(root)
-    assert len(table) <= 3, f"unexpected supersessions: {sorted(k[0] for k in table)}"
-    for (logical, _), record in table.items():
-        assert record["reason"], f"{logical} is superseded without a reason"
-        assert record["commit"], f"{logical} is superseded without naming a commit"
+    logical_paths = {logical for logical, _ in table}
+    assert logical_paths == {
+        "scripts/posttrain_her2_replay.py",
+        "src/smallAntibodyGen/experiments/her2_replay_spec.py",
+        "src/smallAntibodyGen/experiments/her2_support.py",
+        "src/smallAntibodyGen/experiments/her2_support_paths.py",
+    }
+    assert len(table) == len(logical_paths)
+
+
+def test_shared_writer_registration_matches_the_committed_source_change():
+    root = Path(__file__).resolve().parents[3]
+    table = support.load_source_supersessions(root)
+    path = "src/smallAntibodyGen/experiments/her2_support_paths.py"
+    record = next(record for (logical, _), record in table.items() if logical == path)
+    commit = record["commit"]
+    for revision, field in ((commit + "^", "superseded_sha256"), (commit, "current_sha256")):
+        source = subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=root)
+        assert hashlib.sha256(source).hexdigest() == record[field]

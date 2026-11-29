@@ -257,9 +257,10 @@ class FlightServices:
         approximated.
         """
         settings = dict(self.config["reuse_parity"])
-        updates = int(updates if updates is not None else settings["updates"])
-        atol = float(atol if atol is not None else settings["task_loss_atol"])
-        rtol = float(rtol if rtol is not None else settings["task_loss_rtol"])
+        updates = _parity_count(updates if updates is not None else settings["updates"], "updates")
+        atol = _parity_scalar(atol if atol is not None else settings["task_loss_atol"], "atol")
+        rtol = _parity_scalar(rtol if rtol is not None else settings["task_loss_rtol"], "rtol")
+        require(atol >= 0 and rtol >= 0, "parity tolerances must be nonnegative")
         seed = int(settings["seed"])
         arms, all_passed, available = {}, [], []
         for arm in self.PARITY_ARMS:
@@ -277,8 +278,9 @@ class FlightServices:
             outcome = self._continuation(
                 seed=seed, updates=updates, coefficients={"tau": float(settings["tau"])},
                 preservation=arm["preservation"], preservation_lambda=float(arm["lambda"]))
+            losses = _parity_vector(outcome["task_losses"], updates, "recomputed task losses")
             rows, worst = [], 0.0
-            for observed, expected in zip(outcome["task_losses"], recorded):
+            for observed, expected in zip(losses, recorded):
                 difference = abs(float(observed) - float(expected["task_loss"]))
                 worst = max(worst, difference)
                 rows.append({"update": int(expected["update"]),
@@ -319,6 +321,8 @@ class FlightServices:
     def _monitor_vector_parity(self, trajectory, policy, *, update, atol, rtol):
         """Compare the saved update-25 monitor score vector with this kernel's."""
         from . import her2_nf_reuse as reuse
+        atol, rtol = _parity_scalar(atol, "atol"), _parity_scalar(rtol, "rtol")
+        require(atol >= 0 and rtol >= 0, "parity tolerances must be nonnegative")
         saved = reuse.load_monitor_scores(self.historical_root(), trajectory, update=update)
         if saved is None:
             # The declared gate compares the SAVED vector. An absent one is an
@@ -335,15 +339,15 @@ class FlightServices:
         if name is None:
             return {"available": True, "passed": False,
                     "reason": f"unrecognized monitor arrays {sorted(arrays)}"}
-        recorded = np.asarray(arrays[name], dtype=np.float64)
         pairs = self.validation_pairs()
-        rows = min(int(recorded.size), int(pairs["chosen_index"].shape[0]))
-        observed = np.asarray(preferences.score_sequences(
-            policy, pairs["chosen_index"][:rows],
+        rows = _parity_count(pairs["chosen_index"].shape[0], "validation population size")
+        recorded = _parity_vector(arrays[name], rows, "saved monitor vector")
+        observed = _parity_vector(preferences.score_sequences(
+            policy, pairs["chosen_index"],
             batch_size=int(self.config["inference"]["score_batch_size"]), progress_every=0),
-            dtype=np.float64)
-        difference = np.abs(observed - recorded[:rows])
-        allowance = atol + rtol * np.abs(recorded[:rows])
+            rows, "recomputed monitor vector")
+        difference = np.abs(observed - recorded)
+        allowance = atol + rtol * np.abs(recorded)
         return {"available": True, "passed": bool((difference <= allowance).all()),
                 "rows": int(rows), "array": name, "path": saved["path"],
                 "max_absolute_difference": float(difference.max()),
@@ -1312,7 +1316,8 @@ class FlightServices:
     def run_one_trajectory(self, *, trajectory, directory, block, regime, seed, task,
                            preservation, coefficients, updates, endpoints, checkpoints,
                            parent_seed, bank_rows=None, monitor_rows=None, pairing_seed=None,
-                           namespace=None, max_horizon=None, heartbeat=None, budget=None):
+                           namespace=None, max_horizon=None, heartbeat=None, budget=None,
+                           reuse_saved_arrays=True):
         """Wire one arm's callbacks and hand them to the resumable loop.
 
         ``bank_rows``/``monitor_rows``/``namespace`` exist for the miniature
@@ -1357,7 +1362,8 @@ class FlightServices:
                 block=block, regime=regime, seed=seed, population=population,
                 pairing_seed=resolved_pairing_seed, batch_rows=batch_rows, horizon=horizon,
                 replay_rows=int(bank_rows if bank_rows is not None
-                                else self.config["banks"]["replay_rows"]))
+                                else self.config["banks"]["replay_rows"]),
+                reuse_saved_arrays=reuse_saved_arrays)
             reference = self._reference_cache(
                 parent_policy, population, key=f"{block}:{regime}:{parent_seed}",
                 seed=(parent_seed if block != "B" else None),
@@ -1368,7 +1374,8 @@ class FlightServices:
                             else self.config["banks"]["replay_rows"])
             teacher_rows = bank_rows if preservation == "fkl" else 0
             replay_bank = self._replay_bank(parent_policy, parent_seed, regime,
-                                            teacher_rows=teacher_rows or None, rows=bank_rows)
+                                            teacher_rows=teacher_rows or None, rows=bank_rows,
+                                            reuse_saved_arrays=reuse_saved_arrays)
             development = self._development_bank(parent_seed, parent_policy, regime=regime,
                                                  rows=monitor_rows)
             self._development_teacher(parent_seed, parent_policy, development)
@@ -1430,7 +1437,7 @@ class FlightServices:
                 "parent_policy": parent_policy, "population": population}
 
     def _streams_for(self, *, block, regime, seed, population, pairing_seed, batch_rows,
-                     horizon, replay_rows):
+                     horizon, replay_rows, reuse_saved_arrays=True):
         """The ordered task stream and the replay order for one arm.
 
         For a Block-A parent both are the completed campaign's **saved** arrays,
@@ -1439,12 +1446,22 @@ class FlightServices:
         bank in. Re-deriving them and observing that the digests agree is a check
         on the derivation rule, not a reuse of the arrays, and the saved replay
         order was not being read at all.
+
+        ``reuse_saved_arrays=False`` re-derives the task stream instead of
+        loading it. It exists for PAIRED arms that must share one execution
+        path: the saved-stream branch is gated on ``replay_rows == 100_000``, so
+        an arm with a different bank size would otherwise take the derived
+        branch while its partner took the saved one, and the pair would differ
+        in two things instead of one. The derived and saved arrays agree by
+        construction -- that is what the preflight parity gate checks -- so this
+        changes the source, not the numbers.
         """
         from . import her2_nf_reuse as reuse
         exposures = int(batch_rows) * int(horizon)
         record = self.historical_root() / "streams" / f"seed{int(seed)}" / "task_stream.complete.json"
         inherited_pairing = int(self.config["block_a"]["pairing"]["seed_base"]) + int(seed)
-        reuse_production = (block == "A" and regime == "original_split"
+        reuse_production = (bool(reuse_saved_arrays)
+                            and block == "A" and regime == "original_split"
                             and int(pairing_seed) == inherited_pairing
                             and int(replay_rows) == 100_000)
         if reuse_production and record.is_file():
@@ -1521,7 +1538,8 @@ class FlightServices:
             selection_index=selection_index, selection_labels=selection_labels,
             source_sha256=self._snapshot_digest(), after_update=after_update)
 
-    def _replay_bank(self, parent_policy, seed, regime, *, teacher_rows=None, rows=None):
+    def _replay_bank(self, parent_policy, seed, regime, *, teacher_rows=None, rows=None,
+                     reuse_saved_arrays=True):
         """The parent's replay bank, with the teacher cache built only when it is used.
 
         For a Block-A parent this is the completed campaign's **saved** 100k
@@ -1537,9 +1555,16 @@ class FlightServices:
         bank and the 160 MB teacher cache are built apart.
         """
         count = int(rows if rows is not None else self.config["banks"]["replay_rows"])
-        key = f"replay:{regime}:{seed}:{count}:{_state_digest(parent_policy)}"
+        # The cache key carries the reuse decision: a freshly drawn 100k bank and
+        # the saved 100k bank are different arrays for the same (regime, seed,
+        # rows), and serving one where the other was asked for would silently
+        # pair an arm with its partner's draws.
+        key = (f"replay:{regime}:{seed}:{count}:{_state_digest(parent_policy)}"
+               f":{'saved' if reuse_saved_arrays else 'fresh'}")
         if key not in self._cache:
-            self._cache[key] = self._resolve_replay_bank(parent_policy, seed, regime, rows=count)
+            self._cache[key] = self._resolve_replay_bank(
+                parent_policy, seed, regime, rows=count,
+                reuse_saved_arrays=reuse_saved_arrays)
         block = self._cache[key]
         # Rebuilt when a later arm needs MORE rows than the first one did: a
         # cache covering the monitor prefix would index out of range under a
@@ -1566,12 +1591,21 @@ class FlightServices:
             block["teacher_rows"] = take
         return block
 
-    def _resolve_replay_bank(self, parent_policy, seed, regime, *, rows):
-        """Saved first, persisted second, freshly drawn only as a last resort."""
+    def _resolve_replay_bank(self, parent_policy, seed, regime, *, rows,
+                             reuse_saved_arrays=True):
+        """Saved first, persisted second, freshly drawn only as a last resort.
+
+        ``reuse_saved_arrays=False`` skips the saved shortcut and draws (or
+        reloads) a bank of exactly ``rows`` through the ordinary path. A paired
+        fixed-bank control needs this: without it the control would read the
+        completed campaign's saved bank while its partner read a newly drawn
+        one, confounding "rows are reused" with "which draws".
+        """
         from . import her2_nf_reuse as reuse
         digest = _state_digest(parent_policy)
         parent_id = f"parent::{regime}::seed{seed}"
-        if regime == "original_split" and rows == int(self.config["banks"]["replay_rows"]):
+        if (reuse_saved_arrays and regime == "original_split"
+                and rows == int(self.config["banks"]["replay_rows"])):
             directory = (self.historical_root() / "banks" / f"seed{int(seed)}" / "replay")
             if (directory / "bank.complete.json").is_file():
                 saved = reuse.load_replay_bank(self.historical_root(), seed, role="replay",
@@ -3612,18 +3646,51 @@ def _load_sklearn(path):
     return dict(record, model=model)
 
 
+def _parity_count(value, name):
+    require(isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_))
+            and value > 0, f"parity {name} must be a positive integer")
+    return int(value)
+
+
+def _parity_scalar(value, name):
+    require(isinstance(value, (int, float, np.integer, np.floating))
+            and not isinstance(value, (bool, np.bool_)) and np.isfinite(value),
+            f"parity {name} must be a finite numeric scalar")
+    return float(value)
+
+
+def _parity_vector(values, rows, name):
+    array = np.asarray(values)
+    require(array.shape == (rows,),
+            f"parity {name} must have exact shape ({rows},), got {array.shape}")
+    require(array.dtype.kind in "fiu", f"parity {name} must contain real numeric values")
+    array = array.astype(np.float64, copy=False)
+    require(bool(np.isfinite(array).all()), f"parity {name} must contain only finite values")
+    return array
+
+
 def _read_journal_head(path, count):
+    """Read a complete, contiguous first N updates; later updates are irrelevant."""
     import json
+    count = _parity_count(count, "journal update count")
     records = []
     with Path(path).open("r", encoding="utf-8") as stream:
         for line in stream:
             if not line.strip():
                 continue
             record = json.loads(line)
+            require(isinstance(record, dict), "parity journal entries must be JSON objects")
             if record.get("record_kind") == "update":
+                update = record.get("update")
+                require(type(update) is int and update == len(records) + 1,
+                        f"parity journal update IDs must be contiguous integers starting at 1; "
+                        f"expected {len(records) + 1}, got {update!r}")
+                _parity_scalar(record.get("task_loss"), f"journal task_loss at update {update}")
                 records.append(record)
             if len(records) >= int(count):
                 break
+    require(len(records) == count,
+            f"parity journal needs {count} updates, found {len(records)}")
     return records
 
 

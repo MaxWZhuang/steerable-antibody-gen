@@ -499,7 +499,7 @@ class StubPolicy:
 
 
 def stub_logits(value=0.0, position=None, category=None, rows=2):
-    torch = pytest.importorskip("torch")
+    import torch
     logits = torch.zeros((rows, StubPolicy.core_length, 20))
     if position is not None:
         logits[0, position, category] = value
@@ -507,7 +507,7 @@ def stub_logits(value=0.0, position=None, category=None, rows=2):
 
 
 def test_the_strict_scorer_sums_the_selected_log_probabilities():
-    torch = pytest.importorskip("torch")
+    import torch
     logits = torch.zeros((1, StubPolicy.core_length, 20))
     policy = StubPolicy(logits)
     index = np.zeros((1, StubPolicy.core_length), dtype=np.int64)

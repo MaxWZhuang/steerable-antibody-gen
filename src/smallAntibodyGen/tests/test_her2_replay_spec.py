@@ -390,13 +390,14 @@ def runtime_marker(**fields):
                  "source": {"closure": {"external_versions": {}}}}, **fields)
 
 
-def test_the_runtime_contract_refuses_a_device_the_freeze_did_not_declare():
+def test_the_runtime_contract_refuses_a_device_the_freeze_did_not_declare(cpu_only_cuda):
+    # "cuda" is a frozen configuration value here; no hardware is being used.
     assert spec.require_runtime_contract(runtime_marker(), device="cuda")["device"] == "cuda"
     with pytest.raises(ValueError, match="does not match the frozen contract"):
         spec.require_runtime_contract(runtime_marker(), device="cpu")
 
 
-def test_the_runtime_contract_refuses_a_changed_dependency_version():
+def test_the_runtime_contract_refuses_a_changed_dependency_version(cpu_only_cuda):
     marker_document = runtime_marker()
     marker_document["environment"] = dict(marker_document["environment"], torch_version="0.0.1")
     with pytest.raises(ValueError, match="torch_version"):

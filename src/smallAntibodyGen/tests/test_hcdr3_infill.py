@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 import random
 import sys
+from dataclasses import replace
 from pathlib import Path
 
+import pytest
 import torch
 
 from smallAntibodyGen.data.MLMCollator import OASRecord
@@ -21,10 +24,10 @@ def make_antigen_record(
     *,
     heavy_sequence: str = "AAAACARDRSTYYYY",
     antigen_sequence: str = "MKTIIALSYIFCLVFADYKDDDDK",
-    binder_label: int = 1,
+    binder_label: int | None = 1,
     is_strong_binder: bool | None = None,
+    cdr3: str = "CARDRST",
 ) -> OASRecord:
-    cdr3 = "CARDRST"
     start = heavy_sequence.index(cdr3)
     end = start + len(cdr3)
     # The HCDR3 infill stage and the empirical length prior gate on
@@ -148,25 +151,79 @@ def test_empirical_length_prior_gates_on_is_strong_binder(tokenizer):
     # binder with no bool binder_label still contributes, and a bool positive
     # that is not a strong binder is excluded.
     records = [
-        make_antigen_record(binder_label=0, is_strong_binder=True),
-        make_antigen_record(binder_label=1, is_strong_binder=False),
+        make_antigen_record(heavy_sequence="AAAACDEFGYYYY", cdr3="CDEFG",
+                            binder_label=None, is_strong_binder=True),
+        make_antigen_record(binder_label=1, is_strong_binder=True),
+        make_antigen_record(binder_label=1, is_strong_binder=True),
+        make_antigen_record(heavy_sequence="AAAACDEFGHIKLYYYY", cdr3="CDEFGHIKL",
+                            binder_label=1, is_strong_binder=False),
     ]
     prior = EmpiricalHCDR3LengthPrior.fit(records, positive_only=True)
 
-    # Only the strong binder (HCDR3 length 7) is in the histogram.
-    assert prior.length_counts == {len("CARDRST"): 1}
-    assert prior.propose_lengths(records[0], num_lengths=3, rng=random.Random(0)) == [7, 7, 7]
+    # Distinct lengths make selecting the wrong population observable. Repeats
+    # count as observations; neither bool-only gating nor sequence dedupe is valid.
+    assert prior.length_counts == {5: 1, 7: 2}
+    draws = prior.propose_lengths(records[0], num_lengths=3000, rng=random.Random(0))
+    assert set(draws) == {5, 7}
+    assert draws.count(5) / len(draws) == pytest.approx(1 / 3, abs=0.04)
+    assert EmpiricalHCDR3LengthPrior.fit(records, positive_only=False).length_counts == {5: 1, 7: 2, 9: 1}
 
 
-def test_antigen_compatibility_scorer_returns_probability(tokenizer):
-    torch.manual_seed(0)
-    model = make_tiny_antigen_model(tokenizer)
-    record = make_antigen_record()
+@pytest.mark.parametrize("light,antigen,nonbinder_weight", [(None, "MKT", 1), ("GGGG", "WW", 3)])
+def test_antigen_compatibility_scorer_scores_the_supplied_candidate(
+    tokenizer, light, antigen, nonbinder_weight
+):
+    class KnownOddsModel(torch.nn.Module):
+        def forward(self, **inputs):
+            assert not self.training
+            assert not torch.is_grad_enabled()
+            self.inputs = inputs
+            c_count = int((inputs["antibody_input_ids"] == tokenizer.token_to_id["C"]).sum())
+            w_count = int((inputs["antigen_input_ids"] == tokenizer.token_to_id["W"]).sum())
+            # A small, explicit classifier: odds depend on both supplied streams.
+            return None, torch.tensor([[math.log(1 + w_count), math.log(2 + c_count)]])
+
+    model = KnownOddsModel()
+    record = replace(make_antigen_record(antigen_sequence=antigen),
+                     sequence_light=light, light_locus="IGK" if light else None)
     scorer = AntigenCompatibilityScorer(model, tokenizer, max_length=64, device="cpu")
 
-    score = scorer.score(record, heavy_sequence=record.sequence_heavy or record.sequence)
+    for candidate, binder_weight in [("AAAACCCYYYY", 5), ("AAAADDYYYY", 2)]:
+        score = scorer.score(record, heavy_sequence=candidate)
+        assert score == pytest.approx(binder_weight / (binder_weight + nonbinder_weight))
+        antibody_tokens = ["[CLS]", "[IGH]", *candidate]
+        if light:
+            antibody_tokens += ["[SEP]", "[IGK]", *light]
+        antibody_tokens += ["[EOS]"]
+        antigen_tokens = ["[CLS]", "[OTHER_CHAIN]", *antigen, "[EOS]"]
+        for stream, tokens in [("antibody", antibody_tokens), ("antigen", antigen_tokens)]:
+            assert model.inputs[f"{stream}_input_ids"].tolist() == [
+                [tokenizer.token_to_id[token] for token in tokens]
+            ]
+            assert model.inputs[f"{stream}_attention_mask"].tolist() == [[1] * len(tokens)]
 
-    assert 0.0 <= score <= 1.0
+
+@pytest.mark.parametrize("temperature", [0.25, 2.0])
+def test_infill_reports_unshaped_canonical_likelihood_across_lengths(tokenizer, temperature):
+    class KnownResidueOdds(torch.nn.Module):
+        def forward(self, antibody_input_ids, **kwargs):
+            logits = torch.full((*antibody_input_ids.shape, tokenizer.vocab_size), -torch.inf)
+            logits[..., tokenizer.token_to_id["A"]] = math.log(3)
+            logits[..., tokenizer.token_to_id["C"]] = 0.0
+            # Special tokens are in the model vocabulary but cannot be generated.
+            logits[..., tokenizer.eos_id] = math.log(100)
+            return logits, torch.zeros(antibody_input_ids.shape[0], 2)
+
+    infiller = FixedLengthHCDR3Infiller(KnownResidueOdds(), tokenizer, max_length=64, device="cpu")
+    record = make_antigen_record()
+    for length in (2, 5):
+        candidate, = infiller.infill(record, length=length, top_k=1, temperature=temperature)
+        assert candidate.generated_hcdr3 == "A" * length
+        assert candidate.heavy_sequence == "AAAA" + "A" * length + "YYYY"
+        # top_k=1 makes the draw certain, but its reported base probability is
+        # 3/(3+1), not 1 and not the temperature-scaled sampling probability.
+        assert candidate.log_probability == pytest.approx(length * math.log(3 / 4))
+        assert candidate.mean_log_probability == pytest.approx(math.log(3 / 4))
 
 
 # ---------------------------------------------------------------------------

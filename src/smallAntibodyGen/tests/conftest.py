@@ -25,6 +25,27 @@ def project_root() -> Path:
 
 
 @pytest.fixture
+def cpu_only_cuda(monkeypatch):
+    """Opt-in: model CPU-only CUDA availability for this test only.
+
+    Checkpoint saves can initialise CUDA even for CPU models, which contaminates
+    later CUDA-uninitialised guards depending on test order. This fixture prevents
+    that for the tests that use it; it does not reset or fake CUDA initialisation.
+    """
+    import torch
+
+    def _unexpected_gpu_state_collection(*args, **kwargs):
+        pytest.fail(
+            "torch.cuda.get_rng_state_all() was called under cpu_only_cuda; "
+            "this test is meant to run as if no CUDA device exists",
+            pytrace=False,
+        )
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_rng_state_all", _unexpected_gpu_state_collection)
+
+
+@pytest.fixture
 def script_path(project_root: Path) -> Path:
     return project_root.parents[1] / "scripts" / "prepare_oas.py"
 
