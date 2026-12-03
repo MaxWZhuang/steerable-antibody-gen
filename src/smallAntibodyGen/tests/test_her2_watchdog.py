@@ -375,3 +375,13 @@ def test_the_watchdog_records_its_own_liveness(dog):
     beat = json.loads((dog.directory / "watchdog_heartbeat.json").read_text())
     assert beat["active_conditions"] == ["stalled:a"]
     assert beat["pid"] == os.getpid() and beat["updated_at"]
+
+
+def test_an_unknown_flight_state_pages_as_a_reader_error_and_is_never_a_vanished_writer():
+    # An unsupported or inaccessible lock makes the dashboard's flight state "unknown". The watchdog must
+    # carry that uncertainty forward: it is a reader problem, not proof the writer is absent or alive.
+    snapshot = {"state": "unknown", "errors": "", "production": {}, "complete": False}
+    found = watchdog.flight_conditions(snapshot, seen_running=True)
+    assert "flight_reader_error" in found and "flight_writer_absent" not in found
+    assert found["flight_reader_error"][1] == "Next-flight state could not be read"
+    assert not any(key.startswith("flight_quiet") for key in found)           # no "writer holds the lock" claim

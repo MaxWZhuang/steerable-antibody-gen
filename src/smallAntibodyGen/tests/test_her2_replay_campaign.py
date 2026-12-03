@@ -982,3 +982,68 @@ def test_costs_are_measured_per_category_and_the_remainder_is_reported():
     with pytest.raises(ValueError, match="Unknown cost category"):
         with ledger.segment("training"):
             pass
+
+
+# ---------------------------------------------------------------------------
+# FIX-11c: the campaign's own lock observation separates contention from an unsupported operation.
+# ---------------------------------------------------------------------------
+
+import errno as _errno  # noqa: E402
+import os  # noqa: E402
+
+
+def _refusing_lock(monkeypatch, code):
+    def refuse(handle):
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(campaign, "_take_lock", refuse)
+
+
+@pytest.mark.parametrize("code, state", [
+    (_errno.EWOULDBLOCK, "held"), (_errno.EAGAIN, "held"), (_errno.EACCES, "held"),
+    (_errno.ENOLCK, "unsupported"), (_errno.ENOSYS, "unsupported"), (_errno.EOPNOTSUPP, "unsupported"),
+    (_errno.EIO, "inaccessible"), (_errno.EBADF, "inaccessible"), (_errno.EROFS, "inaccessible"),
+])
+def test_lock_state_names_each_failure_for_what_it_establishes(tmp_path, monkeypatch, code, state):
+    lock_path = tmp_path / "campaign.lock"
+    lock_path.write_bytes(b"\0")
+    _refusing_lock(monkeypatch, code)
+    observed = campaign.lock_state(lock_path)
+    assert observed["state"] == state
+    if state != "held":
+        assert "UNKNOWN" in observed["note"] or "could not establish" in observed["note"]
+        # Unknown is not "the owner is gone": the campaign must not mark a possibly-live run incomplete.
+        assert campaign.owner_is_gone(lock_path) is False
+
+
+def test_an_unsupported_lock_neither_authorises_a_launch_nor_reads_as_alive_or_gone(tmp_path, monkeypatch):
+    from smallAntibodyGen.experiments import her2_nf_campaign as flight
+
+    lock_path = tmp_path / "campaign.lock"
+    lock_path.write_bytes(b"\0")
+    (tmp_path / "trajectories" / "t0").mkdir(parents=True)                      # begun, no terminal status
+    queue = [{"trajectory": "t0"}, {"trajectory": "t1"}]                         # t1 was never started
+    monkeypatch.undo()
+    free = campaign.campaign_state(tmp_path, queue, lock_path=lock_path)
+    assert free["writer_alive"] is False and free["trajectories"][0]["status"] == campaign.STATUS_INCOMPLETE
+    _refusing_lock(monkeypatch, _errno.ENOLCK)
+    observed = flight.lock_state(lock_path)
+    assert observed["state"] == campaign.LOCK_UNSUPPORTED == "unsupported"
+    assert observed["state"] not in ("missing", "released")                      # launch_detached refuses it
+    assert observed["state"] not in ("held", "missing", "released")              # launch_health: unknown
+    state = campaign.campaign_state(tmp_path, queue, lock_path=lock_path)
+    # Unknown is None: neither "a writer is alive" nor "no writer is alive". A begun trajectory is never
+    # declared abandoned on an unanswered question; it keeps the documented "running" with the
+    # observation attached, and the never-started one stays queued.
+    assert state["writer_alive"] is None
+    assert [row["status"] for row in state["trajectories"]] == [campaign.STATUS_RUNNING, campaign.STATUS_QUEUED]
+    assert state["trajectories"][0]["liveness"] == "unsupported"
+    assert state["lock"]["state"] == "unsupported" and "never as abandoned" in state["status_note"]
+    monkeypatch.undo()
+    with __import__("contextlib").ExitStack() as stack:
+        handle = stack.enter_context(lock_path.open("r+b"))
+        campaign._take_lock(handle)
+        held = campaign.campaign_state(tmp_path, queue, lock_path=lock_path)
+        assert held["writer_alive"] is True and held["trajectories"][0]["status"] == campaign.STATUS_RUNNING
+        campaign._drop_lock(handle)
+    assert campaign.campaign_state(tmp_path, queue, lock_path=None)["writer_alive"] is None   # not asked: unknown

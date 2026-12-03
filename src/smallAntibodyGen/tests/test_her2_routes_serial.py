@@ -271,3 +271,247 @@ def test_unbound_vocabulary_is_refused_rather_than_emitting_pad():
     serial.PIGGEN_ID_OF_RESIDUE.clear()
     with pytest.raises(ValueError, match="unbound"):
         serial.causal_serialization(construct(), residues="AA")
+
+
+# ---------------------------------------------------------------------------
+# FIX-11f: zero-site records, generation entries, exact position budgets, and the fixed scaffold.
+# ---------------------------------------------------------------------------
+
+import functools as _functools  # noqa: E402
+
+import pytest as _pytest  # noqa: E402
+
+from smallAntibodyGen.models import dplm_policy as _dplm  # noqa: E402
+
+LEGACY = _dplm.LEGACY_TOKEN_LAYOUT          # these tests pin the layout the public AbLang-id boundary produces
+_native_serialization = _functools.partial(_dplm.dplm_serialization, token_layout=LEGACY)    # same signature as ablang_serialization
+
+
+class _ForwardTrace:
+    """A stand-in for the model that records the length of every sequence it is asked to run.
+
+    It enforces the position limit exactly as a real model's position embedding would (a sequence longer
+    than ``limit`` cannot be run), so the trace shows what a consumer REALLY fed, independent of the
+    budget arithmetic the serializer computed up front.
+    """
+
+    def __init__(self, limit):
+        self.limit, self.lengths = int(limit), []
+
+    def forward(self, tokens):
+        if len(tokens) > self.limit:
+            raise IndexError(f"position {len(tokens) - 1} is outside the model's {self.limit} positions")
+        self.lengths.append(len(tokens))
+
+
+def _generate(serialization, trace, answers):
+    """The inference loop: feed the prefix, append each emitted residue, but never feed the last one back."""
+    tokens = list(serialization.tokens)                      # the prefix: context + separator
+    for step, residue in enumerate(answers):
+        trace.forward(tokens)                                # next-token logits for query `step`
+        tokens.append(serial.PIGGEN_ID_OF_RESIDUE[residue])  # emitted, fed back only if another query follows
+    return tokens
+
+
+def _construct(sites):
+    return serial.Construct("ACDEFGH", "YWV", tuple(sites), source="synthetic", record_id="r")
+
+
+def test_a_zero_site_construct_is_a_representable_measurement_only_record(bound_vocabulary):
+    record = _construct(())
+    assert record.sites == () and record.document()["sites"] == []
+    assert record.residues(()) == "" and record.identity() == "ACDEFGH|YWV"
+    # It can be tokenised and its length forecast: that is all a measurement needs.
+    assert serial.ablang_token_ids(record) == serial.ablang_token_ids(_construct(((serial.HEAVY, 1),)))[:1] + \
+        serial.ablang_token_ids(record)[1:]
+    assert serial.serialised_length(record, route="masked") == 7 + 3 + 5
+    assert serial.serialised_length(record, route="causal") == 1 + 7 + 3 + 1 + 1 + 0
+    assert record.with_residues((), "").sites == ()
+    # But the edit-map constructor itself still says an EMPTY map has nothing to predict.
+    with _pytest.raises(ValueError, match="names no sites"):
+        serial.edit_map(())
+
+
+def test_every_entry_that_promises_generation_requires_at_least_one_site(bound_vocabulary):
+    record = _construct(())
+    # Baseline: the two masked-editor entries returned a view with zero targets and zero queries.
+    with _pytest.raises(ValueError, match="needs at least one queried site"):
+        serial.ablang_serialization(record)
+    with _pytest.raises(ValueError, match="needs at least one queried site"):
+        _dplm.dplm_serialization(record, token_layout=LEGACY)
+    with _pytest.raises(ValueError, match="needs edit sites"):
+        serial.causal_serialization(record)
+    one = _construct(((serial.HEAVY, 2),))
+    assert serial.ablang_serialization(one).query_slots == (3,) and _dplm.dplm_serialization(one, token_layout=LEGACY).query_slots == (3,)
+    assert len(serial.causal_serialization(one).query_slots) == 1
+
+
+@_pytest.mark.parametrize("sites", [((serial.HEAVY, 1),), ((serial.HEAVY, 1), (serial.HEAVY, 4)),
+                                    ((serial.HEAVY, 1), (serial.LIGHT, 0), (serial.HEAVY, 5))])
+def test_generation_feeds_at_most_p_plus_k_minus_1_tokens_and_teacher_forcing_p_plus_k(sites, bound_vocabulary):
+    record = _construct(sites)
+    k = len(sites)
+    prefix = serial.causal_serialization(record)                       # inference: context + separator
+    p = prefix.length
+    assert p == 1 + 7 + 3 + 1 + 1
+    answers = "A" * k
+    # Teacher-forced: supplies P + K tokens, and the budget it demands is exactly that.
+    forced = serial.causal_serialization(record, residues=answers)
+    assert forced.length == p + k
+    # GENERATION, traced: the last emitted answer is never fed back, so the longest forward is P + K - 1.
+    exact = _ForwardTrace(limit=p + k - 1)
+    _generate(prefix, exact, answers)
+    assert max(exact.lengths) == p + k - 1 and len(exact.lengths) == k
+    assert exact.lengths == list(range(p, p + k))                      # one forward per query, growing by one
+    # The serializer's own arithmetic agrees with the trace, at the exact limit and one token beyond.
+    assert serial.causal_serialization(record, max_positions=p + k - 1).length == p
+    with _pytest.raises(ValueError, match=f"needs {p + k - 1} positions"):
+        serial.causal_serialization(record, max_positions=p + k - 2)
+    short = _ForwardTrace(limit=p + k - 2)                             # one token beyond what the model has
+    with _pytest.raises(IndexError):
+        _generate(prefix, short, answers)
+    # TEACHER-FORCED, traced: one forward over all P + K tokens.
+    forced_exact = _ForwardTrace(limit=p + k)
+    forced_exact.forward(forced.tokens)
+    assert forced_exact.lengths == [p + k]
+    assert serial.causal_serialization(record, residues=answers, max_positions=p + k).length == p + k
+    with _pytest.raises(ValueError, match=f"needs {p + k} positions"):
+        serial.causal_serialization(record, residues=answers, max_positions=p + k - 1)
+    with _pytest.raises(IndexError):
+        _ForwardTrace(limit=p + k - 1).forward(forced.tokens)
+    # Both limits rejected BEFORE any forward call is made: the budget check precedes the model.
+    for budget in (p + k - 2,):
+        trace = _ForwardTrace(limit=budget)
+        with _pytest.raises(ValueError):
+            serial.causal_serialization(record, max_positions=budget)
+        assert trace.lengths == []
+
+
+@_pytest.mark.parametrize("masked_route", ["ablang", "dplm"])
+def test_the_masked_routes_feed_one_fixed_length_sequence_and_refuse_over_budget(masked_route):
+    record = _construct(((serial.HEAVY, 1), (serial.LIGHT, 1)))
+    if masked_route == "ablang":
+        view = serial.ablang_serialization(record, max_positions=serial.serialised_length(record, route="masked"))
+        with _pytest.raises(ValueError, match="needs 15 positions"):
+            serial.ablang_serialization(record, max_positions=14)
+    else:
+        view = _dplm.dplm_serialization(record, token_layout=LEGACY)
+    assert view.length == 15 if hasattr(view, "length") else len(view.tokens) == 15
+    trace = _ForwardTrace(limit=len(view.tokens))
+    trace.forward(view.tokens)                       # a masked editor needs ONE forward over the whole window
+    assert trace.lengths == [len(view.tokens)]
+    with _pytest.raises(IndexError):
+        _ForwardTrace(limit=len(view.tokens) - 1).forward(view.tokens)
+
+
+def test_the_fixed_scaffold_is_identical_in_the_generation_and_teacher_forced_paths(bound_vocabulary):
+    sites = ((serial.HEAVY, 1), (serial.HEAVY, 4), (serial.LIGHT, 0))
+    record = _construct(sites)
+    generation = serial.causal_serialization(record)
+    forced = serial.causal_serialization(record, residues="CWM")
+    other_answers = serial.causal_serialization(record, residues="AAA")
+    context = generation.context_length
+    # The context block (everything the model sees before the answers) is byte-identical in every path,
+    # and answers never leak into it.
+    assert generation.tokens[:context + 1] == forced.tokens[:context + 1] == other_answers.tokens[:context + 1]
+    masked_positions = sorted(serial.causal_positions(record).values())
+    for position, token in enumerate(forced.tokens[:context]):
+        if position in masked_positions:
+            assert token == serial.PIGGEN_MASK_ID                   # exactly the edit sites are masked
+        elif 1 <= position <= 7:
+            assert token == serial.PIGGEN_ID_OF_RESIDUE[record.heavy[position - 1]]    # the heavy scaffold
+        elif 8 <= position <= 10:
+            assert token == serial.PIGGEN_ID_OF_RESIDUE[record.light[position - 8]]    # the light scaffold
+    assert len(masked_positions) == 3 and sum(t == serial.PIGGEN_MASK_ID for t in forced.tokens[:context]) == 3
+    # A different background (substituted answers) changes only the answers' tokens, not the scaffold.
+    swapped = record.with_residues(sites, "KKK")
+    assert [t for i, t in enumerate(serial.causal_serialization(swapped).tokens[:context]) if i not in masked_positions] \
+        == [t for i, t in enumerate(generation.tokens[:context]) if i not in masked_positions]
+    # The masked-editor routes keep the same scaffold with the sites masked, in both a whole-window view and a
+    # partial one (a local contrast masks only the changed positions; the rest stays visible).
+    for build in (serial.ablang_token_ids,):
+        whole = build(record, masked_sites=sites)
+        partial = build(record, masked_sites=sites[:1])
+        assert sum(t == serial.ABLANG_MASK_ID for t in whole) == 3 and sum(t == serial.ABLANG_MASK_ID for t in partial) == 1
+        visible = [i for i, t in enumerate(whole) if t != serial.ABLANG_MASK_ID]
+        assert all(whole[i] == partial[i] for i in visible if partial[i] != serial.ABLANG_MASK_ID)
+
+
+# ---------------------------------------------------------------------------
+# Cutover cleanup 2: the native masked view has the same validation and position budget as the AbLang view.
+# ---------------------------------------------------------------------------
+
+import numpy as _np  # noqa: E402
+
+
+def _paired():
+    return _construct(((serial.HEAVY, 1), (serial.LIGHT, 1)))        # 7 + 3 residues -> 15 serialised positions
+
+
+def test_the_native_view_at_the_budget_succeeds_and_one_position_short_is_refused(bound_vocabulary):
+    record = _paired()
+    full = len(_dplm.dplm_token_ids(record, token_layout=LEGACY))
+    assert full == 15 == len(record.heavy) + len(record.light) + 5
+    view = _dplm.dplm_serialization(record, token_layout=LEGACY, max_positions=full)
+    assert len(view.tokens) == full
+    # token content and the fixed scaffold, not just the length
+    masked = _dplm.dplm_token_ids(record, token_layout=LEGACY, masked_sites=record.sites)
+    assert view.tokens == masked
+    assert view.tokens[0] == _dplm.DPLM_CLS_ID and view.tokens[-1] == _dplm.DPLM_EOS_ID
+    assert view.tokens[1 + len(record.heavy):3 + len(record.heavy)] == (_dplm.DPLM_EOS_ID, _dplm.DPLM_EOS_ID)
+    assert view.tokens[3 + len(record.heavy)] == _dplm.DPLM_CLS_ID
+    assert view.query_slots == (2, 12) and all(view.tokens[s] == _dplm.DPLM_MASK_ID for s in view.query_slots)
+    assert sum(token == _dplm.DPLM_MASK_ID for token in view.tokens) == 2          # nothing else is masked
+    with _pytest.raises(ValueError, match="needs 15 positions"):
+        _dplm.dplm_serialization(record, token_layout=LEGACY, max_positions=full - 1)
+    with _pytest.raises(ValueError, match="needs 15 positions"):
+        _dplm.dplm_serialization(record, token_layout=LEGACY, max_positions=1)
+    assert _dplm.dplm_serialization(record, token_layout=LEGACY, max_positions=full + 1).tokens == view.tokens
+    assert _dplm.dplm_serialization(record, token_layout=LEGACY).tokens == view.tokens                  # no budget: unchanged
+    assert _dplm.dplm_serialization(record, token_layout=LEGACY, max_positions=_np.int64(full)).tokens == view.tokens
+
+
+@_pytest.mark.parametrize("budget", [0, -1, True, False, 15.0, 14.5, "15", [15], float("nan"), _np.bool_(True)])
+def test_the_native_budget_must_be_a_positive_integer(budget, bound_vocabulary):
+    with _pytest.raises(ValueError, match="positive integer"):
+        _dplm.dplm_serialization(_paired(), token_layout=LEGACY, max_positions=budget)
+
+
+def test_the_native_budget_counts_a_heavy_only_view_without_a_light_block(bound_vocabulary):
+    record = serial.Construct("ACDEFGH", "", ((serial.HEAVY, 2),), source="synthetic", record_id="h")
+    assert len(_dplm.dplm_token_ids(record, token_layout=LEGACY)) == 10 == len(record.heavy) + 3
+    assert len(_dplm.dplm_serialization(record, token_layout=LEGACY, max_positions=10).tokens) == 10
+    with _pytest.raises(ValueError, match="needs 10 positions"):
+        _dplm.dplm_serialization(record, token_layout=LEGACY, max_positions=9)
+
+
+def test_the_native_view_validates_its_order_and_mask_like_the_ablang_view(bound_vocabulary):
+    record = _paired()
+    heavy, light = record.sites
+    pairs = [dict(order=(heavy, heavy), masked_sites=(heavy,)), dict(order=(heavy, heavy), masked_sites=(heavy, light))]
+    for call in pairs:
+        for entry in (_native_serialization, serial.ablang_serialization):
+            with _pytest.raises(ValueError, match="repeats"):
+                entry(record, **call)
+    outside = (serial.HEAVY, 5)                                                    # a real residue that is NOT an edit site
+    for entry in (_native_serialization, serial.ablang_serialization):
+        with _pytest.raises(ValueError, match="outside the declared edit map"):
+            entry(record, masked_sites=(heavy, light, outside), order=(heavy, light))
+        with _pytest.raises(ValueError, match="must be masked"):
+            entry(record, masked_sites=(heavy,), order=(heavy, light))
+        with _pytest.raises(ValueError, match="at least one queried site"):
+            entry(_construct(()))
+    # A queried subset of a larger mask is the local-contrast form and stays valid.
+    view = _dplm.dplm_serialization(record, token_layout=LEGACY, masked_sites=(heavy, light), order=(light,))
+    assert view.query_slots == (12,) and view.order == (light,)
+    assert sum(token == _dplm.DPLM_MASK_ID for token in view.tokens) == 2
+    # The measurement-only record is still tokenisable and its length still forecastable.
+    assert len(_dplm.dplm_token_ids(_construct(()), token_layout=LEGACY)) == 15
+    assert serial.serialised_length(_construct(()), route="masked") == 15
+
+
+def test_the_budget_is_checked_before_a_view_is_built(bound_vocabulary):
+    record = _paired()
+    # An invalid view must never be constructed and then returned with a warning: the failure is the result.
+    with _pytest.raises(ValueError):
+        _dplm.dplm_serialization(record, token_layout=LEGACY, masked_sites=(record.sites[0],), order=record.sites, max_positions=2)

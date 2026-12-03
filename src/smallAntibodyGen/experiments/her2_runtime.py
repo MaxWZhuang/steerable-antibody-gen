@@ -15,9 +15,11 @@ configured one is the failure this prevents.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -25,6 +27,70 @@ from pathlib import Path
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+_DEVICE_SYNTAX = re.compile(r"(cpu|cuda|mps)(?::(0|[1-9][0-9]*))?")
+
+
+def parse_device(text):
+    """The device string, if and only if its SYNTAX is valid. Says nothing about the hardware.
+
+    Accepted: ``cpu``; ``cuda`` (the default CUDA device) and ``cuda:<index>``; ``mps`` (and
+    ``mps:0``, the only Apple device). The index is a canonical non-negative decimal: ``cuda:``,
+    ``cuda:-1``, ``cuda:x``, ``cuda:1.5``, ``cuda: 1``, ``cuda:01``, ``CUDA``, ``cpu:0`` and a
+    trailing newline are all refused. The launcher and the supervisor it spawns must agree on this
+    grammar: a value the first accepted and the second rejected would be reported as "launched"
+    and then die at argument parsing in a log nobody was watching.
+    """
+    require(isinstance(text, str), f"A device must be a string, got {type(text).__name__}")
+    match = _DEVICE_SYNTAX.fullmatch(text)
+    require(match is not None,
+            f"Malformed device {text!r}; expected 'cpu', 'cuda', 'cuda:<index>' (a canonical "
+            "non-negative integer) or 'mps'")
+    kind, ordinal = match.groups()
+    require(kind != "cpu" or ordinal is None, "'cpu' takes no index")
+    require(kind != "mps" or ordinal in (None, "0"), "'mps' has a single device, index 0")
+    return text
+
+
+def device_argument(text):
+    """``argparse`` ``type=`` for ``--device``: the same grammar everywhere, as a usage error."""
+    try:
+        return parse_device(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+def device_availability(device, *, cuda_available=None, cuda_count=None, mps_available=None):
+    """Whether a SYNTACTICALLY valid device exists on this machine, with the reason when not.
+
+    The probes default to the real ones and are injectable, so availability can be tested
+    without the hardware (and the hardware's absence is never mistaken for a parsing failure).
+    """
+    kind, _, ordinal = parse_device(device).partition(":")
+    if kind == "cpu":
+        return {"device": device, "available": True, "reason": None}
+    import torch
+    if kind == "mps":
+        present = torch.backends.mps.is_available() if mps_available is None else bool(mps_available)
+        return {"device": device, "available": present,
+                "reason": None if present else "this machine has no available MPS device"}
+    present = torch.cuda.is_available() if cuda_available is None else bool(cuda_available)
+    if not present:
+        return {"device": device, "available": False, "reason": "CUDA is not available on this machine"}
+    count = torch.cuda.device_count() if cuda_count is None else int(cuda_count)
+    index = int(ordinal) if ordinal else 0
+    if index >= count:
+        return {"device": device, "available": False,
+                "reason": f"CUDA device index {index} is out of range: {count} device(s) are visible"}
+    return {"device": device, "available": True, "reason": None}
+
+
+def require_device_available(device, **probes):
+    """Refuse, with the reason, a device that parses but is not here. Returns the report otherwise."""
+    report = device_availability(device, **probes)
+    require(report["available"], f"Device {device!r} is not available: {report['reason']}")
+    return report
 
 
 def seed_torch_rng(seed, device):

@@ -428,3 +428,67 @@ def test_the_leakage_line_renders_every_controlled_field():
                   "Population:", "Conformance:", "Result identity:", "Status:"):
         assert label in rendered
     assert json.loads(json.dumps(line)) == line, "the line must be JSON-round-trippable"
+
+
+# ---------------------------------------------------------------------------
+# FIX-13: a missing-evidence channel is named for what is missing, and the old key is still read.
+# ---------------------------------------------------------------------------
+
+NEW_KEY = "midtraining_decontamination_unverified"
+OLD_KEY = "midtraining_decontaminated"
+
+
+def test_supported_unsupported_and_unknown_channels_reduce_as_sealed():
+    strong = "closed-book unseen-entity"
+    assert cf.reduce_claim(strong, []) == (strong, ())                      # supported: nothing to reduce
+    assert cf.reduce_claim(strong, [NEW_KEY]) == ("descriptive-only", ())    # unsupported: the sealed reduction
+    assert cf.reduce_claim(strong, ["a channel nobody predeclared"]) == (strong, ("a channel nobody predeclared",))
+    # An unknown channel is reported as GIVEN, so the reader can see which string had no reduction.
+    assert cf.reduce_claim(strong, [OLD_KEY, "mystery"]) == ("descriptive-only", ("mystery",))
+    assert NEW_KEY in cf.CLAIM_REDUCTION and OLD_KEY not in cf.CLAIM_REDUCTION  # the table speaks the new vocabulary
+
+
+def test_the_historical_key_is_an_explicit_alias_that_reduces_exactly_as_before():
+    assert cf.canonical_channel(OLD_KEY) == NEW_KEY and cf.canonical_channel(NEW_KEY) == NEW_KEY
+    assert cf.canonical_channel("opaque_upstream_pretraining") == "opaque_upstream_pretraining"
+    assert cf.CHANNEL_ALIASES == {OLD_KEY: NEW_KEY} and cf.CHANNEL_VOCABULARY == "conformance-channels/2"
+    for claim in cf.CLAIM_CLASSES:
+        assert cf.reduce_claim(claim, [OLD_KEY]) == cf.reduce_claim(claim, [NEW_KEY])
+    assert cf.reduce_claim("closed-book unseen-entity", [OLD_KEY, NEW_KEY]) == ("descriptive-only", ())  # listed twice, reduced once
+
+
+def test_a_historical_record_is_read_through_the_normal_entry_point_and_reports_new_wording():
+    # A record written under vocabulary /1: its leakage line was reduced for the OLD key.
+    old = _artifacts(unsupported_channels=[OLD_KEY])
+    old["leakage_line"]["claim"] = cf.reduce_claim(_claim().claim_class, [OLD_KEY])[0]
+    attestation = _validate(old)
+    assert attestation.failures == () and attestation.level == 1 and attestation.conformant
+    assert attestation.supported_claim == "descriptive-only"
+    new = _artifacts(unsupported_channels=[NEW_KEY])
+    new["leakage_line"]["claim"] = cf.reduce_claim(_claim().claim_class, [NEW_KEY])[0]
+    assert _validate(new).as_dict() == attestation.as_dict()               # old and new keys read identically
+    payload = attestation.as_dict()
+    assert payload["channel_vocabulary"] == "conformance-channels/2" and payload["schema"] == "conformance-attestation/1"
+    # New reports describe it as UNVERIFIED, and never use the old assertion-shaped spelling.
+    statement = next(note for note in attestation.notes if "midtraining" in note)
+    assert statement.startswith("unverified midtraining decontamination")
+    assert OLD_KEY not in json.dumps(payload["notes"])
+    # A record whose line still claims more than the sealed reducer supports is rejected under either key.
+    stale = _artifacts(unsupported_channels=[OLD_KEY])
+    stale["leakage_line"]["claim"] = "closed-book unseen-broader-group"
+    assert any("sealed reducer supports" in failure for failure in _validate(stale).failures)
+
+
+def test_missing_evidence_alone_never_establishes_contamination():
+    attestation = _validate(_artifacts(unsupported_channels=["opaque_upstream_pretraining", OLD_KEY]))
+    statement = cf.channel_statement(OLD_KEY)
+    assert "missing evidence, not a finding of contamination" in statement
+    # It reduces the claim, but a missing channel is not a failure of the level and says so.
+    assert not any("contaminat" in failure.lower() for failure in attestation.failures)
+    assert attestation.level == 1 or all("decontamin" not in f for f in attestation.failures)
+    generic = cf.channel_statement("opaque_upstream_pretraining")
+    assert "does not establish a leak" in generic
+    # An unmapped channel is uninterpretable (not conformant) but is likewise not described as a leak.
+    unknown = _validate(_artifacts(unsupported_channels=["nobody declared this"]))
+    assert not unknown.conformant and unknown.uninterpretable_channels == ("nobody declared this",)
+    assert not any("leak" in note.lower() or "contaminat" in note.lower() for note in unknown.notes)

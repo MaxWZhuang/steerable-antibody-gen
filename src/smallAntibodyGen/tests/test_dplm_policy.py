@@ -31,6 +31,8 @@ from smallAntibodyGen.experiments import her2_support_paths as paths
 from smallAntibodyGen.experiments.her2_routes_conditions import ConditionSpec
 from smallAntibodyGen.models import dplm_policy as dplm
 
+LEGACY = dplm.LEGACY_TOKEN_LAYOUT          # the layout of the public AbLang-id boundary: what these tests were written against
+
 HEAVY = "ACDEFGHIKLMNPQRSTVWY"
 LIGHT = "YWVTSRQPNMLKIHGFEDCA"
 CANONICAL_NATIVE = set(dplm.DPLM_CANONICAL_IDS)
@@ -47,11 +49,11 @@ SPEC = ConditionSpec(assays=("a1", "a2"))
 
 
 def make_model(*, lora=None, checkpointing=False, seed=1, std=0.3, diffusion=None,
-               storage_dtype=torch.float32, config=None):
+               storage_dtype=torch.float32, config=None, token_layout=LEGACY):
     config = config or tiny_config()
     native = dplm.NativeDPLM.random_init(config, seed=seed, std=std, storage_dtype=storage_dtype)
     torch.manual_seed(seed)
-    return dplm.ConditionedDPLM(native, SPEC, lora=lora, activation_checkpointing=checkpointing,
+    return dplm.ConditionedDPLM(native, SPEC, token_layout=token_layout, lora=lora, activation_checkpointing=checkpointing,
                                 diffusion=diffusion)
 
 
@@ -123,28 +125,28 @@ def test_the_boundary_translation_agrees_with_an_independent_native_construction
     for item in (paired, heavy_only):
         for masked in ((), item.sites):
             public = serial.ablang_token_ids(item, masked_sites=masked)
-            native = dplm.dplm_token_ids(item, masked_sites=masked)
+            native = dplm.dplm_token_ids(item, token_layout=LEGACY, masked_sites=masked)
             assert tuple(dplm.ablang_to_dplm(public).tolist()) == native
 
 
 def test_paired_layout_and_positions_equal_the_public_positions():
     item = construct()
-    tokens = dplm.dplm_token_ids(item)
+    tokens = dplm.dplm_token_ids(item, token_layout=LEGACY)
     h, l = len(item.heavy), len(item.light)
     assert tokens[0] == dplm.DPLM_CLS_ID
     assert tokens[1 + h:3 + h] == (dplm.DPLM_EOS_ID, dplm.DPLM_EOS_ID)
     assert tokens[3 + h] == dplm.DPLM_CLS_ID and tokens[-1] == dplm.DPLM_EOS_ID
     assert len(tokens) == h + l + 5
     solo = construct(light="", sites=((serial.HEAVY, 2),))
-    tail = dplm.dplm_token_ids(solo)
+    tail = dplm.dplm_token_ids(solo, token_layout=LEGACY)
     assert tail[-2:] == (dplm.DPLM_EOS_ID, dplm.DPLM_EOS_ID) and len(tail) == len(solo.heavy) + 3
     for source in (item, solo, construct(sites=((serial.HEAVY, 0), (serial.LIGHT, 4)))):
-        assert dplm.dplm_positions(source) == serial.ablang_positions(source)
-    serialization = dplm.dplm_serialization(item, masked_sites=item.sites, order=item.sites)
+        assert dplm.dplm_positions(source, token_layout=LEGACY) == serial.ablang_positions(source)
+    serialization = dplm.dplm_serialization(item, token_layout=LEGACY, masked_sites=item.sites, order=item.sites)
     assert all(serialization.tokens[slot] == dplm.DPLM_MASK_ID
                for slot in serialization.query_slots)
     with pytest.raises(ValueError, match="masked"):
-        dplm.dplm_serialization(item, masked_sites=(), order=item.sites)
+        dplm.dplm_serialization(item, token_layout=LEGACY, masked_sites=(), order=item.sites)
 
 
 def test_a_padded_batch_translates_to_native_pad_never_to_mask():
@@ -952,8 +954,8 @@ def test_diffusion_objective_has_the_declared_population_weights_and_gradient(mo
         values[row, position, dplm.DPLM_VOCAB.index(residue)] = math.log(probability)
     logits = values.requires_grad_()
     expected_native = torch.tensor([
-        dplm.dplm_token_ids(construct(record="a")),
-        dplm.dplm_token_ids(construct(record="b", heavy=HEAVY[::-1])),
+        dplm.dplm_token_ids(construct(record="a"), token_layout=LEGACY),
+        dplm.dplm_token_ids(construct(record="b", heavy=HEAVY[::-1]), token_layout=LEGACY),
     ])
     expected_corrupted = expected_native.clone()
     for row, position, _, _ in targets:
@@ -1252,7 +1254,9 @@ def test_an_adapter_checkpoint_is_refused_for_a_different_base_or_settings_or_ke
         target.load_checkpoint_state(extra, meta)
     with pytest.raises(ValueError, match="different diffusion|Diffusion settings differ"):
         make_model(lora=LORA, diffusion={"num_timesteps": 7}).load_checkpoint_state(state, meta)
-    with pytest.raises(ValueError, match="is 'dplm-adapter-only/1' and this model is"):
+    # The writer now emits /2 (it records the condition vocabulary); /1 stays readable, see
+    # test_adapter_regressions' legacy cases.
+    with pytest.raises(ValueError, match="is 'dplm-adapter-only/2' and this model is"):
         make_model().load_checkpoint_state(state, meta)
     with pytest.raises(ValueError, match="no model_format"):
         target.load_checkpoint_state(state, None)
@@ -1355,3 +1359,1041 @@ def test_frozen_reference_is_independent_and_matches_under_nonzero_tables():
     report = model.parameter_report()
     assert report["total"] == report["base"] + report["condition_tables"] + report["lora"]
     assert model.assert_device_consistency()["device"] == "cpu"
+
+
+# ---------------------------------------------------------------------------
+# FIX-02: the meaning of a named request survives a checkpoint reload.
+# ---------------------------------------------------------------------------
+
+from smallAntibodyGen.experiments.her2_routes_conditions import Condition  # noqa: E402
+
+REQUEST_A = Condition(family="affinity", bin="high", assay="a1")
+REQUEST_B = Condition(family="affinity", bin="high", assay="a2")
+
+
+def conditioned(spec, *, lora=None, seed=1, token_layout=LEGACY):
+    """A freshly constructed receiver (or source): same base weights, the given condition spec."""
+    native = dplm.NativeDPLM.random_init(tiny_config(), seed=seed, std=0.3)
+    torch.manual_seed(seed)
+    return dplm.ConditionedDPLM(native, spec, token_layout=token_layout, lora=lora)
+
+
+def request_vector(model, request):
+    indices = torch.tensor([model.condition_spec.encode(request)])
+    return model.condition_vector(indices).detach().clone()
+
+
+def snapshot(model):
+    return {key: value.detach().clone() for key, value in model.state_dict().items()}
+
+
+def assert_untouched(model, before):
+    for key, value in model.state_dict().items():
+        assert torch.equal(value, before[key]), f"{key} changed during a refused load"
+
+
+def legacy_of(meta):
+    """What a /1 writer produced: the same fields, no recorded vocabulary or dropout."""
+    old = {key: value for key, value in meta.items() if key not in ("condition_vocabulary", "condition_dropout")}
+    old["format"] = {dplm.FORMAT_FULL: dplm.FORMAT_FULL_V1,
+                     dplm.FORMAT_ADAPTER: dplm.FORMAT_ADAPTER_V1}[meta["format"]]
+    return old
+
+
+@pytest.mark.parametrize("lora", [None, LORA], ids=["full", "adapter"])
+def test_both_checkpoint_formats_reproduce_named_requests_in_an_independent_receiver(lora):
+    source = conditioned(SPEC, lora=lora)
+    randomise_tables(source)
+    a, b = request_vector(source, REQUEST_A), request_vector(source, REQUEST_B)
+    assert a.abs().max() > 0 and not torch.equal(a, b), "the two requests must be distinguishable"
+    state, meta = source.checkpoint_state()
+    assert meta["format"] == (dplm.FORMAT_ADAPTER if lora else dplm.FORMAT_FULL)
+    assert meta["condition_vocabulary"] == {
+        "conditioned": True, "families": ["display", "affinity", "enrichment"],
+        "bins": ["low", "mid", "high", "null"], "assays": ["a1", "a2", "null"]}
+    # The receiver lists the same assays in a different input order. That canonicalises to the
+    # same actual mapping, so it must still load (and then mean the same thing).
+    receiver = conditioned(ConditionSpec(assays=("a2", "a1")), lora=lora)
+    assert receiver.condition_spec.assay_order == source.condition_spec.assay_order
+    assert torch.equal(request_vector(receiver, REQUEST_A), torch.zeros_like(a)), "fresh tables are zero"
+    receiver.load_checkpoint_state(state, meta)
+    assert torch.equal(request_vector(receiver, REQUEST_A), a)
+    assert torch.equal(request_vector(receiver, REQUEST_B), b)
+    # ...and the model's own output answers the request, not just the table lookup.
+    tokens = torch.tensor([[2, 5, 6, 7, 3]])
+    slots = torch.tensor([[1, 2]])
+    indices = torch.tensor([source.condition_spec.encode(REQUEST_A)])
+    assert torch.equal(source.canonical_log_probs(tokens, slots, condition_indices=indices),
+                       receiver.canonical_log_probs(tokens, slots, condition_indices=indices))
+
+
+@pytest.mark.parametrize("lora", [None, LORA], ids=["full", "adapter"])
+@pytest.mark.parametrize("receiver_spec", [
+    pytest.param(ConditionSpec(assays=("a1", "zz")), id="same-size-substitution"),
+    pytest.param(ConditionSpec(assays=("a2", "a3")), id="assay-shifted-to-another-row"),
+    pytest.param(ConditionSpec(assays=("a1", "a2"), families=("affinity", "display", "enrichment")),
+                 id="changed-family-order"),
+])
+def test_a_vocabulary_that_would_remap_a_request_is_refused_before_the_receiver_changes(receiver_spec, lora):
+    source = conditioned(SPEC, lora=lora)
+    randomise_tables(source)
+    state, meta = source.checkpoint_state()
+    receiver = conditioned(receiver_spec, lora=lora)
+    assert receiver.condition_spec.sizes == source.condition_spec.sizes or "families" in str(receiver_spec)
+    before = snapshot(receiver)
+    with pytest.raises(ValueError, match="Condition vocabulary mismatch"):
+        receiver.load_checkpoint_state(state, meta)
+    assert_untouched(receiver, before)
+
+
+@pytest.mark.parametrize("lora", [None, LORA], ids=["full", "adapter"])
+def test_conditioned_and_unconditioned_models_cannot_exchange_checkpoints(lora):
+    cond, bare = conditioned(SPEC, lora=lora), conditioned(None, lora=lora)
+    randomise_tables(cond)
+    assert bare.condition_vocabulary() == {"conditioned": False, "families": [], "bins": [], "assays": []}
+    cond_state, cond_meta = cond.checkpoint_state()
+    bare_state, bare_meta = bare.checkpoint_state()
+    assert bare_meta["condition_vocabulary"]["conditioned"] is False
+    for receiver, state, meta, phrase in [(bare, cond_state, cond_meta, "conditioned model and this one is unconditioned"),
+                                          (conditioned(SPEC, lora=lora), bare_state, bare_meta,
+                                           "unconditioned model and this one is conditioned")]:
+        before = snapshot(receiver)
+        with pytest.raises(ValueError, match=phrase):
+            receiver.load_checkpoint_state(state, meta)
+        assert_untouched(receiver, before)
+    # An unconditioned model still round-trips through its own format.
+    conditioned(None, lora=lora).load_checkpoint_state(bare_state, bare_meta)
+
+
+def test_dropout_binds_an_exact_resume_but_inference_may_disable_it_without_changing_any_row():
+    trained = ConditionSpec(assays=("a1", "a2"), bin_dropout=0.1, assay_dropout=0.25)
+    source = conditioned(trained)
+    randomise_tables(source)
+    state, meta = source.checkpoint_state()
+    assert meta["condition_dropout"] == {"bin_dropout": 0.1, "assay_dropout": 0.25}
+    quiet = ConditionSpec(assays=("a1", "a2"), bin_dropout=0.0, assay_dropout=0.0)
+    receiver = conditioned(quiet)
+    before = snapshot(receiver)
+    with pytest.raises(ValueError, match="Condition-dropout settings differ"):
+        receiver.load_checkpoint_state(state, meta)  # a resume must keep the training configuration
+    assert_untouched(receiver, before)
+    receiver.load_checkpoint_state(state, meta, for_inference=True)
+    assert torch.equal(request_vector(receiver, REQUEST_A), request_vector(source, REQUEST_A))
+    assert torch.equal(request_vector(receiver, REQUEST_B), request_vector(source, REQUEST_B))
+    # Dropout never excuses a vocabulary change.
+    wrong = conditioned(ConditionSpec(assays=("a1", "zz"), bin_dropout=0.0, assay_dropout=0.0))
+    with pytest.raises(ValueError, match="Condition vocabulary mismatch"):
+        wrong.load_checkpoint_state(state, meta, for_inference=True)
+
+
+def _legacy_evidence(state, **overrides):
+    """Mapping evidence written out independently of the model: literal lists, not read back from it."""
+    evidence = {"schema": dplm.MAPPING_EVIDENCE_SCHEMA,
+                "source": "frozen run manifest, condition_spec block",
+                "checkpoint_state_sha256": dplm.state_tensors_digest(state),
+                "condition_vocabulary": {"conditioned": True, "families": ["display", "affinity", "enrichment"],
+                                         "bins": ["low", "mid", "high", "null"],
+                                         "assays": ["a1", "a2", "null"]},
+                "condition_dropout": {"bin_dropout": 0.1, "assay_dropout": 0.25}}
+    return {**evidence, **overrides}
+
+
+@pytest.mark.parametrize("lora", [None, LORA], ids=["full", "adapter"])
+def test_a_legacy_conditioned_file_without_evidence_is_explicitly_unsupported(lora):
+    source = conditioned(SPEC, lora=lora)
+    randomise_tables(source)
+    state, meta = source.checkpoint_state()
+    old = legacy_of(meta)
+    assert old["format"] in dplm.LEGACY_FORMATS  # the published identifier is still readable
+    verdict = dplm.qualify_legacy_checkpoint(state, old)
+    assert verdict["status"] == "unsupported_for_named_requests" and "no independently" in verdict["reason"]
+    receiver = conditioned(SPEC, lora=lora)
+    before = snapshot(receiver)
+    with pytest.raises(dplm.LegacyConditionMappingUnsupported, match="UNSUPPORTED for named-request use"):
+        receiver.load_checkpoint_state(state, old)
+    assert_untouched(receiver, before)
+    with pytest.raises(dplm.LegacyConditionMappingUnsupported):
+        dplm.migrate_legacy_checkpoint(state, old, evidence=None)
+    # Evidence that does not bind to THESE tensors, or that cannot size its own tables, is no evidence.
+    other_state = {key: value + 1 if key.startswith("condition_") else value for key, value in state.items()}
+    for bad, reason in [
+        (_legacy_evidence(other_state), "not bound to this checkpoint"),
+        (_legacy_evidence(state, source=""), "where the mapping was independently frozen"),
+        (_legacy_evidence(state, schema="something/1"), "is not a"),
+        (_legacy_evidence(state, condition_vocabulary={
+            "conditioned": True, "families": ["display", "affinity", "enrichment"],
+            "bins": ["low", "mid", "high", "null"], "assays": ["a1", "a2", "a3", "null"]}), "rows"),
+        (_legacy_evidence(state, condition_vocabulary={
+            "conditioned": True, "families": ["display", "affinity", "enrichment"],
+            "bins": ["low", "mid", "high", "null"], "assays": ["a1", "null", "a2"]}), "must be the last"),
+    ]:
+        assert dplm.qualify_legacy_checkpoint(state, old, evidence=bad)["status"] == "unsupported_for_named_requests"
+        with pytest.raises(dplm.LegacyConditionMappingUnsupported, match=reason):
+            dplm.migrate_legacy_checkpoint(state, old, evidence=bad)
+
+
+@pytest.mark.parametrize("lora", [None, LORA], ids=["full", "adapter"])
+def test_a_legacy_file_with_bound_evidence_migrates_into_a_separate_record_and_reloads(lora):
+    source = conditioned(SPEC, lora=lora)
+    randomise_tables(source)
+    state, meta = source.checkpoint_state()
+    old = legacy_of(meta)
+    old_copy = json.loads(json.dumps(old))
+    evidence = _legacy_evidence(state)
+    assert dplm.qualify_legacy_checkpoint(state, old, evidence=evidence)["status"] == "migratable"
+    new_state, new_meta, record = dplm.migrate_legacy_checkpoint(state, old, evidence=evidence)
+    assert old == old_copy, "the legacy document is read-only: migration builds a new one"
+    assert new_meta["format"] == meta["format"]
+    assert new_meta["migrated_from"]["format"] == old["format"]
+    assert record["schema"] == dplm.MIGRATION_RECORD_SCHEMA and record["tensors_changed"] is False
+    assert record["evidence"] == evidence
+    assert record["old"]["state_sha256"] == record["new"]["state_sha256"] == dplm.state_tensors_digest(state)
+    assert record["old"]["meta_sha256"] != record["new"]["meta_sha256"]
+    assert record["old"]["format"] == old["format"] and record["new"]["format"] == new_meta["format"]
+    json.dumps(record, allow_nan=False)  # a persistable, self-contained artifact
+    receiver = conditioned(ConditionSpec(assays=("a2", "a1")), lora=lora)
+    receiver.load_checkpoint_state(new_state, new_meta, for_inference=True, migration_record=record)
+    assert torch.equal(request_vector(receiver, REQUEST_A), request_vector(source, REQUEST_A))
+    assert torch.equal(request_vector(receiver, REQUEST_B), request_vector(source, REQUEST_B))
+    # The migrated claim is then held to the receiver like any /2 file: a wrong vocabulary still fails.
+    wrong = conditioned(ConditionSpec(assays=("a1", "zz")), lora=lora)
+    with pytest.raises(ValueError, match="Condition vocabulary mismatch"):
+        wrong.load_checkpoint_state(new_state, new_meta, for_inference=True, migration_record=record)
+
+
+def test_a_legacy_unconditioned_file_with_empty_tables_is_qualified_separately():
+    bare = conditioned(None)
+    state, meta = bare.checkpoint_state()
+    old = legacy_of(meta)
+    assert dplm.qualify_legacy_checkpoint(state, old)["status"] == "unconditioned_empty_tables"
+    receiver = conditioned(None)
+    assert receiver.load_checkpoint_state(state, old)["legacy"] == "unconditioned_empty_tables"
+    # The same legacy file cannot be loaded into a conditioned model, which has rows to misread.
+    target = conditioned(SPEC)
+    before = snapshot(target)
+    with pytest.raises(ValueError):
+        target.load_checkpoint_state(state, old)
+    assert_untouched(target, before)
+
+
+# ---------------------------------------------------------------------------
+# FIX-07 (decoding): exact-count remasking under ties, with the upstream behaviour kept and labelled.
+# ---------------------------------------------------------------------------
+
+CANON = torch.tensor(dplm.DPLM_CANONICAL_IDS)
+RES = dplm.DPLM_CANONICAL_IDS[0]
+
+
+def _row(sites, *, pads=0, specials=True):
+    """``[CLS] r*sites [EOS] [PAD]*pads`` as native ids (no specials when ``specials`` is False)."""
+    body = [RES] * sites
+    row = ([dplm.DPLM_CLS_ID, *body, dplm.DPLM_EOS_ID] if specials else body) + [dplm.DPLM_PAD_ID] * pads
+    return row
+
+
+def _positions(mask):
+    return mask.nonzero().flatten().tolist()
+
+
+def _uniform_logits(tokens):
+    return torch.zeros(*tokens.shape, dplm.DPLM_VOCAB_SIZE)
+
+
+def _decode(rows, *, steps, strategy="reparam-uncond-deterministic-linear", confidence="model", seed=0,
+            immutable=None, history=True, generator=None):
+    tokens = torch.tensor(rows)
+    immutable = torch.zeros_like(tokens, dtype=torch.bool) if immutable is None else immutable
+    generator = generator or torch.Generator().manual_seed(seed)
+    return dplm.iterative_reparam_decode(_uniform_logits, tokens, immutable, steps=steps, strategy=strategy,
+                                         generator=generator, canonical_ids=CANON, keep_history=history,
+                                         confidence=confidence)
+
+
+def test_four_tied_sites_over_four_linear_steps_leave_3_2_1_and_0_masked():
+    result = _decode([_row(4)], steps=4)
+    masked = [(snapshot[0] == dplm.DPLM_MASK_ID) for snapshot in result.history]
+    assert [int(m.sum()) for m in masked] == [3, 2, 1, 0]
+    # Documented tie rule: among equal scores the LOWER position is re-masked first (positions 1..4 are the sites).
+    assert [_positions(m) for m in masked] == [[1, 2, 3], [1, 2], [1], []]
+    assert result.selection == dplm.SELECTION_EXACT == "exact_count_stable_rank_v1"
+    assert "lower position is re-masked first" in result.document()["remasking_tie_rule"]
+    assert bool((result.native_tokens[0, 1:5] != dplm.DPLM_MASK_ID).all())            # nothing is left masked
+    assert result.native_tokens[0, 0] == dplm.DPLM_CLS_ID and result.native_tokens[0, 5] == dplm.DPLM_EOS_ID
+
+
+def test_the_upstream_threshold_rule_and_a_less_or_equal_rule_both_get_ties_wrong():
+    tied = torch.zeros(1, 6)
+    k = torch.tensor([[3]])
+    # Upstream compatibility mode, preserved: strictly below the k-th smallest, so a tie selects NOTHING.
+    assert dplm.topk_masking(tied, k).sum().item() == 0
+    # The tempting fix, `<=`, selects every tied site however small k is, including k = 0.
+    ordered = tied.sort(-1)[0]
+    assert (tied <= ordered.gather(-1, k)).sum().item() == 6
+    assert (tied <= ordered.gather(-1, torch.tensor([[0]]))).sum().item() == 6
+    # The exact-count selection selects exactly k, at k = 0 none, at the maximum all.
+    for count in range(7):
+        assert dplm.topk_masking_exact(tied, torch.tensor([[count]])).sum().item() == count
+
+
+def test_exact_count_zero_maximum_heterogeneous_rows_pads_and_immutable_sites():
+    scores = torch.tensor([[0.3, 0.1, 0.9, 0.5, 0.1, 0.2, 0.7, 0.4],
+                           [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+                           [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2]])
+    eligible = torch.tensor([[False, True, True, True, True, True, False, False],     # CLS, 5 sites, EOS, PAD
+                             [False, True, True, True, False, False, False, False],   # CLS, 3 sites, EOS, PADs
+                             [False, True, False, True, True, False, True, False]])   # immutable scaffold inside
+    available = eligible.sum(1)
+    assert available.tolist() == [5, 3, 4]
+    for counts in ([0, 0, 0], [5, 3, 4], [2, 3, 1], [1, 0, 4]):
+        selected = dplm.topk_masking_exact(scores, torch.tensor(counts)[:, None], eligible=eligible)
+        assert selected.sum(1).tolist() == counts                                     # exactly the scheduled number
+        assert not bool((selected & ~eligible).any())                                 # pads/specials/immutable never
+    # Row 0 with k=2: the two lowest ELIGIBLE scores are 0.1 (position 1) and 0.1 (position 4); position 1 wins the
+    # tie, and position 0 (0.3, a special) is never considered although a larger raw sort would not reach it.
+    picked = dplm.topk_masking_exact(scores, torch.tensor([[2], [0], [0]]), eligible=eligible)[0]
+    assert _positions(picked) == [1, 4]
+    # An all-tied row picks the lowest positions first, whatever the pads hold.
+    tied = dplm.topk_masking_exact(scores, torch.tensor([[0], [2], [0]]), eligible=eligible)[1]
+    assert _positions(tied) == [1, 2]
+    with pytest.raises(ValueError, match="outside"):
+        dplm.topk_masking_exact(scores, torch.tensor([[6], [0], [0]]), eligible=eligible)   # more than row 0 has
+    with pytest.raises(ValueError, match="outside"):
+        dplm.topk_masking_exact(scores, torch.tensor([[-1], [0], [0]]), eligible=eligible)
+    nan = scores.clone(); nan[0, 2] = float("nan")
+    with pytest.raises(ValueError, match="NaN"):
+        dplm.topk_masking_exact(nan, torch.tensor([[1], [0], [0]]), eligible=eligible)
+
+
+def test_distinct_scores_give_the_upstream_mask_for_every_count_the_upstream_helper_can_reach():
+    generator = torch.Generator().manual_seed(7)
+    scores = torch.rand(5, 9, generator=generator)
+    for sites in (3, 5, 8):                                                           # fewer eligible sites than columns
+        eligible = torch.zeros(5, 9, dtype=torch.bool)
+        eligible[:, 1:1 + sites] = True
+        padded = scores.masked_fill(~eligible, 1000.0)                                 # what _reparam_step feeds upstream
+        for k in range(0, sites + 1):
+            cutoff = torch.full((5, 1), k)
+            assert torch.equal(dplm.topk_masking(padded, cutoff), dplm.topk_masking_exact(scores, cutoff, eligible=eligible))
+
+
+def test_the_direct_helper_and_the_first_decoding_step_have_different_reachable_counts():
+    n = 4
+    tied = torch.zeros(1, n)                                      # all four columns eligible, nothing special
+    # The direct helper may be asked for every count 0..n. The upstream form cannot be asked for n here: its
+    # gather index equals the row width.
+    for k in range(n + 1):
+        assert dplm.topk_masking_exact(tied, torch.tensor([[k]])).sum().item() == k
+    with pytest.raises((IndexError, RuntimeError)):                # torch reports the out-of-range gather as RuntimeError
+        dplm.topk_masking(tied, torch.tensor([[n]]))
+    # An ordinary decode never asks for n: step t of T asks for floor(n (T - t) / T), at most n - 1 at t = 1.
+    for steps in (2, 4, 8):
+        asked = [n * (steps - t) // steps for t in range(1, steps + 1)]
+        assert max(asked) == n - (1 if steps >= n else (n + steps - 1) // steps) or max(asked) < n
+        assert asked[-1] == 0 and all(a < n for a in asked)
+
+
+def test_the_schedule_is_computed_in_integers_where_float32_floors_one_site_short():
+    # The scheduled count is floor(n (T - t) / T). The upstream form multiplies a float32 count tensor by
+    # the float rate, and in float32 that product lands just below an integer for 51 of the 106,200
+    # (n, T, t) combinations with n, T <= 60. The first: n = 22, T = 22, t = 9, where the exact count is 13.
+    n, steps, step = 22, 22, 9
+    rate = 1.0 - step / steps
+    assert int((torch.tensor([[float(n)]], dtype=torch.float32) * rate).long()) == 12      # one site short
+    assert n * (steps - step) // steps == 13
+    result = _decode([_row(n)], steps=steps)
+    counts = [int((snapshot[0] == dplm.DPLM_MASK_ID).sum()) for snapshot in result.history]
+    assert counts == [n * (steps - t) // steps for t in range(1, steps + 1)]
+    assert counts[step - 1] == 13 and counts[-1] == 0
+    # The reference mode is untouched: it keeps its float schedule (and its ties), and says so.
+    upstream = _decode([_row(n)], steps=steps, confidence="upstream")
+    assert upstream.selection == dplm.SELECTION_UPSTREAM and upstream.document()["remasking_selection"] == "upstream_threshold"
+    assert "strictly-below-cutoff" in upstream.document()["remasking_tie_rule"]
+
+
+def test_complete_decode_keeps_the_scaffold_and_pads_and_consumes_the_same_randomness_in_both_modes():
+    rows = [_row(5, pads=2), _row(3, pads=4), _row(7)]
+    width = max(len(r) for r in rows)
+    rows = [r + [dplm.DPLM_PAD_ID] * (width - len(r)) for r in rows]
+    tokens = torch.tensor(rows)
+    immutable = torch.zeros_like(tokens, dtype=torch.bool)
+    immutable[0, 2] = immutable[2, 3] = True                                          # fixed residues inside the window
+    for strategy in ("reparam-uncond-deterministic-linear", "reparam-cond-stochastic1.0-linear",
+                     "reparam-uncond-stochastic0.5-cosine"):
+        states, results = {}, {}
+        for confidence in ("upstream", "model"):
+            generator = torch.Generator().manual_seed(1234)
+            results[confidence] = dplm.iterative_reparam_decode(
+                _uniform_logits, tokens, immutable, steps=5, strategy=strategy, generator=generator,
+                canonical_ids=CANON, confidence=confidence)
+            states[confidence] = generator.get_state()
+            out = results[confidence].native_tokens
+            assert torch.equal(out[~results[confidence].design], tokens[~results[confidence].design])  # scaffold, pads, specials
+            assert bool((out[results[confidence].design] != dplm.DPLM_MASK_ID).all())                   # complete decode
+        # The two modes draw the same noise (the Gumbel draws do not depend on which sites are selected),
+        # so the generator is left in the same state; only the SELECTION differs.
+        assert torch.equal(states["upstream"], states["model"]), strategy
+        again = dplm.iterative_reparam_decode(_uniform_logits, tokens, immutable, steps=5, strategy=strategy,
+                                              generator=torch.Generator().manual_seed(1234), canonical_ids=CANON,
+                                              confidence="model")
+        assert torch.equal(again.native_tokens, results["model"].native_tokens)         # deterministic given the seed
+        assert results["upstream"].forward_calls == results["model"].forward_calls == 5
+
+
+def test_an_eligible_positive_infinity_is_refused_and_a_large_tie_still_picks_the_lowest_positions():
+    scores = torch.zeros(1, 6)
+    eligible = torch.tensor([[False, True, True, True, True, False]])
+    scores[0, 3] = float("inf")                       # would tie with the ineligible +inf sentinel
+    with pytest.raises(ValueError, match=r"\+inf"):
+        dplm.topk_masking_exact(scores, torch.tensor([[2]]), eligible=eligible)
+    scores[0, 3] = float("-inf")                      # an impossible token is a legitimate, lowest-ranked score
+    assert _positions(dplm.topk_masking_exact(scores, torch.tensor([[2]]), eligible=eligible)[0]) == [1, 3]
+    # Two thousand tied sites, half selected: the first thousand positions, on every backend.
+    wide = torch.zeros(1, 2000)
+    chosen = dplm.topk_masking_exact(wide, torch.tensor([[1000]]))
+    assert _positions(chosen[0]) == list(range(1000))
+
+
+# ---------------------------------------------------------------------------
+# FIX-07 (export): a merged adapter is saved and reloaded faithfully, or refused before loading.
+# ---------------------------------------------------------------------------
+
+TOKENS = torch.tensor([[2, 5, 6, 7, 3]])
+SLOTS = torch.tensor([[1, 2]])
+
+
+def adapted_fp16_model(seed=3):
+    """An fp16 pretrained base carrying a LoRA adapter whose effect is measurably nonzero."""
+    model = make_model(lora=LORA, storage_dtype=torch.float16, seed=seed)
+    randomise_tables(model)
+    with torch.no_grad():
+        for module in model.native.lora_modules().values():
+            module.lora_B.normal_(0, 0.3, generator=torch.Generator().manual_seed(seed))
+    return model
+
+
+def log_probs(model, request=None):
+    indices = None if request is None else torch.tensor([model.condition_spec.encode(request)])
+    return model.canonical_log_probs(TOKENS, SLOTS, condition_indices=indices)
+
+
+def test_a_merged_adapter_is_exported_with_its_own_provenance_and_reloads_faithfully(tmp_path):
+    model = adapted_fp16_model()
+    with model.lora_disabled():
+        plain = log_probs(model, REQUEST_A)
+    active = log_probs(model, REQUEST_A)
+    assert float((active - plain).abs().max()) > 0.1                       # the adapter really matters
+    source_digest_before = dplm.state_tensors_digest(model.state_dict())
+    adapter_state, _ = model.checkpoint_state()
+    independent_adapter_digest = dplm.state_tensors_digest(adapter_state)   # what a separate record would hold
+
+    merged = model.merge_lora()
+    assert dplm.state_tensors_digest(model.state_dict()) == source_digest_before   # the source is not touched
+    assert model.is_lora and all(m.lora_enabled for m in model.native.lora_modules().values())
+    assert merged.native.lm_head.decoder.weight is merged.native.esm.embeddings.word_embeddings.weight  # still tied
+    # The merged fp32 model agrees with the active fp16-base wrapper to a declared tolerance (fp16 base weights
+    # are widened exactly, so only fp32 reassociation of W + BA versus W x + BA x remains).
+    assert float((log_probs(merged, REQUEST_A) - active).abs().max()) < 1e-4
+    assert float((log_probs(merged, REQUEST_A) - plain).abs().max()) > 0.1
+
+    state, meta = merged.checkpoint_state()
+    # The pretrained identity is NOT rewritten to describe the artifact; the artifact has its own block.
+    assert meta["base_identity"] == model.base_identity and meta["base_identity"]["storage_dtype"] == "torch.float16"
+    export = meta["export"]
+    assert export["merge_status"] == "merged" and export["export_dtype"] == "torch.float32"
+    assert export["tensor_dtypes"] == ["torch.float32"]
+    assert export["source_adapter"]["lora"] == model.lora_settings.document()
+    assert export["source_adapter"]["adapter_state_sha256"] == independent_adapter_digest
+    assert export["state_sha256"] == dplm.state_tensors_digest(state)
+    assert meta["format"] == dplm.FORMAT_FULL and meta["lora"] is None
+    path = tmp_path / "merged.pt"
+    torch.save({"state": state, "meta": meta}, path)                          # a real round trip, not a deep copy
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+
+    # A fresh receiver from the same pretrained base rests in fp16, so loading would round every merged tensor.
+    fresh = make_model(storage_dtype=torch.float16, seed=3)
+    before = snapshot(fresh)
+    with pytest.raises(ValueError, match="silently downcast"):
+        fresh.load_checkpoint_state(saved["state"], saved["meta"])
+    assert_untouched(fresh, before)                                           # refused BEFORE loading
+    fresh.adopt_export_dtype(saved["meta"])                                    # allocated from the metadata alone
+    result = fresh.load_checkpoint_state(saved["state"], saved["meta"], expected_source_sha256=independent_adapter_digest,
+                                         expected_state_sha256=dplm.state_tensors_digest(state))
+    assert result["format"] == dplm.FORMAT_FULL
+    for key, value in merged.state_dict().items():                            # exact restored contents
+        assert torch.equal(fresh.state_dict()[key], value), key
+    assert fresh.native.lm_head.decoder.weight is fresh.native.esm.embeddings.word_embeddings.weight
+    for request in (REQUEST_A, REQUEST_B):                                      # named requests keep their meaning
+        assert torch.equal(request_vector(fresh, request), request_vector(merged, request))
+        assert torch.equal(log_probs(fresh, request), log_probs(merged, request))          # identical settings: identical logits
+    assert float((log_probs(fresh, REQUEST_A) - active).abs().max()) < 1e-4
+
+
+def test_a_claimed_source_and_a_tampered_export_are_checked_against_independent_digests(tmp_path):
+    model = adapted_fp16_model()
+    adapter_state, _ = model.checkpoint_state()
+    independent = dplm.state_tensors_digest(adapter_state)
+    state, meta = model.merge_lora().checkpoint_state()
+    for kwargs, why in [({"expected_source_sha256": "0" * 64}, "claimed by this checkpoint"),
+                        ({"expected_state_sha256": "f" * 64}, "claimed by this checkpoint")]:
+        receiver = make_model(storage_dtype=torch.float16, seed=3).adopt_export_dtype(meta)
+        before = snapshot(receiver)
+        with pytest.raises(ValueError, match=why):
+            receiver.load_checkpoint_state(state, meta, **kwargs)
+        assert_untouched(receiver, before)
+    receiver = make_model(storage_dtype=torch.float16, seed=3).adopt_export_dtype(meta)
+    receiver.load_checkpoint_state(state, meta, expected_source_sha256=independent)
+    # An export whose tensors were altered after it was written no longer matches its own recorded digest.
+    tampered = {key: value.clone() for key, value in state.items()}
+    key = next(k for k in tampered if k.endswith("query.weight"))
+    tampered[key] += 1e-3
+    fresh = make_model(storage_dtype=torch.float16, seed=3).adopt_export_dtype(meta)
+    before = snapshot(fresh)
+    with pytest.raises(ValueError, match="do not match the digest"):
+        fresh.load_checkpoint_state(tampered, meta)
+    assert_untouched(fresh, before)
+    # A source the caller expects but the export does not claim (a plain full checkpoint) is refused too.
+    plain_state, plain_meta = make_model(seed=3).checkpoint_state()
+    with pytest.raises(ValueError, match="claimed by this checkpoint"):
+        make_model(seed=3).load_checkpoint_state(plain_state, plain_meta, expected_source_sha256=independent)
+
+
+def test_an_export_into_a_receiver_that_cannot_hold_it_refuses_and_a_wider_receiver_is_fine():
+    assert dplm._is_lossless_cast(torch.float32, torch.float32) and dplm._is_lossless_cast(torch.float16, torch.float32)
+    assert not dplm._is_lossless_cast(torch.float32, torch.float16)
+    assert not dplm._is_lossless_cast(torch.float32, torch.bfloat16)
+    assert not dplm._is_lossless_cast(torch.float16, torch.bfloat16) and not dplm._is_lossless_cast(torch.bfloat16, torch.float16)
+    assert dplm._is_lossless_cast(torch.bfloat16, torch.float32) and not dplm._is_lossless_cast(torch.float32, torch.int32)
+    # A merged export into a receiver already at fp32 needs no adoption; an fp16 state widens losslessly.
+    model = adapted_fp16_model(seed=4)
+    state, meta = model.merge_lora().checkpoint_state()
+    wide = make_model(storage_dtype=torch.float32, seed=4)
+    assert wide.base_identity != model.base_identity                         # a different pretrained representation
+    with pytest.raises(ValueError, match="different base"):
+        wide.load_checkpoint_state(state, meta)
+    with pytest.raises(ValueError, match="no export dtype"):
+        make_model(seed=4).adopt_export_dtype({"export": {}})
+    mixed = {"export": {"tensor_dtypes": ["torch.float16", "torch.float32"]}}
+    with pytest.raises(ValueError, match="single dtype"):
+        make_model(seed=4).adopt_export_dtype(mixed)
+
+
+def test_a_merge_with_adapters_disabled_is_refused_and_dropping_them_is_a_separate_labelled_export():
+    model = adapted_fp16_model(seed=5)
+    active = log_probs(model, REQUEST_A)
+    with model.lora_disabled():
+        plain = log_probs(model, REQUEST_A)
+        with pytest.raises(ValueError, match="12 of 12 adapters are disabled.*export_adapters_dropped"):
+            model.merge_lora()
+    first = next(iter(model.native.lora_modules().values()))
+    first.lora_enabled = False                                                # one adapter off: also ambiguous
+    with pytest.raises(ValueError, match="1 of 12 adapters are disabled"):
+        model.merge_lora()
+    first.lora_enabled = True
+    assert float((log_probs(model.merge_lora(), REQUEST_A) - active).abs().max()) < 1e-4   # all enabled: a real merge
+    dropped = model.export_adapters_dropped()
+    state, meta = dropped.checkpoint_state()
+    assert meta["export"]["merge_status"] == "adapters_dropped" and meta["export"]["export_dtype"] == "torch.float32"
+    assert meta["export"]["source_adapter"]["lora"] == model.lora_settings.document()
+    assert float((log_probs(dropped, REQUEST_A) - plain).abs().max()) < 1e-4            # equals the adapters-off model
+    assert float((log_probs(dropped, REQUEST_A) - active).abs().max()) > 0.1            # and NOT the adapted one
+    assert meta["export"]["state_sha256"] != model.merge_lora().checkpoint_state()[1]["export"]["state_sha256"]
+    fresh = make_model(storage_dtype=torch.float16, seed=5).adopt_export_dtype(meta)
+    fresh.load_checkpoint_state(state, meta)
+    assert torch.equal(log_probs(fresh, REQUEST_A), log_probs(dropped, REQUEST_A))
+    assert fresh.native.lm_head.decoder.weight is fresh.native.esm.embeddings.word_embeddings.weight
+    with pytest.raises(ValueError, match="Only a LoRA model"):
+        make_model().export_adapters_dropped()
+    with pytest.raises(ValueError, match="Only a LoRA model"):
+        make_model().merge_lora()
+
+
+# ---------------------------------------------------------------------------
+# FIX-09 (the part that needs no 650M weights): the token-dropout rescale against a hand-computed
+# oracle. Real-weight parity with the Hugging Face reference is NOT established here; this fixes
+# the arithmetic that parity would depend on.
+# ---------------------------------------------------------------------------
+
+def _first_layer_input(model, ids, **config_overrides):
+    """The factor the encoder applied to each row's unmasked residue embeddings, measured at the
+    input of the first transformer layer against the raw embedding table."""
+    encoder, captured = model, {}
+    layer = encoder.esm.encoder.layer[0]
+    def capture(module, args):
+        captured.setdefault("h", args[0].detach().clone())     # returns None: args stay as they are
+
+    handle = layer.register_forward_pre_hook(capture)
+    with torch.no_grad():
+        encoder(ids)
+    handle.remove()
+    raw = encoder.esm.embeddings.word_embeddings(ids).to(torch.float32)
+    return captured["h"], raw
+
+
+def _dropout_row(residues, masked, *, pad=0):
+    ids = [dplm.DPLM_CLS_ID] + [dplm.DPLM_MASK_ID if i in masked else dplm.DPLM_CANONICAL_IDS[i % 20]
+                                for i in range(residues)] + [dplm.DPLM_EOS_ID]
+    return ids + [dplm.DPLM_PAD_ID] * pad
+
+
+@pytest.mark.parametrize("residues, masked", [
+    (10, 0), (10, 1), (10, 5), (10, 9), (10, 10)])        # zero, low, intermediate, high, complete
+def test_the_token_dropout_rescale_matches_a_hand_computed_oracle(residues, masked):
+    """observed = masked / nonpadding tokens, special tokens INCLUDED in the denominator, and the
+    unmasked embeddings are multiplied by 0.88 / (1 - observed); masked ones are zeroed."""
+    encoder = dplm.DPLMEncoder(tiny_config()).eval()
+    ids = torch.tensor([_dropout_row(residues, set(range(masked)), pad=3)])
+    seen, raw = _first_layer_input(encoder, ids)
+    nonpadding = residues + 2                                      # cls + residues + eos
+    observed = masked / nonpadding
+    assert (ids == dplm.DPLM_MASK_ID).sum().item() == masked
+    assert (ids != dplm.DPLM_PAD_ID).sum().item() == nonpadding
+    expected_scale = (1.0 - 0.15 * 0.8) / (1.0 - observed)
+    assert 1.0 - 0.15 * 0.8 == pytest.approx(0.88, abs=1e-15)
+    keep = (ids != dplm.DPLM_MASK_ID) & (ids != dplm.DPLM_PAD_ID)
+    torch.testing.assert_close(seen[keep], raw[keep] * expected_scale, rtol=1e-6, atol=1e-7)
+    assert torch.all(seen[ids == dplm.DPLM_MASK_ID] == 0)
+    assert torch.all(seen[ids == dplm.DPLM_PAD_ID] == 0)
+    # Complete editable-residue masking still leaves the two special tokens, so it never reaches
+    # the all-token boundary that the next test covers.
+    assert observed < 1.0
+
+
+def test_an_input_with_every_nonpadding_token_masked_stays_finite_by_a_separate_guard():
+    encoder = dplm.DPLMEncoder(tiny_config()).eval()
+    ids = torch.tensor([[dplm.DPLM_MASK_ID] * 6 + [dplm.DPLM_PAD_ID] * 2])
+    seen, raw = _first_layer_input(encoder, ids)
+    assert torch.isfinite(seen).all()
+    assert torch.all(seen[:, :6] == 0), "the residue embeddings of an all-masked row are zero"
+    with torch.no_grad():
+        output = encoder(ids)
+    assert torch.isfinite(output["logits"]).all()
+
+
+def test_the_rescale_follows_the_configured_token_dropout_flag():
+    ids = torch.tensor([_dropout_row(8, {0, 1, 2})])
+    off = dplm.DPLMEncoder(tiny_config(token_dropout=False)).eval()
+    seen, raw = _first_layer_input(off, ids)
+    keep = ids != dplm.DPLM_MASK_ID
+    torch.testing.assert_close(seen[keep], raw[keep], rtol=0, atol=0)   # no rescale at all
+    masked = ids == dplm.DPLM_MASK_ID
+    torch.testing.assert_close(seen[masked], raw[masked], rtol=0, atol=0)  # and nothing zeroed
+    on = dplm.DPLMEncoder(tiny_config(token_dropout=True)).eval()
+    seen_on, raw_on = _first_layer_input(on, ids)
+    assert not torch.allclose(seen_on[keep], raw_on[keep])
+
+
+def test_rows_of_different_lengths_in_one_batch_are_rescaled_by_their_own_counts():
+    encoder = dplm.DPLMEncoder(tiny_config()).eval()
+    short, long = _dropout_row(4, {1}, pad=0), _dropout_row(9, {0, 1, 2}, pad=0)
+    width = max(len(short), len(long))
+    ids = torch.tensor([short + [dplm.DPLM_PAD_ID] * (width - len(short)),
+                        long + [dplm.DPLM_PAD_ID] * (width - len(long))])
+    seen, raw = _first_layer_input(encoder, ids)
+    for row, (tokens, masked) in enumerate(((short, 1), (long, 3))):
+        scale = 0.88 / (1.0 - masked / len(tokens))
+        keep = (ids[row] != dplm.DPLM_MASK_ID) & (ids[row] != dplm.DPLM_PAD_ID)
+        torch.testing.assert_close(seen[row][keep], raw[row][keep] * scale, rtol=1e-6, atol=1e-7)
+
+
+# ---------------------------------------------------------------------------
+# FIX-02 (remaining): required metadata is validated, and named, before the receiver changes.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("lora", [None, LORA], ids=["full", "adapter"])
+@pytest.mark.parametrize("field", ["base_identity", "diffusion", "condition_vocabulary",
+                                   "condition_dropout"])
+def test_a_checkpoint_missing_required_metadata_is_refused_by_name_before_the_receiver_changes(field, lora):
+    source = conditioned(SPEC, lora=lora)
+    randomise_tables(source)
+    state, meta = source.checkpoint_state()
+    damaged = {key: value for key, value in meta.items() if key != field}
+    receiver = conditioned(SPEC, lora=lora)
+    before = snapshot(receiver)
+    with pytest.raises(ValueError, match=f"missing required field.*{field}"):
+        receiver.load_checkpoint_state(state, damaged)
+    assert_untouched(receiver, before)
+
+
+def test_an_adapter_checkpoint_missing_its_lora_block_is_refused_by_name():
+    source = conditioned(SPEC, lora=LORA)
+    state, meta = source.checkpoint_state()
+    receiver = conditioned(SPEC, lora=LORA)
+    before = snapshot(receiver)
+    with pytest.raises(ValueError, match="missing required field.*lora"):
+        receiver.load_checkpoint_state(state, {k: v for k, v in meta.items() if k != "lora"})
+    assert_untouched(receiver, before)
+
+
+def test_an_inference_load_does_not_need_the_dropout_rates_but_always_needs_the_vocabulary():
+    source = conditioned(SPEC)
+    randomise_tables(source)
+    state, meta = source.checkpoint_state()
+    receiver = conditioned(SPEC)
+    receiver.load_checkpoint_state(state, {k: v for k, v in meta.items() if k != "condition_dropout"},
+                                   for_inference=True)
+    with pytest.raises(ValueError, match="missing required field.*condition_vocabulary"):
+        conditioned(SPEC).load_checkpoint_state(
+            state, {k: v for k, v in meta.items() if k != "condition_vocabulary"}, for_inference=True)
+
+
+@pytest.mark.parametrize("meta", [None, [], "dplm-full/2", {}, {"base_identity": {}}])
+def test_metadata_that_is_not_a_format_block_is_refused_before_anything_is_read(meta):
+    source = conditioned(SPEC)
+    state, _ = source.checkpoint_state()
+    receiver = conditioned(SPEC)
+    before = snapshot(receiver)
+    with pytest.raises(ValueError, match="model_format block"):
+        receiver.load_checkpoint_state(state, meta)
+    assert_untouched(receiver, before)
+
+
+def test_a_state_that_is_not_a_mapping_of_tensors_is_refused_even_for_a_legacy_format():
+    source = conditioned(SPEC)
+    state, meta = source.checkpoint_state()
+    for bad in ([("k", torch.zeros(1))], {"k": [1.0, 2.0]}, None):
+        with pytest.raises(ValueError, match="flat mapping of tensors"):
+            conditioned(SPEC).load_checkpoint_state(bad, meta)
+        with pytest.raises(ValueError, match="flat mapping of tensors"):
+            conditioned(SPEC).load_checkpoint_state(bad, legacy_of(meta))
+
+
+
+# ---------------------------------------------------------------------------
+# FIX-02 (remaining): a migration claim needs the record that proves it; the export block is
+# required and judged before any copy; reloading restores (and clears) export provenance;
+# allocation at an export dtype is preflighted; unknown formats are never "current".
+# ---------------------------------------------------------------------------
+
+def _migrated(lora=None):
+    source = conditioned(SPEC, lora=lora)
+    randomise_tables(source)
+    state, meta = source.checkpoint_state()
+    evidence = _legacy_evidence(state)
+    new_state, new_meta, record = dplm.migrate_legacy_checkpoint(state, legacy_of(meta), evidence=evidence)
+    return source, new_state, new_meta, record
+
+
+@pytest.mark.parametrize("lora", [None, LORA], ids=["full", "adapter"])
+def test_a_migrated_file_without_its_record_or_with_a_record_that_does_not_bind_is_refused(lora):
+    source, state, meta, record = _migrated(lora)
+    assert meta["export"]["merge_status"] == "not_merged", "migration derives the export block from the tensors"
+
+    def refused(state_, meta_, record_, phrase):
+        receiver = conditioned(SPEC, lora=lora)
+        before = snapshot(receiver)
+        with pytest.raises(ValueError, match=phrase):
+            receiver.load_checkpoint_state(state_, meta_, for_inference=True, migration_record=record_)
+        assert_untouched(receiver, before)
+
+    refused(state, meta, None, "no migration record")
+    refused(state, meta, {"schema": "invented/1"}, "no migration record")
+    refused(state, meta, {**record, "new": {**record["new"], "state_sha256": "0" * 64}}, "not bound to these tensors")
+    refused(state, meta, {**record, "new": {**record["new"], "meta_sha256": "0" * 64}}, "not bound to this checkpoint's metadata")
+    tampered_evidence = {**record["evidence"], "source": "somewhere else"}
+    refused(state, meta, {**record, "evidence": tampered_evidence}, "evidence or original metadata")
+    other_tensors = {k: v + 1 if k.startswith("condition_") else v for k, v in state.items()}
+    refused(other_tensors, meta, record, "not bound to these tensors|do not match the digest")
+    # The control: the genuine record loads.
+    conditioned(SPEC, lora=lora).load_checkpoint_state(state, meta, for_inference=True, migration_record=record)
+
+
+def test_a_hand_edited_migration_field_carries_no_evidence_by_itself():
+    source = conditioned(SPEC)
+    randomise_tables(source)
+    state, meta = source.checkpoint_state()
+    invented = {**meta, "migrated_from": {"format": dplm.FORMAT_FULL_V1, "meta_sha256": "a" * 64,
+                                          "evidence_sha256": "b" * 64}}
+    receiver = conditioned(SPEC)
+    before = snapshot(receiver)
+    with pytest.raises(ValueError, match="no migration record"):
+        receiver.load_checkpoint_state(state, invented)
+    assert_untouched(receiver, before)
+    # A native file has no such field and needs no record.
+    conditioned(SPEC).load_checkpoint_state(state, meta)
+
+
+def test_a_migration_whose_vocabulary_is_not_the_evidences_is_refused():
+    source, state, meta, record = _migrated()
+    swapped = {**meta, "condition_vocabulary": {**meta["condition_vocabulary"], "assays": ["a2", "a1", "null"]}}
+    # Re-bind the record to the edited metadata, so ONLY the vocabulary claim is wrong.
+    rebound = {**record, "new": {**record["new"], "meta_sha256": dplm._canonical_digest(swapped)}}
+    receiver = conditioned(ConditionSpec(assays=("a1", "a2")))
+    with pytest.raises(ValueError, match="not the one its migration evidence established"):
+        receiver.load_checkpoint_state(state, swapped, for_inference=True, migration_record=rebound)
+
+
+@pytest.mark.parametrize("lora", [None, LORA], ids=["full", "adapter"])
+@pytest.mark.parametrize("damage, phrase", [
+    (lambda m: {k: v for k, v in m.items() if k != "export"}, "missing required field.*export"),
+    (lambda m: {**m, "export": None}, "missing required field|not a mapping"),
+    (lambda m: {**m, "export": "merged"}, "not a mapping"),
+    (lambda m: {**m, "export": {**m["export"], "merge_status": "blended"}}, "merge status"),
+    (lambda m: {**m, "export": {**m["export"], "state_sha256": "0" * 64}}, "do not match the digest"),
+    (lambda m: {**m, "export": {**m["export"], "tensor_dtypes": ["torch.float64"]}}, "dtypes differ"),
+    (lambda m: {**m, "export": {**m["export"], "merge_status": "merged"}}, "provenance of the adapter"),
+])
+def test_a_native_file_with_a_missing_or_inconsistent_export_block_is_refused_before_any_copy(
+        lora, damage, phrase):
+    source = conditioned(SPEC, lora=lora)
+    randomise_tables(source)
+    state, meta = source.checkpoint_state()
+    receiver = conditioned(SPEC, lora=lora)
+    before = snapshot(receiver)
+    with pytest.raises(ValueError, match=phrase):
+        receiver.load_checkpoint_state(state, damage(meta))
+    assert_untouched(receiver, before)
+    conditioned(SPEC, lora=lora).load_checkpoint_state(state, meta)           # the control
+
+
+def test_a_merged_export_must_say_which_adapter_and_which_single_dtype_it_has():
+    state, meta = adapted_fp16_model().merge_lora().checkpoint_state()
+    export = meta["export"]
+    for damaged, phrase in (
+            ({**export, "source_adapter": None}, "provenance of the adapter"),
+            ({**export, "source_adapter": {**export["source_adapter"], "adapter_state_sha256": 5}},
+             "provenance of the adapter"),
+            ({**export, "export_dtype": "torch.float16"}, "declares dtype")):
+        receiver = make_model(storage_dtype=torch.float16, seed=3).adopt_export_dtype(meta)
+        before = snapshot(receiver)
+        with pytest.raises(ValueError, match=phrase):
+            receiver.load_checkpoint_state(state, {**meta, "export": damaged})
+        assert_untouched(receiver, before)
+    make_model(storage_dtype=torch.float16, seed=3).adopt_export_dtype(meta).load_checkpoint_state(state, meta)
+
+
+@pytest.mark.parametrize("how", ["merged", "adapters_dropped"])
+def test_export_provenance_survives_a_reload_and_a_second_save(how):
+    model = adapted_fp16_model()
+    exported = model.merge_lora() if how == "merged" else model.export_adapters_dropped()
+    state, meta = exported.checkpoint_state()
+    fresh = make_model(storage_dtype=torch.float16, seed=3).adopt_export_dtype(meta)
+    assert fresh.export_record is None
+    fresh.load_checkpoint_state(state, meta)
+    state2, meta2 = fresh.checkpoint_state()
+    for field in ("merge_status", "source_adapter", "export_dtype", "tensor_dtypes", "state_sha256"):
+        assert meta2["export"][field] == meta["export"][field], field
+    assert dplm.state_tensors_digest(state2) == dplm.state_tensors_digest(state)
+    assert fresh.export_record is not meta["export"]["source_adapter"], "a deep copy, not an alias"
+    fresh.export_record["source_adapter"]["adapter_keys"] = -1       # editing the model's copy
+    assert meta["export"]["source_adapter"]["adapter_keys"] != -1     # does not reach the file's metadata
+
+
+def test_loading_a_file_without_export_provenance_clears_what_an_earlier_load_left():
+    merged_state, merged_meta = adapted_fp16_model().merge_lora().checkpoint_state()
+    receiver = make_model(storage_dtype=torch.float16, seed=3).adopt_export_dtype(merged_meta)
+    receiver.load_checkpoint_state(merged_state, merged_meta)
+    assert receiver.export_record["merge_status"] == "merged"
+    # A valid native file over the SAME base that carries no export provenance: the same weights,
+    # saved by a model that never had a record.
+    plain = copy.deepcopy(receiver)
+    plain.export_record = None
+    plain_state, plain_meta = plain.checkpoint_state()
+    assert plain_meta["export"]["merge_status"] == "not_merged"
+    receiver.load_checkpoint_state(plain_state, plain_meta)
+    assert receiver.export_record is None
+    assert receiver.checkpoint_state()[1]["export"]["merge_status"] == "not_merged"
+
+
+def test_a_refused_load_leaves_the_export_provenance_alone():
+    state, meta = adapted_fp16_model().merge_lora().checkpoint_state()
+    receiver = make_model(storage_dtype=torch.float16, seed=3).adopt_export_dtype(meta)
+    receiver.load_checkpoint_state(state, meta)
+    kept = copy.deepcopy(receiver.export_record)
+    with pytest.raises(ValueError):
+        receiver.load_checkpoint_state(state, {**meta, "export": {**meta["export"], "state_sha256": "0" * 64}})
+    assert receiver.export_record == kept
+
+
+def test_allocating_at_an_export_dtype_is_preflighted_and_leaves_what_it_should_alone():
+    _, meta = adapted_fp16_model().merge_lora().checkpoint_state()
+    receiver = make_model(storage_dtype=torch.float16, seed=3)
+    identity = copy.deepcopy(receiver.base_identity)
+    integral = {n: b.dtype for n, b in receiver.named_buffers() if not b.is_floating_point()}
+    receiver.adopt_export_dtype(meta)
+    assert receiver.native.storage_dtype == torch.float32
+    assert receiver.base_identity == identity and identity["storage_dtype"] == "torch.float16"
+    assert {n: b.dtype for n, b in receiver.named_buffers() if not b.is_floating_point()} == integral
+    assert all(p.dtype == torch.float32 for p in receiver.parameters())
+
+    for bad in ("torch.int64", "torch.bool", "torch.complex64", "torch.nonsense", "float32", 7):
+        receiver = make_model(storage_dtype=torch.float16, seed=3)
+        before = snapshot(receiver)
+        with pytest.raises(ValueError, match="not a supported export dtype|no export dtype|Cannot allocate"):
+            receiver.adopt_export_dtype({"export": {"tensor_dtypes": [bad]}})
+        assert_untouched(receiver, before)
+    # A target that would round some tensor is refused as a whole: nothing is half-converted.
+    wide = make_model(storage_dtype=torch.float32, seed=3)
+    before = {k: (v.dtype, v.clone()) for k, v in wide.state_dict().items()}
+    with pytest.raises(ValueError, match="would silently round"):
+        wide.adopt_export_dtype({"export": {"tensor_dtypes": ["torch.float16"]}})
+    assert all(v.dtype == before[k][0] and torch.equal(v, before[k][1]) for k, v in wide.state_dict().items())
+
+
+def test_an_unrecognised_format_or_a_malformed_state_is_never_qualified_as_current():
+    source = conditioned(SPEC)
+    state, meta = source.checkpoint_state()
+    assert dplm.qualify_legacy_checkpoint(state, meta)["status"] == "current"
+    for fmt in ("dplm-full/9", "something-else", "", None):
+        verdict = dplm.qualify_legacy_checkpoint(state, {**meta, "format": fmt})
+        assert verdict["status"] == "unsupported_for_named_requests", fmt
+    for bad in (None, [], {"k": [1.0]}):
+        assert dplm.qualify_legacy_checkpoint(bad, legacy_of(meta))["status"] == "unsupported_for_named_requests"
+    scalar = {**state, "condition_assay.weight": torch.tensor(1.0)}
+    verdict = dplm.qualify_legacy_checkpoint(scalar, legacy_of(meta))
+    assert verdict["status"] == "unsupported_for_named_requests" and "one-dimensional" in verdict["reason"]
+
+
+# ---------------------------------------------------------------------------
+# Cutover cleanup 2: a widened reload of a merged export can be saved again, and the second file reloads.
+# ---------------------------------------------------------------------------
+
+def _widened_receiver(meta32, state32):
+    """A fresh receiver from the same fp16 base identity, widened to fp64, with the fp32 export loaded."""
+    receiver = make_model(storage_dtype=torch.float16, seed=3).double()
+    receiver.load_checkpoint_state(state32, meta32)          # fp32 -> fp64 is lossless, so the loader accepts it
+    return receiver
+
+
+@pytest.mark.parametrize("how,status", [("merged", "merged"), ("adapters_dropped", "adapters_dropped")])
+def test_a_widened_reload_of_an_fp32_export_is_saved_as_fp64_and_that_file_reloads(how, status, tmp_path):
+    model = adapted_fp16_model()
+    exported = model.merge_lora() if how == "merged" else model.export_adapters_dropped()
+    state32, meta32 = exported.checkpoint_state()
+    assert meta32["export"]["export_dtype"] == "torch.float32"
+
+    widened = _widened_receiver(meta32, state32)
+    state64, meta64 = widened.checkpoint_state()
+    export = meta64["export"]
+    assert export["tensor_dtypes"] == ["torch.float64"]
+    assert export["export_dtype"] == "torch.float64", "the declared dtype must describe the tensors written"
+    assert export["merge_status"] == status
+    assert export["source_adapter"] == meta32["export"]["source_adapter"]            # provenance is preserved
+    assert meta64["base_identity"] == meta32["base_identity"] == model.base_identity   # and so is the base
+    assert export["state_sha256"] == dplm.state_tensors_digest(state64)
+    for key, value in state32.items():                                                # widening is exact
+        assert torch.equal(state64[key], value.double()), key
+
+    path = tmp_path / "widened.pt"
+    torch.save({"state": state64, "meta": meta64}, path)
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    third = make_model(storage_dtype=torch.float16, seed=3)          # same pretrained identity (the seed names it) ...
+    with torch.no_grad():                                             # ... but every weight scrambled: a true overwrite
+        generator = torch.Generator().manual_seed(1234)
+        for parameter in third.parameters():
+            parameter.copy_(torch.randn(parameter.shape, generator=generator).to(parameter.dtype))
+    third.adopt_export_dtype(saved["meta"])
+    assert not torch.equal(third.state_dict()["native.esm.embeddings.word_embeddings.weight"],
+                           widened.state_dict()["native.esm.embeddings.word_embeddings.weight"])
+    third.load_checkpoint_state(saved["state"], saved["meta"])
+    for key, value in widened.state_dict().items():
+        assert torch.equal(third.state_dict()[key], value), key
+    assert third.native.lm_head.decoder.weight is third.native.esm.embeddings.word_embeddings.weight
+    again_state, again_meta = third.checkpoint_state()
+    assert again_meta["export"] == meta64["export"]
+    assert again_meta["base_identity"] == model.base_identity
+    assert dplm.state_tensors_digest(again_state) == dplm.state_tensors_digest(state64)
+
+
+def test_the_same_dtype_reload_and_the_downcast_refusal_are_unchanged():
+    state, meta = adapted_fp16_model().merge_lora().checkpoint_state()
+    same = make_model(storage_dtype=torch.float16, seed=3).adopt_export_dtype(meta)
+    same.load_checkpoint_state(state, meta)
+    assert same.checkpoint_state()[1]["export"] == meta["export"]                    # fp32 in, fp32 out, byte for byte
+    fresh = make_model(storage_dtype=torch.float16, seed=3)
+    before = snapshot(fresh)
+    with pytest.raises(ValueError, match="silently downcast"):
+        fresh.load_checkpoint_state(state, meta)
+    assert_untouched(fresh, before)
+
+
+def _make_mixed(receiver):
+    """Manually widen ONE condition table, so the receiver rests in two floating dtypes."""
+    receiver.condition_assay.double()
+    assert len({p.dtype for p in receiver.parameters()}) > 1
+    return receiver
+
+
+@pytest.mark.parametrize("how", ["merged", "adapters_dropped"])
+def test_a_merged_or_dropped_export_is_refused_by_a_receiver_that_would_stay_mixed_before_anything_is_copied(how):
+    model = adapted_fp16_model()
+    exported = model.merge_lora() if how == "merged" else model.export_adapters_dropped()
+    state, meta = exported.checkpoint_state()
+    receiver = _make_mixed(make_model(storage_dtype=torch.float16, seed=3).adopt_export_dtype(meta))
+    before = snapshot(receiver)
+    dtypes_before = {name: p.dtype for name, p in receiver.named_parameters()}
+    with pytest.raises(ValueError, match="uniform|single dtype"):
+        receiver.load_checkpoint_state(state, meta)
+    assert_untouched(receiver, before)
+    assert {name: p.dtype for name, p in receiver.named_parameters()} == dtypes_before
+    assert receiver.export_record is None
+    # The control: the same file into a uniform receiver is fine.
+    make_model(storage_dtype=torch.float16, seed=3).adopt_export_dtype(meta).load_checkpoint_state(state, meta)
+
+
+@pytest.mark.parametrize("how", ["merged", "adapters_dropped"])
+def test_a_merged_or_dropped_model_made_mixed_afterwards_cannot_emit_checkpoint_metadata(how):
+    model = adapted_fp16_model()
+    exported = model.merge_lora() if how == "merged" else model.export_adapters_dropped()
+    exported.checkpoint_state()                                                       # uniform: fine
+    _make_mixed(exported)
+    with pytest.raises(ValueError, match="uniform|single dtype"):
+        exported.checkpoint_state()
+
+
+def test_an_ordinary_mixed_dtype_model_still_saves_both_formats_with_its_existing_contract():
+    adapter_model = adapted_fp16_model()                       # fp16 base with fp32 adapters and tables
+    state, meta = adapter_model.checkpoint_state()
+    assert meta["format"] == dplm.FORMAT_ADAPTER and meta["export"]["merge_status"] == "not_merged"
+    assert meta["export"]["export_dtype"] is None
+    full = make_model(storage_dtype=torch.float16, seed=3)     # a full-tune route with fp16 base and fp32 tables
+    full_state, full_meta = full.checkpoint_state()
+    assert full_meta["export"]["merge_status"] == "not_merged" and full_meta["export"]["export_dtype"] is None
+    assert len(full_meta["export"]["tensor_dtypes"]) > 1
+    make_model(storage_dtype=torch.float16, seed=3).load_checkpoint_state(full_state, full_meta)
+
+
+# -- CUT-03: checkpoint metadata owns its data, and a widened reload describes the dtype it now holds -------------------
+
+def _scribble(value):
+    """Overwrite every nested leaf in place: a metadata copy that aliased live model state would show the damage."""
+    items = value.items() if isinstance(value, dict) else enumerate(value)
+    for key, child in list(items):
+        if isinstance(child, (dict, list)):
+            _scribble(child)
+        else:
+            value[key] = "SCRIBBLED"
+
+
+def _live_documents(model):
+    return copy.deepcopy({
+        "base_identity": model.base_identity, "export_record": model.export_record,
+        "lora": None if model.lora_settings is None else model.lora_settings.document(),
+        "diffusion": model.diffusion.document(), "vocabulary": model.condition_vocabulary(),
+        "dropout": model.condition_dropout()})
+
+
+@pytest.mark.parametrize("which", ["adapter_only", "full_tune", "merged", "adapters_dropped"])
+def test_checkpoint_metadata_shares_no_mutable_state_with_the_model_that_wrote_it(which):
+    model = adapted_fp16_model()
+    source = {"adapter_only": lambda: model, "merged": model.merge_lora,
+              "adapters_dropped": model.export_adapters_dropped,
+              "full_tune": lambda: make_model(storage_dtype=torch.float16, seed=3)}[which]()
+    before = _live_documents(source)
+    state, meta = source.checkpoint_state()
+    assert meta["base_identity"] == before["base_identity"]                       # it says what the model says ...
+    _scribble(meta)
+    assert _live_documents(source) == before                                      # ... but owns its own copy of it
+
+
+@pytest.mark.parametrize("how", ["merged", "adapters_dropped"])
+def test_a_widened_reload_declares_its_own_dtype_in_memory_before_any_save(how):
+    exported = adapted_fp16_model().merge_lora() if how == "merged" else adapted_fp16_model().export_adapters_dropped()
+    state32, meta32 = exported.checkpoint_state()
+    pristine = copy.deepcopy(meta32["export"])
+    widened = _widened_receiver(meta32, state32)
+    assert widened.export_record["export_dtype"] == "torch.float64"               # BEFORE any checkpoint_state() call
+    assert widened.export_record["merge_status"] == pristine["merge_status"]
+    assert meta32["export"] == pristine and meta32["export"]["export_dtype"] == "torch.float32"   # the file's metadata untouched
+    same = make_model(storage_dtype=torch.float16, seed=3).adopt_export_dtype(meta32)
+    same.load_checkpoint_state(state32, meta32)                                   # control: no widening, no change
+    assert same.export_record["export_dtype"] == "torch.float32"

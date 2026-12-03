@@ -65,6 +65,7 @@ from ..experiments.her2_routes_serial import (
     ABLANG_VOCAB_SIZE,
     ablang_canonical_ids,
 )
+from ..experiments.her2_routes_conditions import vocabulary_difference
 from ..experiments.her2_runtime import require, sha256
 
 #: Parameter count of the released checkpoint, measured by strict load. Asserted
@@ -458,6 +459,85 @@ class ConditionedAbLang2(torch.nn.Module):
         if self._handle is not None:
             clone.enable_conditioning()
         return clone
+
+    # -- checkpoints ---------------------------------------------------------
+    FORMAT = "ablang2-conditioned/1"
+
+    def condition_vocabulary(self):
+        """The ordered meaning of every row of the three condition tables."""
+        return self.condition_spec.checkpoint_vocabulary()
+
+    def condition_dropout(self):
+        return self.condition_spec.dropout()
+
+    def checkpoint_identity(self):
+        """What this model was built over: the pinned release and the one added table's size."""
+        record = self.load_record
+        return {"weights_sha256": record.get("weights_sha256"),
+                "hparams_sha256": record.get("hparams_sha256"),
+                "parameters": record.get("parameters"),
+                "pointer_positions": int(self._native_factory["pointer_positions"])}
+
+    def checkpoint_state(self):
+        """``(state, meta)``. ``meta`` carries the ordered request vocabulary.
+
+        A condition table row is only an index. Without the vocabulary, two models with the same
+        number of assays and different names have identically shaped tables whose rows answer
+        different requests, and nothing at load time can tell.
+        """
+        return (self.state_dict(),
+                {"format": self.FORMAT, "base_identity": self.checkpoint_identity(),
+                 "condition_vocabulary": self.condition_vocabulary(),
+                 "condition_dropout": self.condition_dropout()})
+
+    def load_checkpoint_state(self, state, meta, *, for_inference=False):
+        """Restore :meth:`checkpoint_state`, refusing any mismatch BEFORE a tensor is copied.
+
+        The same contract as ``ConditionedDPLM.load_checkpoint_state``: required metadata, the
+        release it was built over, the ordered vocabularies (a same-size substitution, a changed
+        family order and a conditioned/unconditioned mismatch each fail), the dropout rates an
+        exact resume needs (an inference load may differ), then keys, shapes and dtypes.
+        """
+        require(isinstance(meta, dict) and meta.get("format") == self.FORMAT,
+                f"The checkpoint format {None if not isinstance(meta, dict) else meta.get('format')!r} "
+                f"is not {self.FORMAT!r}")
+        require(isinstance(state, dict) and all(isinstance(v, torch.Tensor) for v in state.values()),
+                "The checkpoint state is not a flat mapping of tensors")
+        required = ["base_identity", "condition_vocabulary"] + ([] if for_inference else ["condition_dropout"])
+        missing = [name for name in required if name not in meta]
+        require(not missing,
+                f"The checkpoint's metadata is missing required field(s) {missing}; a file that "
+                "does not say what its condition rows mean cannot answer a named request")
+        require(meta["base_identity"] == self.checkpoint_identity(),
+                f"The checkpoint was built over {meta['base_identity']}, this model over "
+                f"{self.checkpoint_identity()}")
+        difference = vocabulary_difference(meta["condition_vocabulary"], self.condition_vocabulary())
+        require(difference is None, f"Condition vocabulary mismatch: {difference}")
+        if not for_inference:
+            require(meta["condition_dropout"] == self.condition_dropout(),
+                    f"Condition-dropout settings differ: checkpoint {meta['condition_dropout']}, model "
+                    f"{self.condition_dropout()}; an exact resume must keep them")
+        current = self.state_dict()
+        require(set(state) == set(current),
+                f"The checkpoint's keys differ from the model's: missing "
+                f"{sorted(set(current) - set(state))[:6]}, unexpected {sorted(set(state) - set(current))[:6]}")
+        for key, tensor in current.items():
+            require(tuple(state[key].shape) == tuple(tensor.shape),
+                    f"{key} has shape {tuple(state[key].shape)}, the model holds {tuple(tensor.shape)}")
+            require(state[key].dtype == tensor.dtype,
+                    f"{key} is {state[key].dtype} and the model holds {tensor.dtype}; loading would "
+                    "cast it silently")
+        # The output projection and the input embedding are one tensor under two keys; copies that
+        # disagree would silently keep whichever loaded last.
+        tied = [key for key in state if key.endswith(("AbHead.weights", "aa_embed_layer.weight"))]
+        if len(tied) == 2:
+            require(bool(torch.equal(state[tied[0]], state[tied[1]])),
+                    "The checkpoint's tied output projection differs from its input embedding")
+        before = {name: parameter.dtype for name, parameter in self.named_parameters()}
+        self.load_state_dict(state, strict=True)
+        require({name: parameter.dtype for name, parameter in self.named_parameters()} == before,
+                "Loading a checkpoint changed a parameter dtype; precision must survive a restore")
+        return {"format": self.FORMAT, "keys": len(state)}
 
     def frozen_reference(self, *, strict=True):
         """An independent, eval-mode, non-trainable copy with its own conditioning.

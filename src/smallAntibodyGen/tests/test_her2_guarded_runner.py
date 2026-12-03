@@ -1713,3 +1713,78 @@ def test_a_stage_whose_every_control_stopped_still_freezes_with_none_eligible(
                    for entry in status["trajectories"].values())
         assert "no matched control endpoint" in status["reason"]
     assert stage3["matched_control_deltas"]["controls_available"] is False
+
+
+# ---------------------------------------------------------------------------
+# FIX-13: both directions of the archival code guard, reproducibly.
+# ---------------------------------------------------------------------------
+
+def _synthetic_archive(directory):
+    """Stand-in bytes for every file the original freeze binds, and the digests it would record."""
+    for position, relative in enumerate(HER2_CODE_FILES):
+        target = directory / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(f"# synthetic archived source {position}\nVALUE = {position}\n".encode())
+    return code_digests(directory, HER2_CODE_FILES)
+
+
+def _tree_bytes(directory):
+    return {relative: (directory / relative).read_bytes() for relative in HER2_CODE_FILES}
+
+
+def test_the_inherited_code_guard_accepts_the_recorded_bytes_and_rejects_one_changed_byte(tmp_path):
+    """Self-contained: needs no archived record, so public CI exercises both directions."""
+    archive = tmp_path / "archive"
+    recorded = _synthetic_archive(archive)
+    identity = {"inherited": {"original_code_digests": dict(recorded)}}
+    pristine = _tree_bytes(archive)
+    assert lineage.verify_inherited_code(archive, identity) == recorded       # the exact bytes pass
+    for victim in (HER2_CODE_FILES[0], HER2_CODE_FILES[-1]):
+        copy = tmp_path / f"mutated-{Path(victim).name}"
+        _synthetic_archive(copy)                                              # a temporary copy of the same bytes
+        path = copy / victim
+        data_bytes = bytearray(path.read_bytes())
+        data_bytes[-3] ^= 0x01                                                # one bit of one byte
+        path.write_bytes(bytes(data_bytes))
+        with pytest.raises(ValueError, match="Original HER2 scientific sources changed") as caught:
+            lineage.verify_inherited_code(copy, identity)
+        assert victim in str(caught.value)                                    # the failure names the file
+    # A missing source and an unrecorded extra entry are rejected too, and nothing recorded was edited.
+    absent = tmp_path / "absent"
+    _synthetic_archive(absent)
+    (absent / HER2_CODE_FILES[1]).unlink()
+    with pytest.raises(ValueError):
+        lineage.verify_inherited_code(absent, identity)
+    with pytest.raises(ValueError, match="changed"):
+        lineage.verify_inherited_code(archive, {"inherited": {"original_code_digests": {**recorded, "extra.py": "0" * 64}}})
+    assert _tree_bytes(archive) == pristine and code_digests(archive, HER2_CODE_FILES) == recorded
+    assert identity["inherited"]["original_code_digests"] == recorded         # the recorded hashes are untouched
+
+
+def test_the_archival_replay_also_rejects_a_mutated_copy_of_the_archived_blobs(tmp_path):
+    """Conditional: replays the REAL archived record when it is present, and says so when it is not."""
+    freeze = ROOT / "outputs/her2_posttrain_20260918/base_selection.json"
+    if not freeze.is_file():                                  # pragma: no cover - the record is git-ignored
+        pytest.skip("CONDITIONAL ARCHIVAL REPLAY NOT RUN: the real freeze is under the git-ignored output "
+                    "root; the synthetic-archive test above covers both directions of the same verifier")
+    document = json.loads(freeze.read_text(encoding="utf-8"))
+    recorded = document["code_digests"]
+    identity = {"inherited": {"original_code_digests": recorded}}
+    revision = document["frozen_at_git_commit"]
+    archived = tmp_path / "archived"
+    for relative in HER2_CODE_FILES:
+        contents = subprocess.check_output(["git", "cat-file", "blob", f"{revision}:{relative}"], cwd=ROOT)
+        (archived / relative).parent.mkdir(parents=True, exist_ok=True)
+        (archived / relative).write_bytes(contents)
+    assert lineage.verify_inherited_code(archived, identity) == recorded
+    mutated = tmp_path / "mutated"
+    for relative in HER2_CODE_FILES:
+        (mutated / relative).parent.mkdir(parents=True, exist_ok=True)
+        (mutated / relative).write_bytes((archived / relative).read_bytes())
+    target = mutated / HER2_CODE_FILES[0]
+    flipped = bytearray(target.read_bytes())
+    flipped[len(flipped) // 2] ^= 0x01
+    target.write_bytes(bytes(flipped))
+    with pytest.raises(ValueError, match="Original HER2 scientific sources changed"):
+        lineage.verify_inherited_code(mutated, identity)
+    assert identity["inherited"]["original_code_digests"] == recorded

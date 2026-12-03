@@ -84,6 +84,18 @@ DESIGN_METHODS = ("ablang_all", "ablang_one", "blosum", "esm_one", "protein_mpnn
 WORKBOOK_HEADER_ROW = 16
 WORKBOOK_COLUMNS = {"kd_molar": "E", "name": "N", "heavy": "P", "light": "W", "design_label": "AD"}
 OUTCOME_COLUMNS = frozenset({"E"})
+#: The unit each workbook column is declared in. ``kd_molar`` is a dissociation constant in MOLAR
+#: (the header says so), which is what lets a downstream threshold fit convert it to pKD =
+#: -log10(KD / M) instead of guessing a unit from magnitude. A column absent from this table has
+#: no declared unit and is refused by :func:`workbook_column_unit` rather than assumed.
+WORKBOOK_UNITS = {"kd_molar": "M"}
+
+
+def workbook_column_unit(name):
+    """The declared unit of a workbook column, or a refusal when the schema declares none."""
+    require(name in WORKBOOK_UNITS,
+            f"Workbook column {name!r} declares no unit; refusing to infer one from its values")
+    return WORKBOOK_UNITS[name]
 
 OUTCOME_QUANTITATIVE = "quantitative"
 OUTCOME_NON_BINDING = "non_binding"

@@ -43,6 +43,7 @@ Six properties are enforced here rather than left to convention:
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -178,6 +179,33 @@ LOCK_MISSING = "missing"
 LOCK_HELD = "held"
 LOCK_RELEASED = "released"
 LOCK_INACCESSIBLE = "inaccessible"
+LOCK_UNSUPPORTED = "unsupported"
+
+#: What a failed NON-BLOCKING lock attempt means, by errno. Only contention proves another process
+#: holds the lock. ``flock`` reports it as EWOULDBLOCK (EAGAIN); the Windows CRT ``_locking`` reports a
+#: locked region as EACCES (and EDEADLOCK from its blocking variants).
+_CONTENTION_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK})
+_WINDOWS_CONTENTION_ERRNOS = frozenset({getattr(errno, "EDEADLOCK", errno.EDEADLK), errno.EDEADLK})
+#: The filesystem or platform cannot do this operation at all (no lock manager, no ``flock``, a FUSE or
+#: network mount that refuses it). That says nothing about whether anyone holds the lock.
+_UNSUPPORTED_ERRNOS = frozenset(code for code in (getattr(errno, name, None) for name in (
+    "ENOLCK", "ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EINVAL", "ENOTTY")) if code is not None)
+
+
+def classify_lock_error(error, *, windows=None):
+    """What a failed non-blocking lock attempt establishes: ``held``, ``unsupported`` or ``inaccessible``.
+
+    Only ``held`` is evidence that a live process owns the lock. ``unsupported`` (the operation does
+    not exist here) and ``inaccessible`` (anything else: an I/O error, a bad descriptor, a stale
+    handle) are both UNKNOWN, and an unknown liveness is never reported as alive or as gone.
+    """
+    windows = (os.name == "nt") if windows is None else windows
+    code = getattr(error, "errno", None)
+    if isinstance(error, ImportError) or code in _UNSUPPORTED_ERRNOS:
+        return LOCK_UNSUPPORTED
+    if code in _CONTENTION_ERRNOS or (windows and code in _WINDOWS_CONTENTION_ERRNOS):
+        return LOCK_HELD
+    return LOCK_INACCESSIBLE
 
 
 def lock_state(path):
@@ -215,14 +243,15 @@ def lock_state(path):
                           "reported as 'the owner is gone'."))
     try:
         _take_lock(handle)
-    except OSError as error:
-        import errno
+    except (OSError, ImportError) as error:
         handle.close()
-        if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-            return dict(block, state=LOCK_INACCESSIBLE, reason=f"{type(error).__name__}: {error}",
-                        note="the filesystem could not establish whether another process holds the lock")
-        return dict(block, state=LOCK_HELD, reason=f"{type(error).__name__}: {error}",
-                    note="a live process holds the exclusive write lock")
+        state = classify_lock_error(error)
+        notes = {LOCK_HELD: "a live process holds the exclusive write lock",
+                 LOCK_UNSUPPORTED: ("this filesystem or platform does not support the lock operation, "
+                                    "so whether anyone holds the lock is UNKNOWN. That is not evidence "
+                                    "of a live worker, and not evidence the owner is gone"),
+                 LOCK_INACCESSIBLE: "the filesystem could not establish whether another process holds the lock"}
+        return dict(block, state=state, reason=f"{type(error).__name__}: {error}", note=notes[state])
     try:
         _drop_lock(handle)
     finally:
@@ -1241,8 +1270,10 @@ def campaign_state(run_root, queue, *, lock_path=None):
     run_root = Path(run_root)
     observation = None if lock_path is None else lock_state(lock_path)
     state = None if observation is None else observation["state"]
-    live = None if state is None else state == LOCK_HELD
     known = state in (LOCK_MISSING, LOCK_RELEASED, LOCK_HELD)
+    # ``None`` is "unknown", not "no": a lock that was not asked about, could not be opened, or sits on a
+    # filesystem that cannot lock (``unsupported``) establishes neither a live writer nor a dead one.
+    live = (state == LOCK_HELD) if known else None
     rows, counts = [], {}
     for entry in queue:
         directory = run_root / "trajectories" / entry["trajectory"]

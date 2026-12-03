@@ -189,7 +189,7 @@ def test_native_import_preserves_external_ablang_and_rolls_back_failed_private_i
 def test_all_mask_embedding_matches_the_zero_residue_embedding_and_backpropagates():
     from test_dplm_policy import tiny_config
     bare = dp.NativeDPLM.random_init(tiny_config(), seed=13, std=.2)
-    wrapper = dp.ConditionedDPLM(bare)
+    wrapper = dp.ConditionedDPLM(bare, token_layout="legacy_double_eos")
     tokens = torch.tensor([[dp.DPLM_MASK_ID, dp.DPLM_MASK_ID, dp.DPLM_PAD_ID]])
     # A forward with two zero residue embeddings is the identity case before the encoder.
     reference = copy.deepcopy(bare.model)
@@ -290,3 +290,223 @@ def test_decoding_distinguishes_proposal_noise_from_clean_model_confidence(
     assert result.native_tokens.item() == expected_token
     assert observed == pytest.approx([expected_probability])
     assert result.document()["remasking_confidence"] == confidence
+
+
+# ---------------------------------------------------------------------------
+# FIX-02: the observation heads' per-assay scale table is indexed by assay position.
+# ---------------------------------------------------------------------------
+
+from smallAntibodyGen.models.her2_routes_heads import ObservationHeads  # noqa: E402
+
+
+def _heads(assays, *, scales=None):
+    head = ObservationHeads(3, assays=assays, width=4)
+    if scales is not None:
+        with torch.no_grad():
+            head.log_scale.copy_(torch.tensor(scales))
+    return head
+
+
+def test_observation_head_checkpoint_binds_each_scale_to_its_assay_and_refuses_before_copying():
+    source = _heads(("a", "b"), scales=[0.5, -0.75])
+    state, meta = source.checkpoint_state()
+    assert meta["assays"] == ["a", "b"] and meta["format"] == ObservationHeads.FORMAT
+    receiver = _heads(("a", "b"))
+    receiver.load_checkpoint_state(state, meta)
+    assert receiver.log_scale.tolist() == [0.5, -0.75]
+    assert torch.equal(receiver.assay_scale(torch.tensor([0, 1])), source.assay_scale(torch.tensor([0, 1])))
+    # Same number of assays, shifted or renamed or reordered: the tables are identically shaped and
+    # would be applied to the wrong studies. Each is refused with the receiver untouched.
+    for names in [("a", "c"), ("b", "a"), ("b", "c")]:
+        wrong = _heads(names, scales=[9.0, 9.0])
+        before = {k: v.clone() for k, v in wrong.state_dict().items()}
+        with pytest.raises(ValueError, match="noise scale would be applied to the wrong studies"):
+            wrong.load_checkpoint_state(state, meta)
+        assert all(torch.equal(v, before[k]) for k, v in wrong.state_dict().items())
+    with pytest.raises(ValueError, match="format"):
+        receiver.load_checkpoint_state(state, {**meta, "format": "observation-heads/0"})
+    with pytest.raises(ValueError, match="ordinal classes"):
+        receiver.load_checkpoint_state(state, {**meta, "ordinal_classes": 5})
+    broken = dict(state)
+    broken.pop("log_scale")
+    with pytest.raises(ValueError, match="keys differ"):
+        receiver.load_checkpoint_state(broken, meta)
+
+
+# ---------------------------------------------------------------------------
+# FIX-02 (remaining): the AbLang2 conditioned route and the observation heads carry and check the
+# same ordered vocabularies, and a refused load leaves the receiver untouched.
+# ---------------------------------------------------------------------------
+
+from smallAntibodyGen.experiments.her2_routes_conditions import Condition  # noqa: E402
+
+
+def _ablang(spec, *, randomise=False, seed=0):
+    model = ab.ConditionedAbLang2(ab.NativeAbLang2(_TokenIdentity(), {"hidden_embed_size": 1}, {}), spec)
+    if randomise:
+        generator = torch.Generator().manual_seed(seed)
+        with torch.no_grad():
+            for table in (model.condition_family, model.condition_bin, model.condition_assay):
+                table.weight.copy_(torch.randn(table.weight.shape, generator=generator) + 5.0)
+    return model
+
+
+def _ablang_request(model, request):
+    indices = torch.tensor([model.condition_spec.encode(request)])
+    return model.condition_vector(indices).detach().clone()
+
+
+def _snapshot(model):
+    return {key: value.detach().clone() for key, value in model.state_dict().items()}
+
+
+def _assert_untouched(model, before):
+    for key, value in model.state_dict().items():
+        assert torch.equal(value, before[key]), f"{key} changed during a refused load"
+
+
+_AB_A = Condition(family="affinity", bin="high", assay="a1")
+_AB_B = Condition(family="affinity", bin="high", assay="a2")
+
+
+def test_the_ablang_route_reproduces_both_named_requests_in_an_independent_receiver():
+    source = _ablang(ConditionSpec(assays=("a1", "a2")), randomise=True)
+    a, b = _ablang_request(source, _AB_A), _ablang_request(source, _AB_B)
+    assert a.abs().max() > 0 and not torch.equal(a, b)
+    state, meta = source.checkpoint_state()
+    assert meta["format"] == ab.ConditionedAbLang2.FORMAT
+    assert meta["condition_vocabulary"]["assays"] == ["a1", "a2", "null"]
+    # Same actual mapping from a different input order must still load.
+    receiver = _ablang(ConditionSpec(assays=("a2", "a1")))
+    assert torch.equal(_ablang_request(receiver, _AB_A), torch.zeros_like(a))
+    receiver.load_checkpoint_state(state, meta)
+    assert torch.equal(_ablang_request(receiver, _AB_A), a)
+    assert torch.equal(_ablang_request(receiver, _AB_B), b)
+    tokens = torch.tensor([[2, 4, ab.ABLANG_PAD_ID]])
+    indices = torch.tensor([source.condition_spec.encode(_AB_A)])
+    assert torch.equal(source(tokens, condition_indices=indices),
+                       receiver(tokens, condition_indices=indices))
+
+
+@pytest.mark.parametrize("receiver_spec", [
+    pytest.param(ConditionSpec(assays=("a1", "zz")), id="same-size-substitution"),
+    pytest.param(ConditionSpec(assays=("a2", "a3")), id="assay-shifted-to-another-row"),
+    pytest.param(ConditionSpec(assays=("a1", "a2"), families=("affinity", "display", "enrichment")),
+                 id="changed-family-order"),
+])
+def test_the_ablang_route_refuses_a_vocabulary_that_would_remap_a_request(receiver_spec):
+    source = _ablang(ConditionSpec(assays=("a1", "a2")), randomise=True)
+    state, meta = source.checkpoint_state()
+    receiver = _ablang(receiver_spec)
+    before = _snapshot(receiver)
+    with pytest.raises(ValueError, match="Condition vocabulary mismatch"):
+        receiver.load_checkpoint_state(state, meta)
+    _assert_untouched(receiver, before)
+
+
+def test_the_ablang_route_refuses_a_checkpoint_that_says_it_is_unconditioned():
+    source = _ablang(ConditionSpec(assays=("a1", "a2")), randomise=True)
+    state, meta = source.checkpoint_state()
+    bare = {**meta, "condition_vocabulary": {"conditioned": False, "families": [], "bins": [],
+                                             "assays": []}}
+    receiver = _ablang(ConditionSpec(assays=("a1", "a2")))
+    before = _snapshot(receiver)
+    with pytest.raises(ValueError, match="unconditioned model and this one is conditioned"):
+        receiver.load_checkpoint_state(state, bare)
+    _assert_untouched(receiver, before)
+
+
+@pytest.mark.parametrize("field", ["base_identity", "condition_vocabulary", "condition_dropout"])
+def test_the_ablang_route_names_missing_metadata_and_changes_nothing(field):
+    source = _ablang(ConditionSpec(assays=("a1", "a2")), randomise=True)
+    state, meta = source.checkpoint_state()
+    receiver = _ablang(ConditionSpec(assays=("a1", "a2")))
+    before = _snapshot(receiver)
+    with pytest.raises(ValueError, match=f"missing required field.*{field}"):
+        receiver.load_checkpoint_state(state, {k: v for k, v in meta.items() if k != field})
+    _assert_untouched(receiver, before)
+
+
+@pytest.mark.parametrize("meta", [None, {}, {"format": "dplm-full/2"}])
+def test_the_ablang_route_refuses_metadata_that_is_not_its_format(meta):
+    source = _ablang(ConditionSpec(assays=("a1", "a2")))
+    state, _ = source.checkpoint_state()
+    with pytest.raises(ValueError, match="checkpoint format"):
+        _ablang(ConditionSpec(assays=("a1", "a2"))).load_checkpoint_state(state, meta)
+
+
+def test_the_ablang_route_binds_the_dropout_rates_to_an_exact_resume_only():
+    trained = ConditionSpec(assays=("a1", "a2"), bin_dropout=0.1, assay_dropout=0.25)
+    source = _ablang(trained, randomise=True)
+    state, meta = source.checkpoint_state()
+    changed = ConditionSpec(assays=("a1", "a2"), bin_dropout=0.0, assay_dropout=0.0)
+    with pytest.raises(ValueError, match="Condition-dropout settings differ"):
+        _ablang(changed).load_checkpoint_state(state, meta)
+    receiver = _ablang(changed)
+    receiver.load_checkpoint_state(state, meta, for_inference=True)
+    assert torch.equal(_ablang_request(receiver, _AB_A), _ablang_request(source, _AB_A))
+
+
+def test_the_ablang_route_refuses_a_different_release_a_wrong_shape_and_a_silent_cast():
+    spec = ConditionSpec(assays=("a1", "a2"))
+    source = _ablang(spec, randomise=True)
+    state, meta = source.checkpoint_state()
+    for damaged, phrase in (({**meta, "base_identity": {**meta["base_identity"], "weights_sha256": "x"}},
+                             "was built over"),):
+        receiver = _ablang(spec)
+        before = _snapshot(receiver)
+        with pytest.raises(ValueError, match=phrase):
+            receiver.load_checkpoint_state(state, damaged)
+        _assert_untouched(receiver, before)
+    wrong_shape = {**state, "condition_assay.weight": torch.zeros(5, 1)}
+    cast = {**state, "condition_assay.weight": state["condition_assay.weight"].double()}
+    for bad, phrase in ((wrong_shape, "has shape"), (cast, "cast it silently"),
+                        ({k: v for k, v in state.items() if k != "pointer.weight"}, "keys differ")):
+        receiver = _ablang(spec)
+        before = _snapshot(receiver)
+        with pytest.raises(ValueError, match=phrase):
+            receiver.load_checkpoint_state(bad, meta)
+        _assert_untouched(receiver, before)
+
+
+def test_observation_heads_name_missing_metadata_and_refuse_non_tensor_state():
+    head = ObservationHeads(3, assays=("a", "b"), width=4)
+    state, meta = head.checkpoint_state()
+    for field in ("assays", "ordinal_classes"):
+        receiver = ObservationHeads(3, assays=("a", "b"), width=4)
+        before = {k: v.clone() for k, v in receiver.state_dict().items()}
+        with pytest.raises(ValueError, match=f"metadata is missing.*{field}"):
+            receiver.load_checkpoint_state(state, {k: v for k, v in meta.items() if k != field})
+        assert all(torch.equal(v, before[k]) for k, v in receiver.state_dict().items())
+    with pytest.raises(ValueError, match="flat mapping of tensors"):
+        ObservationHeads(3, assays=("a", "b"), width=4).load_checkpoint_state(
+            {k: v.tolist() for k, v in state.items()}, meta)
+
+
+@pytest.mark.parametrize("assays_field", ["ab", None, 5, ("a", "b", "c"), ["a"], ["b", "a"], [1, 2]])
+def test_observation_head_assays_must_be_a_sequence_equal_to_the_receivers(assays_field):
+    state, meta = ObservationHeads(3, assays=("a", "b"), width=4).checkpoint_state()
+    receiver = ObservationHeads(3, assays=("a", "b"), width=4)
+    before = {k: v.clone() for k, v in receiver.state_dict().items()}
+    with pytest.raises(ValueError, match="not this head's"):
+        receiver.load_checkpoint_state(state, {**meta, "assays": assays_field})
+    assert all(torch.equal(v, before[k]) for k, v in receiver.state_dict().items())
+    # The controls: the list and the tuple spelling of the same order both load.
+    ObservationHeads(3, assays=("a", "b"), width=4).load_checkpoint_state(state, {**meta, "assays": ["a", "b"]})
+    ObservationHeads(3, assays=("a", "b"), width=4).load_checkpoint_state(state, {**meta, "assays": ("a", "b")})
+
+
+def test_observation_head_ordinal_class_count_is_bound_and_a_lossy_cast_is_refused():
+    state, meta = ObservationHeads(3, assays=("a", "b"), width=4).checkpoint_state()
+    receiver = ObservationHeads(3, assays=("a", "b"), width=4)
+    before = {k: v.clone() for k, v in receiver.state_dict().items()}
+    with pytest.raises(ValueError, match="ordinal classes"):
+        receiver.load_checkpoint_state(state, {**meta, "ordinal_classes": 5})
+    key = next(k for k, v in state.items() if v.is_floating_point())
+    with pytest.raises(ValueError, match="silently round it"):
+        receiver.load_checkpoint_state({**state, key: state[key].double()}, meta)
+    assert all(torch.equal(v, before[k]) for k, v in receiver.state_dict().items())
+    # A narrower file loads into a wider head without loss, and the dtype of the head survives.
+    wide = ObservationHeads(3, assays=("a", "b"), width=4).double()
+    wide.load_checkpoint_state({k: (v.half() if v.is_floating_point() else v) for k, v in state.items()}, meta)
+    assert all(p.dtype == torch.float64 for p in wide.parameters())

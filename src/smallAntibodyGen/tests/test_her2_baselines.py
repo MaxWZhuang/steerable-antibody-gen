@@ -109,3 +109,105 @@ def test_cnn_validation_selects_saved_state_without_training_on_validation_label
         -np.log(probabilities[:, 0]).mean(), abs=2e-6)
     high_probability = baselines.cnn_probabilities(high_model, index[:1])[0, 2]
     assert high_probability > probabilities[0, 2] > 1 / 3
+
+
+# ---------------------------------------------------------------------------
+# FIX-12: the fixed-ridge comparator is described accurately; a calibration-selected ridge is a new protocol.
+# ---------------------------------------------------------------------------
+
+import inspect as _inspect
+import json
+from pathlib import Path as _Path
+
+import numpy as _np
+
+_REPO = _Path(__file__).resolve().parents[3]
+
+from smallAntibodyGen.experiments import her2_baselines as _baselines
+
+_HISTORICAL_RECORD_KEYS = {"parameters", "ridge", "max_iterations", "objective_evaluations", "train_cross_entropy",
+                           "first_objective", "final_objective"}
+
+
+def _synthetic(rows, *, seed, signal=1.5):
+    """Cores whose position-0 residue drives the class (0 low, 1 mid, 2 high), with label noise."""
+    rng = _np.random.default_rng(seed)
+    index = rng.integers(0, 20, size=(rows, 10)).astype(_np.int8)
+    drive = index[:, 0] / 19.0 + 0.0 * index[:, 1]
+    targets = _np.digitize(drive + rng.normal(0, 1 / signal, rows) * 0.3, [0.34, 0.67])
+    return index, targets.astype(_np.int64)
+
+
+def test_the_classic_fixed_ridge_fit_keeps_its_exact_record_and_says_it_selected_nothing():
+    index, targets = _synthetic(120, seed=1)
+    model, record = _baselines.fit_additive_linear(index, targets, ridge=1e-4)
+    assert set(record) == _HISTORICAL_RECORD_KEYS and record["ridge"] == 1e-4        # the existing identity, unchanged
+    again, again_record = _baselines.fit_additive_linear(index, targets, ridge=1e-4)
+    assert _np.array_equal(model.weight.numpy(), again.weight.numpy()) and record == again_record   # deterministic
+    protocol = _baselines.additive_fixed_protocol(record["ridge"])
+    assert protocol["protocol"] == "additive-linear/fixed-ridge/1" == _baselines.ADDITIVE_FIXED_PROTOCOL
+    assert protocol["ridge"] == 1e-4 and protocol["ridge_selected"] is False
+    assert "never was" in protocol["note"] and protocol["ridge_selection"].startswith("none")
+    config = json.loads((_REPO / "configs/experiments/her2_next_flight.json").read_text(encoding="utf-8"))
+    assert config["comparators"]["additive_ridge"] == 1e-4                           # the historical comparator's coefficient
+
+
+def test_a_calibration_selected_ridge_is_a_separate_protocol_that_freezes_what_decides_it():
+    fit_index, fit_targets = _synthetic(60, seed=2)
+    cal_index, cal_targets = _synthetic(200, seed=3)
+    grid = (1e-4, 1e-2, 1.0, 100.0)
+    model, record = _baselines.fit_additive_calibrated(
+        fit_index, fit_targets, calibration_index=cal_index, calibration_targets=cal_targets, grid=grid,
+        scoring_budget=len(grid))
+    scores = [item["calibration_average_precision"] for item in record["candidates"]]
+    assert record["protocol"] == "additive-linear/calibration-selected-ridge/1" != _baselines.ADDITIVE_FIXED_PROTOCOL
+    assert len(set(scores)) > 1, "the synthetic calibration set must make the candidates differ"
+    # The selected coefficient is the best candidate on the calibration rows, and every candidate is persisted.
+    best = max(scores)
+    assert record["selected_ridge"] == max(item["ridge"] for item in record["candidates"]
+                                           if item["calibration_average_precision"] == best)
+    assert [item["ridge"] for item in record["candidates"]] == list(grid) and record["grid"] == list(grid)
+    assert record["selection_metric"].startswith("average_precision of the high class")
+    assert record["scorings_performed"] == 4 <= record["scoring_budget"]
+    assert record["fit_rows"] == 60 and record["calibration_rows"] == 200
+    assert record["fit_rows_sha256"] != record["calibration_rows_sha256"] and len(record["fit_rows_sha256"]) == 64
+    assert record["evaluation_outcomes_opened"] == 0 and record["ridge_selected"] is True
+    json.dumps(record, allow_nan=False)                                               # persistable as it stands
+    # The model returned IS the classic fit at the selected coefficient.
+    classic, _ = _baselines.fit_additive_linear(fit_index, fit_targets, ridge=record["selected_ridge"])
+    assert _np.array_equal(model.weight.numpy(), classic.weight.numpy())
+    # A one-point grid at the historical coefficient reproduces the classic result, under the NEW protocol identity.
+    single, single_record = _baselines.fit_additive_calibrated(
+        fit_index, fit_targets, calibration_index=cal_index, calibration_targets=cal_targets, grid=(1e-4,), scoring_budget=1)
+    legacy, _ = _baselines.fit_additive_linear(fit_index, fit_targets, ridge=1e-4)
+    assert _np.array_equal(single.weight.numpy(), legacy.weight.numpy()) and single_record["protocol"] != "additive-linear/fixed-ridge/1"
+
+
+def test_the_tie_rule_budget_overlap_and_grid_are_enforced_and_no_evaluation_data_can_be_passed():
+    fit_index, fit_targets = _synthetic(50, seed=4)
+    cal_index, _ = _synthetic(40, seed=5)
+    no_high = _np.zeros(40, dtype=_np.int64)              # no positives: every candidate scores exactly the same
+    grid = (1e-3, 1e-1, 10.0)
+    _, tied = _baselines.fit_additive_calibrated(fit_index, fit_targets, calibration_index=cal_index,
+                                                 calibration_targets=no_high, grid=grid, scoring_budget=3)
+    assert len({item["calibration_average_precision"] for item in tied["candidates"]}) == 1
+    assert tied["selected_ridge"] == 10.0 and "larger ridge" in tied["tie_rule"]       # exact tie -> more regularized
+    kwargs = dict(calibration_index=cal_index, calibration_targets=no_high)
+    for bad in [(), (0.1, 0.1), (0.1, 0.01), (-1.0, 1.0), (0.0, 1.0), (float("nan"), 1.0)]:
+        with pytest.raises(ValueError, match="grid"):
+            _baselines.fit_additive_calibrated(fit_index, fit_targets, grid=bad, scoring_budget=5, **kwargs)
+    for budget in (2, True, 3.0, None):
+        with pytest.raises(ValueError, match="scoring budget"):
+            _baselines.fit_additive_calibrated(fit_index, fit_targets, grid=grid, scoring_budget=budget, **kwargs)
+    with pytest.raises(ValueError, match="also fit rows"):
+        _baselines.fit_additive_calibrated(fit_index, fit_targets, calibration_index=fit_index[:10],
+                                           calibration_targets=fit_targets[:10], grid=grid, scoring_budget=3)
+    with pytest.raises(ValueError, match="One calibration target"):
+        _baselines.fit_additive_calibrated(fit_index, fit_targets, calibration_index=cal_index,
+                                           calibration_targets=no_high[:5], grid=grid, scoring_budget=3)
+    # The selection can only read what it is handed: there is no parameter through which an evaluation
+    # outcome could arrive, and nothing here reads one.
+    parameters = set(_inspect.signature(_baselines.fit_additive_calibrated).parameters)
+    assert parameters == {"index", "targets", "calibration_index", "calibration_targets", "grid", "scoring_budget",
+                          "max_iterations"}
+    assert not [name for name in parameters if "evaluation" in name or "reserved" in name or "test" in name]

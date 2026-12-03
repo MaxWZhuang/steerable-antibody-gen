@@ -29,11 +29,15 @@ Where this differs from upstream, on purpose, and where it is unverified
   ``<mask>``, ``X``, pad, cls and eos from the logits, so ``B U Z O . -``, ``<unk>`` and
   ``<null_1>`` remain samplable. Here every other id is set to ``-inf`` before sampling.
 * **Chain delimiters are specials.** The pipeline's paired layout ``<VH>|<VL>`` is
-  translated at ONE boundary to ``<cls> VH <eos> <eos> <cls> VL <eos>``
-  (heavy-only: ``<cls> VH <eos> <eos>``). There is no upstream precedent for a paired
+  translated at ONE boundary (the PUBLIC methods) to ``<cls> VH <eos> <eos> <cls> VL <eos>``
+  (heavy-only: ``<cls> VH <eos> <eos>``): the ``legacy_double_eos`` layout, and the one every checkpoint
+  trained through those methods was trained on. The Track A layout, ``single_eos``
+  (``<cls> VH <eos> <cls> VL <eos>``), is a separate, REQUIRED ``token_layout`` (see ``TOKEN_LAYOUTS``): the
+  native-id builders, the model, its checkpoints, the policy identity and the parity record all state which
+  one they mean, and nothing converts silently between them. There is no upstream precedent for a paired
   antibody layout; the choice is declared, and it has one property that matters: upstream's
   ``get_non_special_symbol_mask`` excludes pad, cls and eos from corruption, so a chain
-  delimiter can neither be corrupted nor generated. Positions are 1:1 with the pipeline's.
+  delimiter can neither be corrupted nor generated. Legacy positions are 1:1 with the pipeline's.
 * **Nothing here has been compared with the pretrained weights.** A tiny random model is
   cross-checked against the installed ``transformers`` ESM implementation in the tests;
   a numerical equivalence claim for the pretrained checkpoints needs the real files.
@@ -56,12 +60,16 @@ dtypes; :meth:`ConditionedDPLM.load_checkpoint_state` asserts they are unchanged
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import math
+import numbers
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.utils.checkpoint
 from torch import nn
@@ -82,6 +90,10 @@ from ..experiments.her2_routes_serial import (
     canonical_index,
 )
 from ..experiments.her2_runtime import require
+from ..experiments.her2_routes_conditions import (  # noqa: E402
+    unconditioned_vocabulary,
+    vocabulary_difference as _vocabulary_difference,
+)
 
 # ---------------------------------------------------------------------------
 # vocabulary and the public <-> native boundary
@@ -160,34 +172,60 @@ def ablang_to_dplm(tokens, *, table=None):
     return native
 
 
-def dplm_token_ids(construct, *, masked_sites=()):
-    """Native ids for one construct, built directly from the DPLM table.
+#: How a construct is laid out in native ids. ONE definition: tokens and positions below are derived together, so they cannot
+#: disagree, and every consumer states which layout it means (there is no default to flip silently).
+#:
+#: * ``single_eos`` -- the Track A layout: one ``<eos>`` closes each chain. Paired ``<cls> VH <eos> <cls> VL <eos>``
+#:   (``len(H) + len(L) + 4``), heavy-only ``<cls> VH <eos>`` (``len(H) + 2``).
+#: * ``legacy_double_eos`` -- what the PUBLIC AbLang-id boundary (:func:`ablang_to_dplm`) produces, because ``>`` and ``|`` both
+#:   become ``<eos>``: paired ``<cls> VH <eos> <eos> <cls> VL <eos>`` (``+ 5``), heavy-only ``<cls> VH <eos> <eos>`` (``+ 3``).
+#:   The training objective (``diffusion_loss``) enforces this row structure; the other public methods score or embed rows and
+#:   accept any row, so the recorded ``token_layout`` is a DECLARATION about the public boundary and that objective, not a proof
+#:   about every row a caller could back-propagate through.
+TOKEN_LAYOUTS = ("single_eos", "legacy_double_eos")
+LEGACY_TOKEN_LAYOUT = "legacy_double_eos"
+_EXTRA_EOS = {"single_eos": 0, "legacy_double_eos": 1}      # ``<eos>`` tokens beyond the one that closes the heavy block
 
-    Independent of :func:`ablang_to_dplm` on purpose: a test asserts the two agree token
-    for token, which is what makes the boundary conversion a checked claim.
-    """
+
+def require_token_layout(token_layout):
+    """``token_layout`` if it is one of :data:`TOKEN_LAYOUTS`, else a ``ValueError`` (nothing is guessed or defaulted)."""
+    require(isinstance(token_layout, str) and token_layout in _EXTRA_EOS,
+            f"token_layout must be one of {TOKEN_LAYOUTS}, got {token_layout!r}")
+    return token_layout
+
+
+def _native_layout(construct, token_layout, masked_sites=()):
+    """``(tokens, {site: position})`` for one construct: the single statement of every layout."""
+    extra = _EXTRA_EOS[require_token_layout(token_layout)]
     masked = set(masked_sites)
-    heavy = [DPLM_MASK_ID if (HEAVY, i) in masked else DPLM_RESIDUE_IDS[r]
-             for i, r in enumerate(construct.heavy)]
-    light = [DPLM_MASK_ID if (LIGHT, j) in masked else DPLM_RESIDUE_IDS[r]
-             for j, r in enumerate(construct.light)]
-    tokens = [DPLM_CLS_ID, *heavy, DPLM_EOS_ID, DPLM_EOS_ID]
+
+    def residues(chain, sequence):
+        return [DPLM_MASK_ID if (chain, i) in masked else DPLM_RESIDUE_IDS[r] for i, r in enumerate(sequence)]
+
+    heavy = residues(HEAVY, construct.heavy)
+    tokens = [DPLM_CLS_ID, *heavy, *([DPLM_EOS_ID] * (1 + extra))]
+    positions = {(HEAVY, i): 1 + i for i in range(len(heavy))}
     if not construct.is_heavy_only:
-        tokens += [DPLM_CLS_ID, *light, DPLM_EOS_ID]
-    return tuple(tokens)
+        first_light = len(tokens) + 1                                     # after the light block's own <cls>
+        positions.update({(LIGHT, j): first_light + j for j in range(len(construct.light))})
+        tokens += [DPLM_CLS_ID, *residues(LIGHT, construct.light), DPLM_EOS_ID]
+    return tuple(tokens), positions
 
 
-def dplm_positions(construct):
-    """``{site: position}`` in the native layout. Equals ``ablang_positions`` by construction.
+def dplm_token_ids(construct, *, token_layout, masked_sites=()):
+    """Native ids for one construct, built directly from the DPLM table in the stated ``token_layout``.
 
-    ``<cls> VH <eos> <eos> <cls> VL <eos>``: heavy residue ``i`` at ``1 + i`` and light
-    residue ``j`` at ``len(H) + 4 + j``; heavy-only records have no light block.
+    Independent of :func:`ablang_to_dplm` on purpose: a test asserts the two agree token for token under
+    ``legacy_double_eos``, which is what makes the boundary conversion a checked claim.
     """
-    if construct.is_heavy_only:
-        return {site: 1 + site[1] for site in construct.sites}
-    light_offset = len(construct.heavy) + 4
-    return {site: (1 if site[0] == HEAVY else light_offset) + site[1]
-            for site in construct.sites}
+    return _native_layout(construct, token_layout, masked_sites)[0]
+
+
+def dplm_positions(construct, *, token_layout):
+    """``{site: position}`` in the stated layout. Under ``legacy_double_eos`` this equals ``ablang_positions`` (the light block
+    starts at ``len(H) + 4``); under ``single_eos`` it starts at ``len(H) + 3``. Heavy-only records have no light block."""
+    positions = _native_layout(construct, token_layout)[1]
+    return {site: positions[site] for site in construct.sites}      # ``Construct`` has already refused a site outside its chains
 
 
 @dataclass(frozen=True)
@@ -196,23 +234,49 @@ class NativeSerialization:
     query_slots: tuple
     targets: tuple
     order: tuple
+    token_layout: str
 
 
-def dplm_serialization(construct, *, masked_sites=None, order=None):
-    """Native tokens plus query slots. Every queried slot must hold ``<mask>``."""
+def _positive_int(value):
+    """``value`` as a Python int, or ``None`` when it is not a positive integer (a bool is not one, nor is a NumPy time delta)."""
+    if isinstance(value, (bool, np.timedelta64)) or not isinstance(value, numbers.Integral):    # NumPy integers register as Integral
+        return None
+    return int(value) if int(value) > 0 else None
+
+
+def dplm_serialization(construct, *, token_layout, masked_sites=None, order=None, max_positions=None):
+    """Native tokens plus query slots. Every queried slot must hold ``<mask>``.
+
+    Validated in the order :func:`her2_routes_serial.ablang_serialization` validates: a nonempty query
+    order of unique sites, every masked site inside the construct's edit map (an immutable residue is
+    never masked), every queried site masked. ``max_positions`` is the encoder's supported length: the
+    FULL serialised input, special tokens included, must fit it. Equality succeeds and one position
+    over raises, and nothing is truncated. Every failure is raised before a view exists. ``token_layout`` is required: it
+    decides every length and position, so a caller must say which layout it means.
+    """
+    if max_positions is not None:
+        budget = _positive_int(max_positions)
+        require(budget is not None, f"max_positions must be a positive integer, got {max_positions!r}")
     order = tuple(order) if order is not None else tuple(construct.sites)
     masked = tuple(masked_sites) if masked_sites is not None else tuple(construct.sites)
+    require(order, "A native view needs at least one queried site; a construct with no edit sites is "
+                   "measurement-only and has no generation view")
+    require(len(set(order)) == len(order), "The query order repeats an edit site")
+    require(set(masked) <= set(construct.sites), "Mask requested outside the declared edit map")
     require(set(order) <= set(masked),
             "Every queried site must be masked in the input; an unmasked query reads its answer")
-    tokens = dplm_token_ids(construct, masked_sites=masked)
-    positions = dplm_positions(construct)
+    tokens = dplm_token_ids(construct, token_layout=token_layout, masked_sites=masked)
+    if max_positions is not None:
+        require(len(tokens) <= budget,
+                f"The serialised construct needs {len(tokens)} positions, budget {budget}")
+    positions = dplm_positions(construct, token_layout=token_layout)
     for site in order:
         require(tokens[positions[site]] == DPLM_MASK_ID,
                 f"Site {site} maps to position {positions[site]}, which does not hold <mask>")
     return NativeSerialization(
         tokens=tokens, query_slots=tuple(positions[site] for site in order),
         targets=tuple(canonical_index(construct.residue_at(site)) for site in order),
-        order=order)
+        order=order, token_layout=token_layout)
 
 
 # ---------------------------------------------------------------------------
@@ -968,6 +1032,8 @@ class DiffusionSettings:
     decoding_strategy: str = "reparam-uncond-deterministic-linear"
 
     def __post_init__(self):
+        object.__setattr__(self, "num_timesteps", int(self.num_timesteps))       # one value, one spelling: the identity hashes these
+        object.__setattr__(self, "decode_steps", int(self.decode_steps))
         require(int(self.num_timesteps) >= 1, "num_timesteps must be positive")
         require(self.weighting in _WEIGHTINGS, f"weighting must be one of {_WEIGHTINGS}")
         require(int(self.decode_steps) >= 1, "decode_steps must be positive")
@@ -1033,15 +1099,68 @@ def topk_masking(scores, cutoff_len, *, stochastic=False, temperature=1.0, gener
     return adjusted < cutoff
 
 
+#: How the sites to re-mask are chosen. ``upstream_threshold`` is the reference: strictly below the
+#: k-th smallest score, so a tie at the cutoff re-masks FEWER than k sites (none, when all are tied).
+#: ``exact_count_stable_rank_v1`` re-masks exactly the scheduled number, ties broken toward the lower
+#: position, and exists because ``<=`` is not the fix: it re-masks every tied site at every step.
+SELECTION_UPSTREAM = "upstream_threshold"
+SELECTION_EXACT = "exact_count_stable_rank_v1"
+TIE_RULE = {SELECTION_UPSTREAM: "strictly-below-cutoff: tied sites at the cutoff are never selected",
+            SELECTION_EXACT: "stable ascending sort: among equal scores the lower position is re-masked first"}
+
+
+def topk_masking_exact(scores, cutoff_len, *, eligible=None, stochastic=False, temperature=1.0,
+                       generator=None):
+    """True on exactly ``cutoff_len`` ELIGIBLE sites of each row: the lowest scores, ties to the lower index.
+
+    Selection is by stable-``argsort`` rank (``rank < k``), not by comparing a score to a cutoff, so the
+    count is exact however many scores tie. ``cutoff_len`` is ``(B, 1)`` and must lie in
+    ``[0, eligible sites of that row]`` (zero re-masks nothing; the row's full count re-masks every
+    eligible site). Ineligible sites (pads, specials, immutable scaffold) are never selected, and the
+    stochastic mode draws its Gumbel noise exactly as the upstream helper does, so the RNG advances
+    identically in both modes.
+    """
+    adjusted = scores
+    if stochastic:
+        adjusted = scores + float(temperature) * _gumbel(scores.shape, scores.device, generator)
+    if eligible is None:
+        eligible = torch.ones_like(scores, dtype=torch.bool)
+    cutoff = cutoff_len.to(torch.long)
+    available = eligible.sum(1, keepdim=True)
+    require(bool(((cutoff >= 0) & (cutoff <= available)).all()),
+            f"A re-mask count lies outside [0, eligible sites]: counts {cutoff.flatten().tolist()}, "
+            f"eligible {available.flatten().tolist()}")
+    require(not bool(torch.isnan(adjusted[eligible]).any()), "An eligible score is NaN; it has no rank")
+    # Ineligible sites are keyed +inf so they rank last. An eligible +inf would TIE with them, and the
+    # stable order could then hand its rank to an ineligible site at a lower position.
+    require(not bool(torch.isposinf(adjusted[eligible]).any()), "An eligible score is +inf; it would tie with "
+                                                              "the ineligible sentinel")
+    keyed = adjusted.masked_fill(~eligible, math.inf)        # ineligible sites rank last, whatever they hold
+    order = keyed.argsort(dim=-1, stable=True)
+    ranks = order.argsort(dim=-1, stable=True)
+    return (ranks < cutoff) & eligible
+
+
 def _reparam_step(output_tokens, output_scores, cur_tokens, cur_scores, *, strategy,
-                  xt_neq_x0, non_special, t, max_step, generator):
+                  xt_neq_x0, non_special, t, max_step, generator, selection=SELECTION_UPSTREAM):
     """One ``_reparam_decoding`` update (upstream ``dplm.py``). Returns the new state."""
+    require(selection in (SELECTION_UPSTREAM, SELECTION_EXACT), f"Unknown remasking selection {selection!r}")
     _, condition, topk_mode, schedule = strategy.split("-")
     rate = 1.0 - t / max_step if schedule == "linear" else math.cos(t / max_step * math.pi * 0.5)
-    cutoff_len = (non_special.sum(1, keepdim=True).to(output_scores.dtype) * rate).long()
+    eligible_count = non_special.sum(1, keepdim=True)
+    if selection == SELECTION_EXACT and schedule == "linear":
+        # floor(n * (T - t) / T) in integers: ``n * (1 - t/T)`` in floats can land one below an integer
+        # (7 * (1 - 3/7) is 3.9999999999999996) and silently under-mask.
+        cutoff_len = (eligible_count * (int(max_step) - int(t))) // int(max_step)
+    else:
+        cutoff_len = (eligible_count.to(output_scores.dtype) * rate).long()
     scores_for_topk = cur_scores.masked_fill(~non_special, 1000.0)
-    if topk_mode.startswith("stochastic"):
-        noise_scale = float(topk_mode.replace("stochastic", ""))
+    stochastic = topk_mode.startswith("stochastic")
+    noise_scale = float(topk_mode.replace("stochastic", "")) if stochastic else 0.0
+    if selection == SELECTION_EXACT:
+        lowest_k = topk_masking_exact(cur_scores, cutoff_len, eligible=non_special, stochastic=stochastic,
+                                      temperature=noise_scale * rate, generator=generator)
+    elif stochastic:
         lowest_k = topk_masking(scores_for_topk, cutoff_len, stochastic=True,
                                 temperature=noise_scale * rate, generator=generator)
     else:
@@ -1074,10 +1193,12 @@ class DecodeResult:
     history: list = field(default_factory=list)
     temperature: float = 1.0
     confidence: str = "upstream"
+    selection: str = SELECTION_UPSTREAM
 
     def document(self):
         return {"strategy": self.strategy, "steps": int(self.steps),
                 "temperature": self.temperature, "remasking_confidence": self.confidence,
+                "remasking_selection": self.selection, "remasking_tie_rule": TIE_RULE[self.selection],
                 "denoiser_forward_calls": int(self.forward_calls),
                 "canonical_only": True, "immutable_scaffold_verified": True,
                 "trajectory_logprob": None,
@@ -1102,6 +1223,10 @@ def iterative_reparam_decode(logits_fn, tokens, immutable, *, steps, strategy, g
     require(int(steps) >= 1, "Decoding needs at least one step")
     require(math.isfinite(temperature) and temperature > 0, "Temperature must be positive and finite")
     require(confidence in ("upstream", "model"), "Unknown remasking confidence")
+    # The upstream perturbed-logit confidence stays the reference default and keeps the upstream
+    # threshold selection (ties included). Model confidence is this repository's own mode, so it is the
+    # one that re-masks exactly the scheduled number; the departure is recorded in the result.
+    selection = SELECTION_EXACT if confidence == "model" else SELECTION_UPSTREAM
     design = non_special_mask(tokens, immutable=immutable)
     require(bool(design.any(dim=1).all()), "A row has no design position to decode")
     vocabulary = tokens.new_zeros(DPLM_VOCAB_SIZE, dtype=torch.bool)
@@ -1123,7 +1248,7 @@ def iterative_reparam_decode(logits_fn, tokens, immutable, *, steps, strategy, g
         prev_masks, prev_tokens, prev_scores = _reparam_step(
             prev_tokens.clone(), prev_scores.clone(), new_tokens, new_scores, strategy=strategy,
             xt_neq_x0=prev_masks, non_special=design, t=step + 1, max_step=int(steps),
-            generator=generator)
+            generator=generator, selection=selection)
         if keep_history:
             history.append(prev_tokens.clone())
     require(bool(torch.equal(prev_tokens[~design], tokens[~design])),
@@ -1133,15 +1258,165 @@ def iterative_reparam_decode(logits_fn, tokens, immutable, *, steps, strategy, g
             "Decoding left a <mask> or a non-canonical token in a design position")
     return DecodeResult(native_tokens=prev_tokens, canonical=None, design=design,
                         forward_calls=forwards, steps=int(steps), strategy=strategy,
-                        history=history, temperature=float(temperature), confidence=confidence)
+                        history=history, temperature=float(temperature), confidence=confidence,
+                        selection=selection)
 
 
 # ---------------------------------------------------------------------------
 # the conditioned wrapper the route services use
 # ---------------------------------------------------------------------------
 
-FORMAT_FULL = "dplm-full/1"
-FORMAT_ADAPTER = "dplm-adapter-only/1"
+# /2 records the ordered family, bin and assay vocabularies (and whether the model is conditioned
+# at all). /1 recorded none of that, so a /1 file's table rows have no stated meaning: the
+# identifiers stay readable, with their historical semantics, but a /1 file that carries
+# condition tables is usable for named requests only through ``migrate_legacy_checkpoint``.
+FORMAT_FULL_V1 = "dplm-full/1"
+FORMAT_ADAPTER_V1 = "dplm-adapter-only/1"
+FORMAT_FULL = "dplm-full/2"
+FORMAT_ADAPTER = "dplm-adapter-only/2"
+LEGACY_FORMATS = {FORMAT_FULL_V1: FORMAT_FULL, FORMAT_ADAPTER_V1: FORMAT_ADAPTER}
+MAPPING_EVIDENCE_SCHEMA = "dplm-condition-mapping-evidence/1"
+MIGRATION_RECORD_SCHEMA = "dplm-checkpoint-migration/1"
+_EXPORT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+#: The merge statuses ``checkpoint_state`` actually emits.
+MERGE_STATUSES = ("not_merged", "merged", "adapters_dropped")
+_CONDITION_TABLE_KEYS = ("condition_family.weight", "condition_bin.weight", "condition_assay.weight")
+_VOCABULARY_NAMES = ("families", "bins", "assays")
+
+
+class LegacyConditionMappingUnsupported(ValueError):
+    """A legacy checkpoint's condition rows have no established meaning.
+
+    Loading it would answer named requests from rows that may mean something else. It is a
+    ``ValueError`` so every existing refusal handler still catches it.
+    """
+
+
+def _is_lossless_cast(source, target):
+    """Whether every value of ``source`` is exactly representable in ``target`` (same dtype, or strictly wider)."""
+    if source == target:
+        return True
+    if not (source.is_floating_point and target.is_floating_point):   # properties, not methods
+        return False
+    s, t = torch.finfo(source), torch.finfo(target)
+    return t.eps <= s.eps and t.max >= s.max and t.tiny <= s.tiny
+
+
+def state_tensors_digest(state):
+    """SHA-256 over a flat tensor mapping: names, dtypes, shapes and raw bytes, order-independent."""
+    digest = hashlib.sha256()
+    for key in sorted(state):
+        tensor = state[key].detach().cpu().contiguous()
+        digest.update(json.dumps([key, str(tensor.dtype), list(tensor.shape)]).encode())
+        digest.update(memoryview(tensor.reshape(-1).view(torch.uint8).numpy()) if tensor.numel() else b"")      # no per-tensor copy
+    return digest.hexdigest()
+
+
+def _canonical_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def _well_formed_vocabulary(vocabulary):
+    """``None`` when ``vocabulary`` is a complete conditioned vocabulary, else the defect."""
+    if not isinstance(vocabulary, dict) or vocabulary.get("conditioned") is not True:
+        return "it does not describe a conditioned model"
+    for name in _VOCABULARY_NAMES:
+        entries = vocabulary.get(name)
+        if (not isinstance(entries, list) or not entries
+                or not all(isinstance(e, str) and e for e in entries) or len(set(entries)) != len(entries)):
+            return f"{name!r} is not a nonempty list of distinct names"
+    if vocabulary["bins"][-1] != "null" or vocabulary["assays"][-1] != "null":
+        return "the dropped-condition entry 'null' must be the last bin and the last assay"
+    return None
+
+
+def qualify_legacy_checkpoint(state, meta, *, evidence=None):
+    """Classify a checkpoint for named-request use WITHOUT changing or loading anything.
+
+    Returns ``{"status": ..., "reason": ...}`` with status one of ``current`` (a /2 file),
+    ``unconditioned_empty_tables`` (a /1 file whose three condition tables demonstrably hold no
+    rows, so there is nothing to misread), ``migratable`` (a /1 conditioned file whose mapping
+    ``evidence`` establishes and binds to these exact tensors), or
+    ``unsupported_for_named_requests`` (a /1 conditioned file whose mapping is unknown or whose
+    evidence does not bind to it).
+    """
+    unsupported = lambda why: {"status": "unsupported_for_named_requests", "reason": why}  # noqa: E731
+    if not isinstance(meta, dict) or "format" not in meta:
+        return unsupported("the checkpoint carries no format block")
+    if not isinstance(state, dict) or not all(isinstance(v, torch.Tensor) for v in state.values()):
+        return unsupported("the checkpoint state is not a flat mapping of tensors")
+    # Only the identifiers this module writes are current. An unrecognised one is not "current by
+    # default": nothing says what its condition rows mean.
+    if meta["format"] in (FORMAT_FULL, FORMAT_ADAPTER):
+        return {"status": "current", "reason": f"{meta['format']!r} records its own vocabulary"}
+    if meta["format"] not in LEGACY_FORMATS:
+        return unsupported(f"{meta['format']!r} is not a format this reader supports")
+    if meta.get("token_layout", LEGACY_TOKEN_LAYOUT) != LEGACY_TOKEN_LAYOUT:
+        return unsupported(f"{meta['format']!r} predates the token_layout field yet claims token_layout "
+                           f"{meta['token_layout']!r}: a file trained through the public boundary is the legacy layout, and "
+                           "migration must not copy a claim the format cannot make")
+    malformed = [key for key in _CONDITION_TABLE_KEYS if key in state and state[key].dim() < 1]
+    if malformed:
+        return unsupported(f"the condition table(s) {malformed} are not at least one-dimensional")
+    rows = {key: int(state[key].shape[0]) for key in _CONDITION_TABLE_KEYS if key in state}
+    if len(rows) == len(_CONDITION_TABLE_KEYS) and not any(rows.values()):
+        return {"status": "unconditioned_empty_tables",
+                "reason": "all three condition tables hold zero rows, so no request can be misread"}
+    if evidence is None:
+        return unsupported(f"{meta['format']!r} predates recorded vocabularies and no independently "
+                           "frozen mapping evidence was supplied")
+    if not isinstance(evidence, dict) or evidence.get("schema") != MAPPING_EVIDENCE_SCHEMA:
+        return unsupported(f"the evidence is not a {MAPPING_EVIDENCE_SCHEMA!r} record")
+    if not isinstance(evidence.get("source"), str) or not evidence["source"].strip():
+        return unsupported("the evidence does not say where the mapping was independently frozen")
+    if evidence.get("checkpoint_state_sha256") != state_tensors_digest(state):
+        return unsupported("the evidence is not bound to this checkpoint: its tensor digest differs")
+    vocabulary = evidence.get("condition_vocabulary")
+    defect = _well_formed_vocabulary(vocabulary)
+    if defect:
+        return unsupported(f"the evidence vocabulary is malformed: {defect}")
+    for key, name in zip(_CONDITION_TABLE_KEYS, _VOCABULARY_NAMES):
+        if key not in rows or rows[key] != len(vocabulary[name]):
+            return unsupported(f"the evidence lists {len(vocabulary[name])} {name} but the checkpoint's "
+                               f"{key} has {rows.get(key)} rows")
+    return {"status": "migratable", "reason": "the evidence is frozen, bound to these tensors and sized to its tables"}
+
+
+def migrate_legacy_checkpoint(state, meta, *, evidence):
+    """Re-label a legacy conditioned checkpoint as /2, given evidence of its original mapping.
+
+    Returns ``(state, new_meta, record)``. The tensors are not touched, and neither is the
+    legacy file: ``new_meta`` is a new document. ``record`` is the separate artifact that keeps
+    the evidence and the old and new digests, so the claim "these rows mean this" stays
+    inspectable and reversible. Anything the evidence does not establish raises
+    :class:`LegacyConditionMappingUnsupported`.
+    """
+    verdict = qualify_legacy_checkpoint(state, meta, evidence=evidence)
+    if verdict["status"] != "migratable":
+        raise LegacyConditionMappingUnsupported(
+            f"This checkpoint cannot be migrated for named-request use ({verdict['status']}): "
+            f"{verdict['reason']}")
+    vocabulary = {"conditioned": True, **{name: list(evidence["condition_vocabulary"][name])
+                                           for name in _VOCABULARY_NAMES}}
+    state_digest = state_tensors_digest(state)
+    new_meta = {**meta, "format": LEGACY_FORMATS[meta["format"]], "condition_vocabulary": vocabulary,
+                "condition_dropout": evidence.get("condition_dropout"),
+                # A /1 file predates export blocks. The migrated file's is derived from its tensors
+                # alone (an unmerged state), so it is verifiable like any native /2 file.
+                "export": meta.get("export") or {
+                    "merge_status": "not_merged", "source_adapter": None, "export_dtype": None,
+                    "tensor_dtypes": sorted({str(tensor.dtype) for tensor in state.values()}),
+                    "state_sha256": state_digest},
+                "migrated_from": {"format": meta["format"], "meta_sha256": _canonical_digest(meta),
+                                  "evidence_sha256": _canonical_digest(evidence)}}
+    record = {"schema": MIGRATION_RECORD_SCHEMA, "evidence": evidence,
+              "old": {"format": meta["format"], "state_sha256": state_digest,
+                      "meta_sha256": _canonical_digest(meta)},
+              "new": {"format": new_meta["format"], "state_sha256": state_digest,
+                      "meta_sha256": _canonical_digest(new_meta)},
+              "tensors_changed": False}
+    return state, new_meta, record
 
 
 @dataclass(frozen=True)
@@ -1151,6 +1426,9 @@ class LoraSettings:
     dropout: float = 0.1
 
     def __post_init__(self):
+        object.__setattr__(self, "rank", int(self.rank))                           # ``alpha=8`` and ``alpha=8.0`` are one setting
+        object.__setattr__(self, "alpha", float(self.alpha))
+        object.__setattr__(self, "dropout", float(self.dropout))
         require(int(self.rank) >= 1, "LoRA rank must be positive")
         require(float(self.alpha) > 0, "LoRA alpha must be positive")
         require(0.0 <= float(self.dropout) < 1.0, "LoRA dropout must be in [0, 1)")
@@ -1168,17 +1446,41 @@ class LoraSettings:
                 "target_rule": "exact module paths inside every layer; each wrapped exactly once"}
 
 
+_ROW_SHAPE = re.compile(r"<R+>\|(<R+>)?")
+
+
+def _require_legacy_public_rows(tokens):
+    """Training rows must be the legacy public layout: ``<VH>|<VL>`` or ``<VH>|`` (heavy-only), then padding only.
+
+    A checkpoint's ``token_layout`` is a DECLARATION: it says which layout this model's public methods assume. The training entry
+    point is where that becomes true, so a row that is anything else (a separator removed, a chain's ``<`` dropped, padding in the
+    middle) is refused here, instead of being translated into the OTHER layout's native row and trained on while the checkpoint
+    still says legacy."""
+    specials = {ABLANG_START_ID: "<", ABLANG_END_ID: ">", ABLANG_SEP_ID: "|", ABLANG_PAD_ID: "p"}
+    for index, row in enumerate(torch.as_tensor(tokens, dtype=torch.long).tolist()):
+        shape = "".join(specials.get(token, "R") for token in row).rstrip("p")
+        require(_ROW_SHAPE.fullmatch(shape) is not None,
+                f"Row {index} is not the legacy_double_eos public layout '<VH>|<VL>' (or '<VH>|' heavy-only, then padding), so "
+                "training on it would put a different layout under a checkpoint that says legacy")
+
+
 class ConditionedDPLM(nn.Module):
     """The trunk plus zero-initialised condition tables, optionally with LoRA.
 
     Public methods take and return the **pipeline's** token ids (AbLang ids, pad 21, mask
     23) and translate once, at the boundary. The ``*_native_ids`` methods speak DPLM ids and
     are never called by the services.
+
+    ``token_layout`` (required) is the layout of the native ids this model is trained and scored on. The public methods
+    produce ``legacy_double_eos`` (``>`` and ``|`` both become ``<eos>``), so they REFUSE a model declared ``single_eos``:
+    feeding them would silently run it off its layout. The layout is written into every checkpoint's metadata, and a
+    checkpoint with no such key was written before it existed, which means ``legacy_double_eos``.
     """
 
-    def __init__(self, native, condition_spec=None, *, lora=None, activation_checkpointing=False,
+    def __init__(self, native, condition_spec=None, *, token_layout, lora=None, activation_checkpointing=False,
                  diffusion=None):
         super().__init__()
+        self._token_layout = require_token_layout(token_layout)
         self.native = native.model
         self.config = native.config
         self.base_identity = dict(native.identity)
@@ -1211,6 +1513,10 @@ class ConditionedDPLM(nn.Module):
         for table in self._tables():
             nn.init.zeros_(table.weight)
         self.use_conditions = condition_spec is not None
+        #: Set by :meth:`merge_lora` / :meth:`export_adapters_dropped`: how THIS model's tensors came to
+        #: be what they are. ``base_identity`` stays the identity of the pretrained weights; this is the
+        #: separate description of the exported representation.
+        self.export_record = None
         self.register_buffer("_translation", torch.tensor(PUBLIC_TO_NATIVE, device=device),
                              persistent=False)
         self.register_buffer("_canonical_native",
@@ -1219,6 +1525,12 @@ class ConditionedDPLM(nn.Module):
         self.register_buffer("_native_to_canonical",
                              torch.tensor(NATIVE_TO_CANONICAL, dtype=torch.long, device=device),
                              persistent=False)
+
+    @property
+    def token_layout(self):
+        """The layout this model is trained and scored on. Read-only: it is set once, at construction, or by loading a checkpoint that
+        says the same; reassigning it would change every score, the policy identity and the next checkpoint with no weights moved."""
+        return self._token_layout
 
     # -- small helpers -----------------------------------------------------
     def _tables(self):
@@ -1234,6 +1546,20 @@ class ConditionedDPLM(nn.Module):
 
     def _device(self):
         return self.condition_family.weight.device
+
+    def condition_vocabulary(self):
+        """The ordered meaning of every condition-table row, or ``conditioned: False``.
+
+        An unconditioned model is a distinct case, not an empty vocabulary that happens to match
+        another empty one: it carries no tables, so it can never answer a named request.
+        """
+        if self.condition_spec is None:
+            return unconditioned_vocabulary()
+        return self.condition_spec.checkpoint_vocabulary()
+
+    def condition_dropout(self):
+        """Training-time dropout rates (``None`` when unconditioned). Not part of any row's meaning."""
+        return None if self.condition_spec is None else self.condition_spec.dropout()
 
     def condition_vector(self, condition_indices):
         """``(B, 1, H)`` fp32 additive conditioning, or ``None`` when none is requested."""
@@ -1261,6 +1587,10 @@ class ConditionedDPLM(nn.Module):
 
     # -- public methods: the ONE boundary translation ----------------------
     def _public(self, tokens):
+        require(self.token_layout == LEGACY_TOKEN_LAYOUT,
+                f"The public AbLang-id methods speak the {LEGACY_TOKEN_LAYOUT!r} layout, and this model is declared "
+                f"{self.token_layout!r}: there is no {self.token_layout!r} training or decoding path yet, so feeding it "
+                "public ids would silently run it off its own layout. Use the native-id methods.")
         tokens = torch.as_tensor(tokens, dtype=torch.long, device=self._device())
         require(tokens.dim() == 2, f"Tokens must be (B, T), got {tuple(tokens.shape)}")
         return ablang_to_dplm(tokens, table=self._translation)
@@ -1323,6 +1653,7 @@ class ConditionedDPLM(nn.Module):
         resumed run corrupts identically.
         """
         native = self._public(tokens)
+        _require_legacy_public_rows(tokens)
         require(not bool(native.eq(DPLM_MASK_ID).any()),
                 "The diffusion loss corrupts an unmasked row; the input already holds <mask>")
         batch, length = native.shape
@@ -1471,19 +1802,93 @@ class ConditionedDPLM(nn.Module):
             parameter.requires_grad_(False)
         return reference
 
+    def _source_adapter_record(self):
+        """What a merged or adapter-free export must say about the adapter it came from."""
+        adapter_state, _ = self.checkpoint_state()
+        return {"lora": self.lora_settings.document(), "adapter_keys": len(adapter_state),
+                "adapter_state_sha256": state_tensors_digest(adapter_state),
+                "source_storage_dtype": self.base_identity.get("storage_dtype")}
+
     @torch.no_grad()
     def merge_lora(self):
-        """Return an independent fp32 inference model with active LoRA updates folded in."""
+        """Return an independent fp32 inference model with the adapters folded into the base weights.
+
+        Refused unless EVERY adapter is enabled: a merge asked for while adapters are off would fold
+        in nothing and hand back the un-adapted base under the name of the adapted model. That is a
+        different operation, :meth:`export_adapters_dropped`, and it is spelled differently on purpose.
+        The source model is untouched, and tied input/output weights stay tied in the result.
+        The result carries an ``export_record`` (merge status, source-adapter identity and settings,
+        export dtype) that :meth:`checkpoint_state` writes beside the pretrained ``base_identity``.
+        """
         require(self.is_lora, "Only a LoRA model has adapters to merge")
+        flags = [layer.lora_enabled for layer in self.native.lora_modules().values()]
+        require(all(flags),
+                f"{sum(1 for flag in flags if not flag)} of {len(flags)} adapters are disabled; merging would "
+                "silently drop them and return the un-adapted base. Enable them, or call "
+                "export_adapters_dropped() to export the model without its adapters on purpose")
+        record = {"merge_status": "merged", "source_adapter": self._source_adapter_record(),
+                  "export_dtype": str(torch.float32)}
         merged = copy.deepcopy(self).float().eval()
         for layer in merged.native.lora_modules().values():
-            if layer.lora_enabled:
-                layer.weight.addmm_(layer.lora_B, layer.lora_A, alpha=layer.lora_scaling)
+            layer.weight.addmm_(layer.lora_B, layer.lora_A, alpha=layer.lora_scaling)
             layer.lora_A = layer.lora_B = None
             layer.lora_dropout = None
         merged.lora_settings = None
         merged.lora_names = []
+        merged.export_record = record
         return merged.requires_grad_(False)
+
+    @torch.no_grad()
+    def export_adapters_dropped(self):
+        """An fp32 model with the adapters REMOVED, not applied: the un-adapted base plus the condition tables.
+
+        The explicit counterpart of :meth:`merge_lora` for a model whose adapters are off or unwanted.
+        It records ``merge_status: "adapters_dropped"``, so no artifact can pass for a merge it is not.
+        """
+        require(self.is_lora, "Only a LoRA model has adapters to drop")
+        record = {"merge_status": "adapters_dropped", "source_adapter": self._source_adapter_record(),
+                  "export_dtype": str(torch.float32)}
+        dropped = copy.deepcopy(self).float().eval()
+        for layer in dropped.native.lora_modules().values():
+            layer.lora_A = layer.lora_B = None
+            layer.lora_dropout = None
+        dropped.lora_settings = None
+        dropped.lora_names = []
+        dropped.export_record = record
+        return dropped.requires_grad_(False)
+
+    def adopt_export_dtype(self, meta):
+        """Allocate this (fresh) receiver at the dtype a checkpoint declares, so its tensors fit without loss.
+
+        A receiver built from the pretrained weights rests at the pretrained storage dtype (fp16 here),
+        while a merged export is fp32. Loading one into the other would round every merged tensor, so
+        the loader refuses; this is the step that makes the receiver the right shape for the export,
+        driven by the metadata the export wrote rather than by the caller editing it.
+
+        The target must be a supported floating dtype, and EVERY floating parameter and buffer is
+        checked for a lossless move before any is moved: a receiver is never left half-converted by a
+        refusal. Integral buffers keep their dtype (``Module.to`` leaves them alone), the native
+        ``storage_dtype`` follows the resting tensors, and ``base_identity`` -- which names the
+        pretrained weights, not this artifact -- is not rewritten.
+        """
+        export = meta.get("export") if isinstance(meta, dict) else None
+        require(isinstance(export, dict) and export.get("tensor_dtypes"),
+                "The checkpoint declares no export dtype to allocate")
+        dtypes = export["tensor_dtypes"]
+        require(isinstance(dtypes, (list, tuple)) and len(dtypes) == 1,
+                f"Cannot allocate a single dtype for an export holding {dtypes}")
+        name = str(dtypes[0])
+        target = getattr(torch, name[6:], None) if name.startswith("torch.") else None
+        require(target in _EXPORT_DTYPES,
+                f"{name!r} is not a supported export dtype {[str(d) for d in _EXPORT_DTYPES]}")
+        for label, tensor in [*self.named_parameters(), *self.named_buffers()]:
+            if tensor.is_floating_point():
+                require(_is_lossless_cast(tensor.dtype, target),
+                        f"Allocating the receiver at {name} would silently round {label} "
+                        f"({tensor.dtype}); nothing was moved")
+        self.to(dtype=target)
+        self.native.storage_dtype = target
+        return self
 
     @torch.no_grad()
     def reference_parity(self, other, tokens, *, condition_indices=None, tolerance=0.0):
@@ -1538,25 +1943,101 @@ class ConditionedDPLM(nn.Module):
         return sorted(key for key in self.state_dict() if key not in base)
 
     def checkpoint_state(self):
-        """``(state, meta)``. Full for a full-tune route, adapter-only for a LoRA route."""
-        state = self.state_dict()
-        if not self.is_lora:
-            return state, {"format": FORMAT_FULL, "base_identity": dict(self.base_identity),
-                           "lora": None, "diffusion": self.diffusion.document()}
-        keys = self.adapter_state_keys()
-        return ({key: state[key] for key in keys},
-                {"format": FORMAT_ADAPTER, "base_identity": dict(self.base_identity),
-                 "lora": self.lora_settings.document(), "diffusion": self.diffusion.document(),
-                 "expected_keys": len(keys)})
+        """``(state, meta)``. Full for a full-tune route, adapter-only for a LoRA route.
 
-    def load_checkpoint_state(self, state, meta, *, strict=True, for_inference=False):
+        ``meta`` owns its data: every nested value is a copy, so editing the returned metadata (or the file it is
+        saved to) can never reach this model's own identity, export record or settings.
+
+        ``meta`` records the ordered condition vocabulary, so a receiver can tell whether row
+        ``i`` of each table means the same request it means here before any tensor is copied,
+        and the dropout rates, which an exact training resume needs and an inference load does not.
+        """
+        state = self.state_dict()
+        record = {"condition_vocabulary": self.condition_vocabulary(),
+                  "condition_dropout": self.condition_dropout(), "token_layout": self.token_layout}
+        if not self.is_lora:
+            return state, {"format": FORMAT_FULL, "base_identity": copy.deepcopy(self.base_identity),
+                           "lora": None, "diffusion": self.diffusion.document(),
+                           "export": self._export_block(state), **record}
+        keys = self.adapter_state_keys()
+        adapter_state = {key: state[key] for key in keys}
+        return (adapter_state,
+                {"format": FORMAT_ADAPTER, "base_identity": copy.deepcopy(self.base_identity),
+                 "lora": self.lora_settings.document(), "diffusion": self.diffusion.document(),
+                 "expected_keys": len(keys), "export": self._export_block(adapter_state), **record})
+
+    def _export_block(self, state):
+        """The representation of the saved tensors, separate from the identity of the pretrained weights.
+
+        ``base_identity`` says which pretrained weights this descends from and never changes. This says
+        what is actually in the file: its tensor dtypes, whether adapters were merged, dropped or are
+        still separate, the identity of the adapter it came from, and the digest of these exact tensors.
+
+        For a merged or adapter-dropped export the declared ``export_dtype`` is DERIVED from the state
+        being serialised, never copied from the record a previous load restored: a receiver widened
+        from fp32 to fp64 writes fp64 tensors and must say so. Such an artifact needs one dtype, so a
+        model that was made mixed afterwards refuses to write metadata no loader would accept.
+        """
+        record = self.export_record or {}
+        status = record.get("merge_status", "not_merged")
+        dtypes = sorted({str(tensor.dtype) for tensor in state.values()})
+        export_dtype = record.get("export_dtype")
+        if status != "not_merged":
+            require(len(dtypes) == 1,
+                    f"A {status} export needs one uniform dtype but this model holds {dtypes}; "
+                    "making a merged model mixed afterwards would write a checkpoint that no loader accepts")
+            export_dtype = dtypes[0]
+        return {"merge_status": status,
+                "source_adapter": copy.deepcopy(record.get("source_adapter")),
+                "export_dtype": export_dtype,
+                "tensor_dtypes": dtypes,
+                "state_sha256": state_tensors_digest(state)}
+
+    def load_checkpoint_state(self, state, meta, *, strict=True, for_inference=False,
+                              expected_source_sha256=None, expected_state_sha256=None,
+                              migration_record=None):
         require(strict, "DPLM checkpoints are loaded strictly; a partial restore is refused")
         require(isinstance(meta, dict) and "format" in meta,
                 "The checkpoint carries no model_format block, so its base identity cannot be "
                 "checked against this model")
+        require(isinstance(state, dict) and all(isinstance(v, torch.Tensor) for v in state.values()),
+                "The checkpoint state is not a flat mapping of tensors")
+        # Judged before ANYTHING else reads or copies a tensor. A sparse, quantized, nested or meta tensor can carry the
+        # right key, shape and dtype and still fail at ``copy_``; ``load_state_dict`` copies module by module and raises at
+        # the end, so on a route with no export digest (the legacy /1 files) every tensor in front of the bad one is
+        # already overwritten when it does. Refusing here keeps a failed load from leaving the receiver half-loaded.
+        not_dense = sorted(key for key, tensor in state.items()
+                           if tensor.layout != torch.strided or tensor.is_quantized or tensor.is_nested or tensor.is_meta)
+        require(not not_dense,
+                f"The checkpoint holds tensors that are not dense strided tensors ({not_dense[:4]}): a sparse, "
+                "quantized, nested or meta tensor cannot be copied into the model, and loading would otherwise fail "
+                "after earlier tensors had already been overwritten")
         wanted = FORMAT_ADAPTER if self.is_lora else FORMAT_FULL
-        require(meta["format"] == wanted,
+        legacy = {value: key for key, value in LEGACY_FORMATS.items()}.get(wanted)
+        require(meta["format"] in (wanted, legacy),
                 f"The checkpoint is {meta['format']!r} and this model is {wanted!r}")
+        # Every field a later check reads is named here, so a file that lacks one is refused with
+        # that fact rather than with a KeyError, and before anything is read from its tensors.
+        required = ["base_identity", "diffusion"] + (["lora"] if self.is_lora else [])
+        if meta["format"] == wanted:
+            required += ["condition_vocabulary", "export"] + ([] if for_inference else ["condition_dropout"])
+        missing = [name for name in required if name not in meta]
+        require(not missing,
+                f"The checkpoint's metadata is missing required field(s) {missing}; a file that "
+                "does not say what it was built from cannot be matched to this model")
+        # A checkpoint written before the layout was recorded was trained through the public boundary: legacy. An ABSENT key
+        # means that; a key that is present must be a real layout (None is malformed, never coalesced to legacy).
+        saved_layout = meta["token_layout"] if "token_layout" in meta else LEGACY_TOKEN_LAYOUT
+        require(isinstance(saved_layout, str) and saved_layout in TOKEN_LAYOUTS,
+                f"The checkpoint records token_layout {saved_layout!r}, which is not one of {TOKEN_LAYOUTS}")
+        require(meta["format"] != legacy or saved_layout == LEGACY_TOKEN_LAYOUT,
+                f"The checkpoint is {meta['format']!r}, a format that predates the token_layout field, yet claims {saved_layout!r}: "
+                "such a file was trained through the public boundary, which is the legacy layout")
+        require(saved_layout == self.token_layout,
+                f"The checkpoint was written for the {saved_layout!r} token layout and this model is {self.token_layout!r}: "
+                "weights trained on one layout are off-distribution on the other, and nothing would crash")
+        if meta.get("migrated_from") is not None:
+            self._require_bound_migration(state, meta, migration_record)
         require(meta["base_identity"] == self.base_identity,
                 "The checkpoint was produced over a different base "
                 f"({meta['base_identity']}) than this model's ({self.base_identity}). Resuming "
@@ -1565,6 +2046,31 @@ class ConditionedDPLM(nn.Module):
             require(meta.get("lora") == self.lora_settings.document(),
                     f"LoRA settings differ: checkpoint {meta.get('lora')}, model "
                     f"{self.lora_settings.document()}")
+        # The condition rows are checked before anything else is read from the state, and long
+        # before any tensor is copied: a refused load must leave the receiver untouched.
+        legacy_note = None
+        if meta["format"] == legacy:
+            verdict = qualify_legacy_checkpoint(state, meta)
+            if verdict["status"] != "unconditioned_empty_tables":
+                raise LegacyConditionMappingUnsupported(
+                    f"{meta['format']!r} predates recorded condition vocabularies, so the rows of its "
+                    "condition tables have no established meaning: this checkpoint is UNSUPPORTED for "
+                    "named-request use. Migrate it with migrate_legacy_checkpoint() from independently "
+                    "frozen mapping evidence bound to its tensors, or retrain under "
+                    f"{wanted!r}.")
+            require(not self.use_conditions,
+                    f"{meta['format']!r} is an unconditioned file (empty condition tables) and this "
+                    "model is conditioned; it has no rows to answer a named request")
+            legacy_note = verdict["status"]
+        else:
+            difference = _vocabulary_difference(meta.get("condition_vocabulary"),
+                                                self.condition_vocabulary())
+            require(difference is None, f"Condition vocabulary mismatch: {difference}")
+            if not for_inference:
+                require(meta.get("condition_dropout") == self.condition_dropout(),
+                        f"Condition-dropout settings differ: checkpoint {meta.get('condition_dropout')}, "
+                        f"model {self.condition_dropout()}; an exact resume must keep them (an "
+                        "inference load may disable dropout)")
         saved_diffusion = meta.get("diffusion")
         expected_diffusion = self.diffusion.document()
         if for_inference and isinstance(saved_diffusion, dict):
@@ -1577,8 +2083,6 @@ class ConditionedDPLM(nn.Module):
                 f"{self.diffusion.document()}")
         before = self.dtype_policy()
         current = self.state_dict()
-        require(isinstance(state, dict) and all(isinstance(v, torch.Tensor) for v in state.values()),
-                "The checkpoint state is not a flat mapping of tensors")
         expected = set(self.adapter_state_keys()) if self.is_lora else set(current)
         supplied = set(state)
         require(supplied == expected,
@@ -1588,14 +2092,44 @@ class ConditionedDPLM(nn.Module):
             require(tuple(state[key].shape) == tuple(current[key].shape),
                     f"{key} has shape {tuple(state[key].shape)}, the model holds "
                     f"{tuple(current[key].shape)}")
+        # The representation is checked against the receiver BEFORE anything is copied. ``copy_`` would
+        # cast an fp32 merged tensor into an fp16 parameter without a word, and the dtype-policy check
+        # below only compares the receiver with itself.
+        for key in sorted(expected):
+            require(_is_lossless_cast(state[key].dtype, current[key].dtype),
+                    f"Loading {key} would silently downcast it from {state[key].dtype} to "
+                    f"{current[key].dtype}. Allocate the receiver at the export's dtype first "
+                    "(adopt_export_dtype), or refuse the export")
+        def verify_export():
+            """Judge the export block and return the ONE dtype a merged or dropped export rests in (else ``None``)."""
+            uniform = None
+            if meta["format"] == wanted:
+                # A native /2 file always carries its export block: its absence is missing metadata,
+                # not an unmerged model, and it is judged before any tensor is copied.
+                self._validate_export_block(meta["export"], state)
+                uniform = self._require_uniform_receiver(meta["export"], current, expected)
+            for name, expected_digest, claimed in (
+                    ("source adapter", expected_source_sha256,
+                     ((meta.get("export") or {}).get("source_adapter") or {}).get("adapter_state_sha256")),
+                    ("exported state", expected_state_sha256, (meta.get("export") or {}).get("state_sha256"))):
+                if expected_digest is not None:
+                    # A digest recorded INDEPENDENTLY of the checkpoint; the checkpoint's own claim is only
+                    # evidence of what it says, not of what it is.
+                    require(claimed == expected_digest,
+                            f"The {name} claimed by this checkpoint ({claimed}) is not the independently "
+                            f"recorded one ({expected_digest})")
+            return uniform
+
         if not self.is_lora:
             # Both tied names are in a full state; loading conflicting copies would keep
             # whichever loaded last, so equality is checked before anything is mutated.
             require(bool(torch.equal(state[_TIED_OUTPUT_KEY].cpu(), state[_TIED_INPUT_KEY].cpu())),
                     "The checkpoint's tied output projection differs from its input embedding; "
                     "loading it would silently keep whichever copy loaded last")
+            resting_dtype = verify_export()
             self.load_state_dict(state, strict=True)
         else:
+            resting_dtype = verify_export()
             result = self.load_state_dict(state, strict=False)
             require(not result.unexpected_keys
                     and sorted(result.missing_keys) == self.base_state_keys(),
@@ -1603,4 +2137,103 @@ class ConditionedDPLM(nn.Module):
                     f"base keys; got unexpected {list(result.unexpected_keys)[:6]}")
         require(self.dtype_policy() == before,
                 "Loading a checkpoint changed a parameter dtype; precision must survive a restore")
-        return {"format": meta["format"], "keys": len(state), "strict": True}
+        # The export provenance is now this model's own: restored from the validated block (a deep
+        # copy, so the file's metadata and the model cannot alias), and CLEARED when the file has
+        # none, so a later save cannot describe weights that were loaded over a previous export.
+        export = self.export_block_after_load(meta)
+        self.export_record = None if export is None or export.get("merge_status") == "not_merged" \
+            else copy.deepcopy({key: export.get(key) for key in ("merge_status", "source_adapter", "export_dtype")})
+        if self.export_record is not None:
+            # The file declares ITS dtype; this model keeps its OWN (a receiver widened to fp64 holds fp64 after loading
+            # an fp32 export, and loading preserves the receiver's dtypes). The preflight established that one dtype
+            # before any tensor was copied, so the in-memory record describes it as soon as the load has succeeded,
+            # rather than only after the next save recomputes it.
+            self.export_record["export_dtype"] = resting_dtype
+        return {"format": meta["format"], "keys": len(state), "strict": True,
+                "legacy": legacy_note}
+
+    def export_block_after_load(self, meta):
+        """The export block this model would adopt from ``meta`` (``None`` when the load clears it).
+
+        The ONE rule the loader and a caller's lineage preflight share: only a native file of this model's own format carries a readable
+        export block; a historical ``/1`` file's block is ignored."""
+        wanted = FORMAT_ADAPTER if self.is_lora else FORMAT_FULL
+        return meta.get("export") if isinstance(meta, dict) and meta.get("format") == wanted else None
+
+    @staticmethod
+    def _require_uniform_receiver(export, current, keys):
+        """A merged or adapter-dropped export keeps ONE dtype after the load, so the receiver must rest in one.
+
+        Loading preserves the receiver's dtypes. A receiver that already holds two (an fp32 base with a
+        widened table, say) would stay mixed, and its next save would be an artifact that claims a
+        single export dtype it does not have. That is refused here, before any tensor is copied.
+        """
+        if export.get("merge_status") not in ("merged", "adapters_dropped"):
+            return
+        resting = sorted({str(current[key].dtype) for key in keys})
+        require(len(resting) == 1,
+                f"A {export.get('merge_status')} export needs a receiver that rests in one uniform dtype, "
+                f"but this receiver holds {resting}; allocate it at the export's dtype first "
+                "(adopt_export_dtype)")
+        return resting[0]
+
+    @staticmethod
+    def _validate_export_block(export, state):
+        """Judge the export block of a native file before anything is copied.
+
+        It must say what the writer says: a merge status the writer emits, the exact digest and dtype
+        inventory of these tensors, and -- for a merged or adapter-dropped export -- the adapter it
+        came from and a single export dtype that the tensors actually have. An ordinary unmerged or
+        adapter-only state can have mixed dtypes and a null ``export_dtype``.
+        """
+        require(isinstance(export, dict), "The checkpoint's export block is not a mapping")
+        status = export.get("merge_status")
+        require(status in MERGE_STATUSES,
+                f"The checkpoint's merge status {status!r} is not one this writer emits {MERGE_STATUSES}")
+        dtypes = sorted({str(tensor.dtype) for tensor in state.values()})
+        require(export.get("state_sha256") == state_tensors_digest(state),
+                "The checkpoint's tensors do not match the digest its metadata recorded")
+        require(export.get("tensor_dtypes") == dtypes,
+                "The checkpoint's tensor dtypes differ from the dtypes its metadata declared")
+        if status == "not_merged":
+            require(export.get("source_adapter") is None and export.get("export_dtype") is None,
+                    "An unmerged export names no source adapter and no export dtype")
+            return
+        source = export.get("source_adapter")
+        require(isinstance(source, dict) and isinstance(source.get("adapter_state_sha256"), str)
+                and isinstance(source.get("lora"), dict),
+                f"A {status} export must carry the provenance of the adapter it came from")
+        require(len(dtypes) == 1 and export.get("export_dtype") == dtypes[0],
+                f"A {status} export declares dtype {export.get('export_dtype')!r} but its tensors are {dtypes}")
+
+    def _require_bound_migration(self, state, meta, record):
+        """A ``migrated_from`` field is a claim. It is honoured only with the record that proves it.
+
+        The record must be the separate artifact ``migrate_legacy_checkpoint`` produced, and it must
+        bind to THIS state and THIS metadata, through the digests of the tensors, of the migrated
+        metadata, and of the frozen evidence; and the vocabulary the file carries must be the one the
+        evidence established. A hand-edited ``migrated_from`` carries no evidence by itself.
+        """
+        claim = meta["migrated_from"]
+        require(isinstance(claim, dict) and isinstance(record, dict)
+                and record.get("schema") == MIGRATION_RECORD_SCHEMA,
+                "The checkpoint says it was migrated from a legacy file but no migration record "
+                f"({MIGRATION_RECORD_SCHEMA!r}) was supplied, so the claim has no evidence behind it")
+        old, new, evidence = record.get("old"), record.get("new"), record.get("evidence")
+        require(isinstance(old, dict) and isinstance(new, dict) and isinstance(evidence, dict),
+                "The migration record is malformed")
+        require(new.get("state_sha256") == state_tensors_digest(state) == old.get("state_sha256"),
+                "The migration record is not bound to these tensors")
+        require(new.get("meta_sha256") == _canonical_digest(meta),
+                "The migration record is not bound to this checkpoint's metadata")
+        require(claim.get("evidence_sha256") == _canonical_digest(evidence)
+                and claim.get("meta_sha256") == old.get("meta_sha256"),
+                "The migration record's evidence or original metadata is not the one the checkpoint claims")
+        require(evidence.get("schema") == MAPPING_EVIDENCE_SCHEMA
+                and evidence.get("checkpoint_state_sha256") == state_tensors_digest(state),
+                "The migration evidence was not frozen against these tensors")
+        saved = meta.get("condition_vocabulary")
+        require(_well_formed_vocabulary(evidence.get("condition_vocabulary")) is None
+                and saved == {"conditioned": True, **{name: list(evidence["condition_vocabulary"][name])
+                                                      for name in _VOCABULARY_NAMES}},
+                "The vocabulary this checkpoint carries is not the one its migration evidence established")

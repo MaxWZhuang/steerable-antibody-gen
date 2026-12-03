@@ -146,6 +146,78 @@ def fit_additive_linear(index, targets, *, ridge=1e-4, max_iterations=100):
                     "final_objective": trace[-1]["objective"]}
 
 
+#: Two DIFFERENT comparators that must never share a name. The first is the one that has always run:
+#: a fixed coefficient from the configuration. The second chooses the coefficient on calibration rows.
+ADDITIVE_FIXED_PROTOCOL = "additive-linear/fixed-ridge/1"
+ADDITIVE_CALIBRATED_PROTOCOL = "additive-linear/calibration-selected-ridge/1"
+
+
+def additive_fixed_protocol(ridge):
+    """What the classic additive comparator actually is: a fixed ridge, selected on nothing."""
+    return {"protocol": ADDITIVE_FIXED_PROTOCOL, "ridge": float(ridge), "ridge_selected": False,
+            "ridge_selection": "none: the coefficient is the configuration's comparators.additive_ridge",
+            "note": ("an earlier description said the additive ridge was chosen on the calibration set. "
+                     "It never was; the service passes this fixed value to fit_additive_linear.")}
+
+
+def _rows_digest(index):
+    import hashlib
+    return hashlib.sha256(np.ascontiguousarray(np.asarray(index), dtype=np.int64).tobytes()).hexdigest()
+
+
+def fit_additive_calibrated(index, targets, *, calibration_index, calibration_targets, grid,
+                            scoring_budget, max_iterations=100):
+    """The calibration-selected additive ridge: a NEW protocol, not a variant of the classic one.
+
+    Everything that decides the outcome is frozen in the arguments and echoed in the record: the
+    candidate ``grid``, the rows the fit may use and the rows the selection may use (both by digest,
+    and required to be disjoint), the metric, the tie rule and the scoring budget. The selection metric
+    is average precision of the ``high`` class on the calibration rows. Candidates are scored on
+    calibration rows only; the function receives no evaluation labels, so it cannot open them. Every
+    candidate's score and the selected coefficient are in the returned record. The classic fit is
+    :func:`fit_additive_linear` with a fixed ridge and is unchanged.
+
+    Tie rule: candidates with EXACTLY equal calibration scores resolve to the LARGER ridge, the more
+    regularized model, so a tie never selects the one that fits the training rows hardest.
+    """
+    from .her2_eval import average_precision
+    candidates = tuple(float(value) for value in grid)
+    require(candidates and all(np.isfinite(c) and c > 0 for c in candidates)
+            and list(candidates) == sorted(set(candidates)),
+            f"The ridge grid must be positive, finite, strictly ascending and nonempty, got {list(grid)!r}")
+    require(isinstance(scoring_budget, int) and not isinstance(scoring_budget, bool)
+            and scoring_budget >= len(candidates),
+            f"The scoring budget {scoring_budget!r} cannot cover the {len(candidates)} frozen candidates")
+    fit_rows, calibration_rows = np.asarray(index), np.asarray(calibration_index)
+    overlap = {row.tobytes() for row in fit_rows.astype(np.int64)} & \
+        {row.tobytes() for row in calibration_rows.astype(np.int64)}
+    require(not overlap, f"{len(overlap)} calibration row(s) are also fit rows; a ridge chosen on rows "
+                         "it was fitted on rewards the fit, not the generalization")
+    labels = np.asarray(calibration_targets)
+    require(labels.shape == (calibration_rows.shape[0],), "One calibration target per calibration row")
+    positive = labels == CLASS_ORDER.index("high")
+    scored = []
+    for ridge in candidates:
+        model, fit_record = fit_additive_linear(fit_rows, targets, ridge=ridge, max_iterations=max_iterations)
+        scored.append({"ridge": ridge, "calibration_average_precision":
+                       float(average_precision(model.positive_scores(calibration_rows), positive)),
+                       "train_cross_entropy": fit_record["train_cross_entropy"]})
+    best = max(item["calibration_average_precision"] for item in scored)
+    selected = max(item["ridge"] for item in scored if item["calibration_average_precision"] == best)
+    model, fit_record = fit_additive_linear(fit_rows, targets, ridge=selected, max_iterations=max_iterations)
+    return model, {
+        "protocol": ADDITIVE_CALIBRATED_PROTOCOL, "ridge_selected": True, "selected_ridge": selected,
+        "candidates": scored, "grid": list(candidates),
+        "selection_metric": "average_precision of the high class on the calibration rows",
+        "tie_rule": "exactly equal calibration scores resolve to the larger ridge",
+        "scoring_budget": int(scoring_budget), "scorings_performed": len(candidates),
+        "fit_rows": int(fit_rows.shape[0]), "fit_rows_sha256": _rows_digest(fit_rows),
+        "calibration_rows": int(calibration_rows.shape[0]),
+        "calibration_rows_sha256": _rows_digest(calibration_rows),
+        "evaluation_outcomes_opened": 0,
+        "selected_fit": fit_record}
+
+
 # ---------------------------------------------------------------------------
 # CNN proxy
 # ---------------------------------------------------------------------------

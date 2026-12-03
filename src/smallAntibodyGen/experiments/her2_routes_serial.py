@@ -419,6 +419,12 @@ def ablang_serialization(construct, *, masked_sites=None, order=None, max_positi
     """
     order = tuple(order) if order is not None else tuple(construct.sites)
     masked = tuple(masked_sites) if masked_sites is not None else tuple(construct.sites)
+    # A construct with no edit sites is a legitimate MEASUREMENT-ONLY record (it can be tokenised and
+    # its length forecast), but this entry builds a view whose whole purpose is to predict masked sites.
+    # With nothing queried it would hand back a view with zero targets that looks like a generation
+    # input and trains or scores nothing.
+    require(order, "A masked-editor view needs at least one queried site; a construct with no edit "
+                   "sites is measurement-only and has no generation view")
     require(len(set(order)) == len(order), "The query order repeats an edit site")
     require(set(masked) <= set(construct.sites), "Mask requested outside the declared edit map")
     require(set(order) <= set(masked),

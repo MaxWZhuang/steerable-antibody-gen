@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import math
 
+import numpy as np
 import torch
 
 from ..experiments.her2_runtime import require
@@ -27,6 +28,9 @@ KINDS = (KIND_ORDINAL, KIND_INTERVAL, KIND_POINT, KIND_ENRICHMENT)
 #: ``s -> 0`` on a source whose replicate spread is genuinely zero because it was
 #: reported once.
 MIN_OBSERVATION_SCALE = 1e-3
+#: The same floor in log space, so it can be applied BEFORE exponentiation: ``exp(-1000)``
+#: is exactly zero in float32, and a floor applied afterwards can only see the zero.
+LOG_MIN_OBSERVATION_SCALE = math.log(MIN_OBSERVATION_SCALE)
 
 
 def differentiable_zero(reference):
@@ -63,33 +67,168 @@ def _full_precision_scope(device):
     """
     if device.type in ("cuda", "cpu"):
         return torch.autocast(device_type=device.type, enabled=False)
+    if device.type == "mps" and torch.amp.is_autocast_available("mps"):
+        # MPS autocast exists in this torch, so an enclosing ``torch.autocast("mps")`` is real and must be switched off
+        # here too. Where it does not exist there is nothing to disable, and the capability check says so up front
+        # (a blanket ``except`` around the constructor could leave an active scope enabled).
+        return torch.autocast(device_type="mps", enabled=False)
     return contextlib.nullcontext()
+
+
+def _supports_float64(device):
+    """Whether likelihood arithmetic may be formed in float64 on ``device`` (MPS has no float64)."""
+    return device.type != "mps"
+
+
+# 32-point Gauss-Legendre rule, positive half (the rule is symmetric). Generated once by Newton
+# iteration on P_32 at 50 digits and rounded to float64; NumPy's own ``leggauss`` weights carry a
+# relative error up to 5e-14, which would be the accuracy floor of everything built on them.
+_GL32_NODES = (
+    0.04830766568773832, 0.1444719615827965, 0.23928736225213706, 0.33186860228212767,
+    0.42135127613063533, 0.5068999089322294, 0.5877157572407623, 0.6630442669302152,
+    0.7321821187402897, 0.7944837959679424, 0.84936761373257, 0.8963211557660521,
+    0.9349060759377397, 0.9647622555875064, 0.9856115115452684, 0.9972638618494816,
+)
+_GL32_WEIGHTS = (
+    0.0965400885147278, 0.09563872007927486, 0.09384439908080457, 0.09117387869576389,
+    0.08765209300440381, 0.08331192422694675, 0.07819389578707031, 0.0723457941088485,
+    0.06582222277636185, 0.058684093478535544, 0.050998059262376175, 0.04283589802222668,
+    0.03427386291302143, 0.02539206530926206, 0.01627439473090567, 0.007018610009470096,
+)
+_GL_CACHE = {}
+
+
+def _gauss_legendre(dtype, device):
+    """``(x, w)`` of the full 32-point rule on [-1, 1] as tensors, cached per dtype and device."""
+    key = (dtype, str(device))
+    if key not in _GL_CACHE:
+        half_x = torch.tensor(_GL32_NODES, dtype=torch.float64)
+        half_w = torch.tensor(_GL32_WEIGHTS, dtype=torch.float64)
+        x = torch.cat([-half_x.flip(0), half_x]).to(dtype=dtype, device=device)
+        w = torch.cat([half_w.flip(0), half_w]).to(dtype=dtype, device=device)
+        _GL_CACHE[key] = (x, w)
+    return _GL_CACHE[key]
+
+
+#: Widest straddling interval integrated directly. Narrower than this the erf form's mu gradient,
+#: phi(a) - phi(b), cancels two O(1) terms; wider, the erf sum is well conditioned.
+_STRADDLE_QUADRATURE_WIDTH = 1.0
+#: Beyond ``s = 40`` the deep-tail integrand ``exp(-s - ...)`` is below 4.3e-18 of its peak.
+_DEEP_TAIL_CUTOFF = 40.0
+#: Panel edges in ``s`` for the deep-tail rule. One 32-point panel over [0, 40] resolves
+#: ``exp(-s)`` only to ~2.5e-14; three panels reach the float64 representation floor.
+_DEEP_TAIL_PANELS = (4.0, 16.0)
+
+
+def _log_tail_integral(c, w):
+    """``log J``, ``J = integral_0^w exp(-c u - u^2/2) du``, for ``c >= 0`` and ``w > 0``.
+
+    This is the interval probability of a one-sided finite interval with the closer standardized
+    endpoint at ``c`` and standardized width ``w``, with ``phi(c)`` factored out::
+
+        log P = -c^2/2 - log(2 pi)/2 + log J
+
+    It never subtracts the two endpoints or their log-CDFs, so the width survives however deep
+    the tail is. For ``c * w > 1`` the substitution ``s = c u`` turns the integrand into
+    ``exp(-s - s^2 / (2 c^2)) / c``, which is integrated over ``[0, min(c w, 40)]`` in three
+    Gauss-Legendre panels; otherwise ``u`` is integrated directly over ``[0, w]``. Rows are
+    selected BEFORE each branch (never computed everywhere and masked afterwards), so an
+    undefined derivative in a branch a row does not use cannot reach that row's gradient.
+    """
+    out = torch.empty_like(c)
+    x, weights = _gauss_legendre(c.dtype, c.device)
+    deep = c * w > 1.0
+    if bool(deep.any()):
+        cd, wd = c[deep], w[deep]
+        top = torch.clamp(cd * wd, max=_DEEP_TAIL_CUTOFF)
+        edges = (0.0, *_DEEP_TAIL_PANELS)
+        total = torch.zeros_like(cd)
+        for index, lower_edge in enumerate(edges):
+            upper_edge = edges[index + 1] if index + 1 < len(edges) else None
+            # Where the row ends exactly on an edge, the panel that ENDS there takes the derivative of
+            # ``top`` and the next panel, which has not started, has span and derivative zero. ``clamp``
+            # and ``clamp_min`` both pass the gradient at equality, so a row at ``c * w = 4`` (or 16)
+            # counted its boundary integrand twice; selecting with ``where`` makes the ownership explicit.
+            panel_top = top if upper_edge is None else torch.where(
+                top <= upper_edge, top, torch.full_like(top, upper_edge))
+            span = torch.where(panel_top > lower_edge, panel_top - lower_edge, torch.zeros_like(panel_top))
+            s = lower_edge + 0.5 * span.unsqueeze(1) * (x + 1.0)
+            integrand = torch.exp(-s - s.square() / (2.0 * cd.square()).unsqueeze(1))
+            total = total + (0.5 * span.unsqueeze(1) * weights * integrand).sum(1)
+        out[deep] = torch.log(total / cd)
+    shallow = ~deep
+    if bool(shallow.any()):
+        cs, ws = c[shallow], w[shallow]
+        u = 0.5 * ws.unsqueeze(1) * (x + 1.0)
+        integrand = torch.exp(-cs.unsqueeze(1) * u - 0.5 * u.square())
+        out[shallow] = torch.log((0.5 * ws.unsqueeze(1) * weights * integrand).sum(1))
+    return out
 
 
 def interval_log_probability(mu, scale, lower, upper, *, finite_lower, finite_upper):
     """``log P(lower <= Y <= upper)`` for ``Y ~ Normal(mu, scale)``, stably.
 
-    Four cases, all in one function so a source cannot get a different noise model
-    merely by being uncensored:
+    Every observation kind goes through this one function, so a source cannot get a different
+    noise model merely by being uncensored:
 
-    * both bounds finite and distinct -- ``log(Phi(b) - Phi(a))``;
-    * ``upper`` infinite -- right-censored, ``log_ndtr(-a)``;
-    * ``lower`` infinite -- left-censored, ``log_ndtr(b)``;
-    * bounds equal -- a point observation, the Gaussian log density.
+    * both bounds open -- probability one, ``log P = 0`` (still differentiable);
+    * ``upper`` open -- right-censored, ``log_ndtr(-a)``;
+    * ``lower`` open -- left-censored, ``log_ndtr(b)``;
+    * bounds equal -- an exact point, the Gaussian log density;
+    * both finite and distinct -- the interval mass, by the first rule below that applies, where
+      ``a``, ``b`` are the standardized endpoints, ``w = (upper - lower) / scale`` is formed from
+      the RAW bounds (never from ``b - a``), and ``c = min(|a|, |b|)`` for a one-sided interval:
 
-    Open, point and interval rows are evaluated separately so an undefined
-    derivative in a discarded branch cannot contaminate a point or tail.
+      1. **straddles the mean** (``a < 0 < b``): ``log(erf(b/sqrt2)/2 + erf(-a/sqrt2)/2)``, a sum
+         of positive terms, so nothing cancels however narrow;
+      2. **one-sided and deep or narrow** (``c >= 1`` or ``w <= 1``): the quadrature of
+         :func:`_log_tail_integral`. A midpoint-density rule fails here in a way that depends on
+         BOTH width and depth, and a two-CDF difference loses the whole width once ``a`` and ``b``
+         round together (``mu = 1e4, sigma = 1e-3, [0, 5e-13]`` is such a case);
+      3. **one-sided, shallow and wide** (``c < 1`` and ``w > 1``): the two-branch log difference
+         of CDFs, which is well conditioned because both terms are O(1).
+
+    Rows are partitioned before any expression with an undefined derivative is evaluated.
+
+    **MPS.** The Apple backend has no float64 and no ``torch.special.log_ndtr``, so this
+    likelihood cannot be formed there at the precision it needs (or, as shipped before, at all).
+    It is a small per-row quantity, so for an MPS input it is evaluated on the CPU at float32 or wider
+    (float64 whenever the CPU has it) and the result is brought back as FLOAT32, the widest dtype MPS
+    holds and never narrower than float32 even for half-precision inputs; autograd flows through both
+    transfers. Bounds and flags may live on the host, and a float64 bound keeps its width into the CPU
+    evaluation. Elsewhere the side tensors are moved to ``mu``'s device before they are widened.
+
+    ``finite_lower`` / ``finite_upper`` are boolean tensors: an integer ``1`` is not "this bound is
+    finite", and bitwise ``&`` on integers would quietly compute something else.
     """
+    for flag_name, flag in (("finite_lower", finite_lower), ("finite_upper", finite_upper)):
+        require(isinstance(flag, torch.Tensor) and flag.dtype == torch.bool,
+                f"{flag_name} must be a boolean tensor, got {getattr(flag, 'dtype', type(flag).__name__)}")
+    if mu.device.type == "mps":
+        cpu = torch.device("cpu")
+        moved = interval_log_probability(
+            mu.to(cpu), scale.to(cpu), lower.to(cpu), upper.to(cpu),
+            finite_lower=finite_lower.to(cpu), finite_upper=finite_upper.to(cpu))
+        # A supported dtype for the transfer, never narrower than float32: the CPU result is already at
+        # least that wide, and an fp16 result would turn a finite log likelihood of -115199 into -inf.
+        # MPS has no float64, so a wider result would be refused by the transfer itself.
+        transfer = torch.float32 if moved.dtype == torch.float64 else torch.promote_types(moved.dtype, torch.float32)
+        # Cast on the CPU, THEN move: ``.to(device=..., dtype=...)`` is one op whose gradient is also one op, and that
+        # backward would widen the gradient to float64 on the MPS side, which cannot hold it.
+        return moved.to(transfer).to(mu.device)
     dtype = torch.float32
     for tensor in (mu, scale, lower, upper):
         dtype = torch.promote_types(dtype, tensor.dtype)
     with _full_precision_scope(mu.device):
-        # Subtracting two log-CDFs in the same extreme tail can discard a
-        # representable interval width even with a stable expm1 implementation.
-        work_dtype = dtype if mu.device.type == "mps" else torch.float64
+        work_dtype = torch.float64 if _supports_float64(mu.device) else dtype
+        # Transfer to the compute device first, THEN widen: an accelerator tensor cannot always be widened where it
+        # lives (MPS has no float64), and ``broadcast_tensors`` refuses operands on two devices.
+        # Two steps, not ``.to(device=..., dtype=...)``: that one op converts on the SOURCE device first (and its
+        # gradient does the reverse), which is exactly the float64-on-MPS failure.
+        def place(tensor):
+            return tensor.to(mu.device).to(work_dtype)
         mu, scale, lower, upper, finite_lower, finite_upper = torch.broadcast_tensors(
-            mu.to(work_dtype), scale.to(work_dtype), lower.to(work_dtype), upper.to(work_dtype),
-            finite_lower, finite_upper)
+            place(mu), place(scale), place(lower), place(upper), finite_lower.to(mu.device), finite_upper.to(mu.device))
         require(torch.isfinite(mu).all() and torch.isfinite(scale).all() and (scale > 0).all(),
                 "A Gaussian needs finite means and positive finite scales")
         require(torch.isfinite(lower[finite_lower]).all() and torch.isfinite(upper[finite_upper]).all(),
@@ -97,7 +236,7 @@ def interval_log_probability(mu, scale, lower, upper, *, finite_lower, finite_up
         scale = scale.clamp_min(MIN_OBSERVATION_SCALE)
         both = finite_lower & finite_upper
         require((lower[both] <= upper[both]).all(), "Inverted observation interval")
-        out = mu * 0.0 + scale * 0.0
+        out = mu * 0.0 + scale * 0.0                      # fully open rows: log 1, still connected
         right = finite_lower & ~finite_upper
         left = finite_upper & ~finite_lower
         out[right] = _log_ndtr((mu[right] - lower[right]) / scale[right])
@@ -108,21 +247,132 @@ def interval_log_probability(mu, scale, lower, upper, *, finite_lower, finite_up
         out[point] = -0.5 * z.square() - scale[point].log() - log_normalizer
 
         interval = both & (lower < upper)
-        a = (lower[interval] - mu[interval]) / scale[interval]
-        b = (upper[interval] - mu[interval]) / scale[interval]
-        width = (upper[interval] - lower[interval]) / scale[interval]
-        mid = a + 0.5 * width
-        # In this regime integration by midpoint has relative error < 1e-9.
-        # Computing width before centering preserves sub-ULP differences in z.
-        narrow = width * (1.0 + mid.abs()) < 1e-4
-        log_mass = torch.empty_like(a)
-        log_mass[narrow] = width[narrow].log() - 0.5 * mid[narrow].square() - log_normalizer
-        a, b = a[~narrow], b[~narrow]
-        small = _log_ndtr(torch.where(a >= 0, -b, a))
-        big = _log_ndtr(torch.where(a >= 0, -a, b))
-        log_mass[~narrow] = big + torch.log(-torch.expm1(small - big))
-        out[interval] = log_mass
+        if bool(interval.any()):
+            m, s = mu[interval], scale[interval]
+            a = (lower[interval] - m) / s
+            b = (upper[interval] - m) / s
+            width = (upper[interval] - lower[interval]) / s   # from the raw bounds, before centering
+            log_mass = torch.empty_like(a)
+            one_sided = (a >= 0) | (b <= 0)
+            quadrature = one_sided & ((torch.minimum(a.abs(), b.abs()) >= 1.0) | (width <= 1.0))
+            cdf_difference = one_sided & ~quadrature
+            straddle = ~one_sided
+            centered = straddle & (width <= _STRADDLE_QUADRATURE_WIDTH)
+            erf_sum = straddle & ~centered
+            if bool(centered.any()):
+                # Integrate the density about the interval's own centre. The erf form's mu
+                # gradient is phi(a) - phi(b), two O(1) terms that cancel for a narrow interval
+                # (true size ~ the standardized midpoint); here every term is already small.
+                x, nodes_w = _gauss_legendre(a.dtype, a.device)
+                half = 0.5 * width[centered]
+                # The standardised midpoint, from the two standardised endpoints. The sum of the RAW
+                # endpoints rounds away the interval's offset from the mean when the interval is tiny
+                # next to ``mu`` (``mu = 1e11`` and a few ulp of width gave a location gradient of ~0).
+                centre = 0.5 * (a[centered] + b[centered])
+                points = centre.unsqueeze(1) + half.unsqueeze(1) * x
+                log_mass[centered] = (torch.log(half) - log_normalizer + torch.log(
+                    (nodes_w * torch.exp(-0.5 * points.square())).sum(1)))
+            if bool(erf_sum.any()):
+                root_two = math.sqrt(2.0)
+                log_mass[erf_sum] = torch.log(0.5 * (torch.special.erf(b[erf_sum] / root_two)
+                                                     + torch.special.erf(-a[erf_sum] / root_two)))
+            if bool(quadrature.any()):
+                closer = torch.where(a[quadrature] >= 0, a[quadrature], -b[quadrature])
+                log_mass[quadrature] = (-0.5 * closer.square() - log_normalizer
+                                        + _log_tail_integral(closer, width[quadrature]))
+            if bool(cdf_difference.any()):
+                near = torch.where(a[cdf_difference] >= 0, a[cdf_difference], -b[cdf_difference])
+                big = _log_ndtr(-near)
+                small = _log_ndtr(-(near + width[cdf_difference]))
+                log_mass[cdf_difference] = big + torch.log(-torch.expm1(small - big))
+            out[interval] = log_mass
         return out.to(dtype)
+
+
+def _validated_weights(mask, rows, *, name="mask"):
+    """Per-entry weights as a floating tensor: finite, nonnegative, one per entry.
+
+    ``mask`` is a weight, not a flag. A boolean mask is accepted as 0/1 weights. NaN, infinity
+    and negative values are refused rather than interpreted, because ``NaN > 0`` is false and an
+    entry with a NaN weight would be silently treated as absent.
+    """
+    weights = torch.as_tensor(mask)
+    require(weights.dim() == 1 and weights.shape[0] == rows,
+            f"{name} needs one weight per entry: expected {rows}, got shape {tuple(weights.shape)}")
+    if weights.dtype == torch.bool:
+        weights = weights.to(torch.float32)
+    require(weights.is_floating_point() or weights.dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8),
+            f"{name} must be numeric weights, got dtype {weights.dtype}")
+    weights = weights.to(torch.float32) if not weights.is_floating_point() else weights
+    require(bool(torch.isfinite(weights).all()) and bool((weights >= 0).all()),
+            f"Invalid {name}: weights must be finite and nonnegative")
+    return weights
+
+
+_INTEGRAL_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+
+
+def _index_vector(values, rows, *, name):
+    """``values`` as a one-dimensional integral tensor with one entry per row (``rows`` or any length).
+
+    Booleans, floats and complex numbers are refused rather than coerced: ``True`` is not assay 1, and
+    ``torch.tensor([0.9]).long()`` is not assay 0. A Python list is inspected element by element for the
+    same reason (``[0, True]`` is silently ``[0, 1]`` once it is a tensor). A NumPy boolean is a boolean too:
+    ``[0, np.bool_(True)]`` is refused HERE with this message rather than reaching ``torch.as_tensor``, which
+    raises a bare ``TypeError`` on some NumPy versions and may promote it silently on others. Only the VECTOR is
+    judged here; the values of rows that carry no weight are unused placeholders and are never looked at.
+    """
+    if isinstance(values, (list, tuple)):
+        require(not any(isinstance(value, (bool, np.bool_)) for value in values),
+                f"{name} must hold integers, not booleans")
+    tensor = torch.as_tensor(values)
+    require(tensor.dim() == 1,
+            f"{name} must be an aligned one-dimensional vector, got shape {tuple(tensor.shape)}")
+    require(tensor.dtype in _INTEGRAL_DTYPES, f"{name} must hold integers, got dtype {tensor.dtype}")
+    if rows is not None:
+        require(tensor.shape[0] == rows,
+                f"{name} needs one entry per row: expected {rows}, got {tuple(tensor.shape)}")
+    return tensor
+
+
+def _aligned(tensor, rows, *, name):
+    tensor = torch.as_tensor(tensor)
+    require(tensor.dim() == 1 and tensor.shape[0] == rows,
+            f"{name} must be an aligned one-dimensional vector of {rows} entries, got {tuple(tensor.shape)}")
+    return tensor
+
+
+def _flag_vector(flags, rows, *, name):
+    """``flags`` as an aligned one-dimensional BOOLEAN vector: an integer 1 is not a flag.
+
+    A Python list or tuple is judged by its ELEMENTS and built as a boolean tensor, because ``torch.as_tensor`` decides
+    for itself what an empty list is (float32: it would refuse a valid empty batch) and raises a bare ``TypeError`` on
+    a list of NumPy booleans."""
+    if isinstance(flags, (list, tuple)):
+        require(all(isinstance(flag, (bool, np.bool_)) for flag in flags), f"{name} must hold booleans")
+        flags = torch.tensor([bool(flag) for flag in flags], dtype=torch.bool)
+    flags = _aligned(flags, rows, name=name)
+    require(flags.dtype == torch.bool, f"{name} must be a boolean vector, got dtype {flags.dtype}")
+    return flags
+
+
+def _where(tensor, active):
+    """``tensor`` restricted to the active rows, with the Boolean mask on the device the tensor lives on."""
+    return tensor[active.to(tensor.device)]
+
+
+def _weighted_mean(values, weights):
+    """``sum(w v) / sum(w)`` with the sum accumulated in float64 wherever the device has it.
+
+    The mean is over the ACTIVE weight sum, so fractional weights that add to less than one (twelve
+    weights of 1/12, or a single 0.25) are not shrunk by a divisor floored at one. Accumulating in
+    float64 keeps an fp16/bf16 representation, or an AMP region, from deciding the last digits of
+    a loss that was computed in float32. Where float64 is unavailable (MPS) the sum is still formed in
+    at least float32: a half-precision running sum overflows at 65504 and rounds long before that.
+    """
+    work = torch.float64 if _supports_float64(values.device) else torch.promote_types(values.dtype, torch.float32)
+    w = weights.to(device=values.device, dtype=work)
+    return ((values.to(work) * w).sum() / w.sum()).to(values.dtype)
 
 
 class ObservationHeads(torch.nn.Module):
@@ -179,7 +429,8 @@ class ObservationHeads(torch.nn.Module):
         return self.score(self.trunk(representation)).squeeze(-1)
 
     def assay_scale(self, assay_indices):
-        return torch.exp(self.log_scale.index_select(0, assay_indices))
+        """The learned noise scale per assay, floored in log space before exponentiation."""
+        return torch.exp(self.log_scale.index_select(0, assay_indices).clamp_min(LOG_MIN_OBSERVATION_SCALE))
 
     # -- likelihoods -------------------------------------------------------
     def ordinal_log_probabilities(self, latent):
@@ -232,16 +483,32 @@ class ObservationHeads(torch.nn.Module):
             return torch.cat([at_or_below[:, :1], interior, above[:, -1:]], dim=1)
 
     def ordinal_loss(self, representation, classes, mask):
-        """Cumulative-logit negative log likelihood over ``ordinal_classes`` bins."""
-        latent = self.latent(representation)
-        if mask.sum() == 0:
+        """Cumulative-logit negative log likelihood over ``ordinal_classes`` bins.
+
+        ``mask`` is a per-row **weight** (a boolean is read as 0/1). Rows with zero weight are
+        removed BEFORE the projection: a zero multiplied into a NaN input row still poisons the
+        shared weights in backward (``0 * nan``), so ineligible rows must never reach
+        ``self.latent``. The loss is the weight-normalised mean over the active rows, and the
+        returned count is the number of positive-weight rows. Labels of active rows must be integers
+        inside ``[0, ordinal_classes)``: an out-of-range label is an error, not a clamp.
+        """
+        rows = representation.shape[0]
+        weights = _validated_weights(mask, rows)
+        active = weights > 0
+        # Everything the active rows say is judged BEFORE the shared projection runs.
+        labels = _index_vector(classes, rows, name="classes")
+        active_labels = _where(labels, active).to(dtype=torch.long)
+        require(bool(((active_labels >= 0) & (active_labels < self.ordinal_classes)).all()),
+                f"An active ordinal label lies outside [0, {self.ordinal_classes}): "
+                f"{active_labels[(active_labels < 0) | (active_labels >= self.ordinal_classes)][:3].tolist()}")
+        latent = self.latent(_where(representation, active))
+        if not bool(active.any()):
             return differentiable_zero(latent), 0
+        require(bool(torch.isfinite(latent).all()),
+                "A positive-weight ordinal row produced a nonfinite latent; give it zero weight or fix the input")
         log_probabilities = self.ordinal_log_probabilities(latent)
-        picked = log_probabilities.gather(1, classes.unsqueeze(1).clamp(
-            0, self.ordinal_classes - 1)).squeeze(1)
-        weights = mask.to(picked.dtype)
-        per_row = -picked * weights
-        return per_row.sum() / torch.clamp(weights.sum(), min=1.0), int(mask.sum())
+        picked = log_probabilities.gather(1, active_labels.to(latent.device).unsqueeze(1)).squeeze(1)
+        return -_weighted_mean(picked, _where(weights, active)), int(active.sum())
 
     def interval_loss(self, representation, lower, upper, finite_lower, finite_upper,
                       assay_indices, mask, *, reported=None):
@@ -264,27 +531,43 @@ class ObservationHeads(torch.nn.Module):
         float32 and ``int()`` of that is 0. A caller that needs a construct count (the
         accumulator's unit) counts distinct constructs itself.
         """
-        require(torch.isfinite(mask).all() and (mask >= 0).all(), "Invalid replicate weight")
+        rows = representation.shape[0]
+        mask = _validated_weights(mask, rows, name="replicate weight")
         active = mask > 0
+        ids = _index_vector(assay_indices, rows, name="assay_indices")
+        lower, upper = _aligned(lower, rows, name="lower"), _aligned(upper, rows, name="upper")
+        finite_lower = _flag_vector(finite_lower, rows, name="finite_lower")
+        finite_upper = _flag_vector(finite_upper, rows, name="finite_upper")
+        active_ids = _where(ids, active).to(device=self.log_scale.device, dtype=torch.long)
+        require(bool(((active_ids >= 0) & (active_ids < len(self.assays))).all()),
+                f"An active observation names an assay outside the {len(self.assays)} enrolled: "
+                f"{active_ids[(active_ids < 0) | (active_ids >= len(self.assays))][:3].tolist()}")
         # Exclude ineligible rows before the projection as well as the likelihood.
         # Backpropagating a zero weight through a NaN input still poisons weight gradients.
-        latent = self.latent(representation[active])
+        latent = self.latent(_where(representation, active))
         if not bool(active.any()):
             return latent.sum(), 0
         precision = torch.promote_types(torch.float32, torch.promote_types(lower.dtype, upper.dtype))
-        log_scale = self.log_scale.index_select(0, assay_indices[active])
+        if not _supports_float64(self.log_scale.device):
+            # The SCALE lives on this device, and MPS cannot hold float64: widening it to match host float64 bounds
+            # raised ``Cannot convert a MPS Tensor to float64``. Only the scale is capped. The bounds are left
+            # exactly as given, so the CPU fallback in ``interval_log_probability`` still sees their full width
+            # (a float64 interval ``[1, 1 + 2**-30]`` collapses to a point if it is narrowed to float32).
+            precision = torch.float32
+        # Floor in log space BEFORE exponentiating: below log(1e-3) - 87 the float32 exp is exactly
+        # zero, and a scale of zero is not a small noise level but an invalid Gaussian.
+        log_scale = self.log_scale.index_select(0, active_ids).clamp_min(LOG_MIN_OBSERVATION_SCALE)
         scale = log_scale.to(torch.promote_types(log_scale.dtype, precision)).exp()
         if reported is not None:
             extra = torch.as_tensor(reported, dtype=scale.dtype, device=scale.device)
-            extra = extra.expand_as(mask)[active]
+            extra = _where(extra.expand_as(mask), active)
             extra = torch.where(torch.isfinite(extra) & (extra > 0), extra,
                                 torch.zeros_like(extra))
             scale = torch.hypot(scale, extra)
         log_probability = interval_log_probability(
-            latent, scale, lower[active], upper[active],
-            finite_lower=finite_lower[active], finite_upper=finite_upper[active])
-        weights = mask[active].to(log_probability.dtype)
-        return -(log_probability * weights).sum() / weights.sum(), int(active.sum())
+            latent, scale, _where(lower, active), _where(upper, active),
+            finite_lower=_where(finite_lower, active), finite_upper=_where(finite_upper, active))
+        return -_weighted_mean(log_probability, _where(mask, active)), int(active.sum())
 
     def enrichment_loss(self, representation, left_rows, right_rows, mask):
         """Within-study pairwise ordering: ``softplus(-(f(left) - f(right)))``.
@@ -292,13 +575,97 @@ class ObservationHeads(torch.nn.Module):
         ``left`` is the more-enriched member of each pair. Deliberately a ranking
         loss: an enrichment ratio and a titration KD do not share a scale, and the
         only claim this source supports is an ordering within its own study.
+
+        ``mask`` is a per-pair weight. Only the representation rows that an ACTIVE pair
+        references are projected (each once), so an inactive pair, or a row no active pair
+        mentions, cannot leak ``0 * nan`` gradients into the shared head. The loss is the
+        weight-normalised mean over active pairs; the count is the number of positive-weight pairs.
         """
-        latent = self.latent(representation)
-        if mask.sum() == 0:
-            return differentiable_zero(latent), 0
-        margin = latent.index_select(0, left_rows) - latent.index_select(0, right_rows)
-        per_pair = torch.nn.functional.softplus(-margin) * mask
-        return per_pair.sum() / torch.clamp(mask.sum(), min=1.0), int(mask.sum())
+        # Rank first (a scalar has no ``shape[0]``), then dtype, then alignment: all before any projection.
+        left = _index_vector(left_rows, None, name="left_rows")
+        right = _index_vector(right_rows, None, name="right_rows")
+        require(left.shape == right.shape,
+                f"left_rows and right_rows must be aligned one-dimensional vectors, got "
+                f"{tuple(left.shape)} and {tuple(right.shape)}")
+        weights = _validated_weights(mask, left.shape[0], name="pair weight")
+        active = weights > 0
+        if not bool(active.any()):
+            return differentiable_zero(self.latent(representation[:0])), 0
+        left = _where(left, active).to(device=representation.device, dtype=torch.long)
+        right = _where(right, active).to(device=representation.device, dtype=torch.long)
+        bad = (left < 0) | (left >= representation.shape[0]) | (right < 0) | (right >= representation.shape[0])
+        require(not bool(bad.any()),
+                f"An active pair references a row outside [0, {representation.shape[0]}): "
+                f"{torch.cat([left[bad], right[bad]])[:3].tolist()}")
+        referenced = torch.unique(torch.cat([left, right]))          # sorted, each row once
+        latent = self.latent(representation[referenced])
+        require(bool(torch.isfinite(latent).all()),
+                "A row referenced by a positive-weight pair produced a nonfinite latent; give the pair "
+                "zero weight or fix the input")
+        # The margin is formed in at least float32, and with autocast off: an fp16 latent of +-40000 is
+        # fine, but the difference of two of them is not, and ``softplus`` of an infinite margin is not a
+        # loss. The subtraction and the softplus share one full-precision scope.
+        with _full_precision_scope(latent.device):
+            wide = latent.to(torch.promote_types(latent.dtype, torch.float32))
+            margin = wide[torch.searchsorted(referenced, left)] - wide[torch.searchsorted(referenced, right)]
+            per_pair = torch.nn.functional.softplus(-margin)
+        return _weighted_mean(per_pair, _where(weights, active)), int(active.sum())
+
+    FORMAT = "observation-heads/1"
+
+    def checkpoint_state(self):
+        """``(state, meta)``. ``meta`` names the assay each ``log_scale`` entry belongs to.
+
+        ``log_scale`` is indexed by assay *position*, so two heads with the same number of assays
+        and different names have identically shaped tables whose entries mean different things.
+        """
+        return ({key: value.detach().clone() for key, value in self.state_dict().items()},
+                {"format": self.FORMAT, "assays": list(self.assays),
+                 "ordinal_classes": self.ordinal_classes})
+
+    def load_checkpoint_state(self, state, meta):
+        """Restore :meth:`checkpoint_state`, refusing any mismatch BEFORE a tensor is copied.
+
+        The assay order must match exactly: a head built from the same names in another order has
+        a different ``log_scale`` indexing, and silently permuting a learned noise scale between
+        studies is the failure this guards. Nothing here reorders by name.
+        """
+        require(isinstance(meta, dict) and meta.get("format") == self.FORMAT,
+                f"observation-head checkpoint format {None if not isinstance(meta, dict) else meta.get('format')!r} "
+                f"is not {self.FORMAT!r}")
+        missing = [name for name in ("assays", "ordinal_classes") if name not in meta]
+        require(not missing,
+                f"The observation-head checkpoint's metadata is missing {missing}; without the assay "
+                "order its per-assay noise scales cannot be matched to this head's studies")
+        require(isinstance(state, dict) and all(isinstance(v, torch.Tensor) for v in state.values()),
+                "The observation-head checkpoint state is not a flat mapping of tensors")
+        # A string is iterable: ``list("ab") == ["a", "b"]`` would pass a head built from the assays
+        # "a" and "b" a checkpoint whose assay field is the TEXT "ab". The field must be a sequence.
+        require(isinstance(meta["assays"], (list, tuple)) and all(isinstance(a, str) for a in meta["assays"])
+                and list(meta["assays"]) == list(self.assays),
+                f"The checkpoint's assays {meta.get('assays')!r} are not this head's {list(self.assays)}; "
+                "the per-assay noise scale would be applied to the wrong studies")
+        require(meta.get("ordinal_classes") == self.ordinal_classes,
+                f"The checkpoint has {meta.get('ordinal_classes')} ordinal classes, this head "
+                f"{self.ordinal_classes}")
+        expected = self.state_dict()
+        require(isinstance(state, dict) and set(state) == set(expected),
+                f"The checkpoint's keys differ from the head's: missing "
+                f"{sorted(set(expected) - set(state))[:6]}, unexpected {sorted(set(state) - set(expected))[:6]}")
+        for key, value in expected.items():
+            require(tuple(state[key].shape) == tuple(value.shape),
+                    f"{key} has shape {tuple(state[key].shape)}, the head holds {tuple(value.shape)}")
+            # ``load_state_dict`` casts into the receiver without a word; a wider tensor would be
+            # rounded. Same dtype, or one that loses nothing, is the only thing that loads.
+            require(state[key].dtype == value.dtype
+                    or (state[key].dtype.is_floating_point and value.dtype.is_floating_point
+                        and torch.finfo(state[key].dtype).eps >= torch.finfo(value.dtype).eps
+                        and torch.finfo(state[key].dtype).max <= torch.finfo(value.dtype).max
+                        and torch.finfo(state[key].dtype).tiny >= torch.finfo(value.dtype).tiny),
+                    f"{key} is {state[key].dtype} and the head holds {value.dtype}; loading would "
+                    "silently round it")
+        self.load_state_dict(state, strict=True)
+        return {"format": self.FORMAT, "keys": len(state)}
 
     def document(self):
         return {"assays": list(self.assays), "ordinal_classes": self.ordinal_classes,

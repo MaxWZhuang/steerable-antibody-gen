@@ -46,20 +46,89 @@ DEFAULT_K_VALUES = (32, 100, 1000)
 AUROC_UNDEFINED = "auroc_undefined_single_class"
 
 
+def _is_integer(value):
+    """A genuine integer: ``True`` is not one, and neither is ``2.0``."""
+    return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_))
+
+
+def _scores(scores, name="scores"):
+    """A finite one-dimensional float64 vector, or a refusal that names what is wrong.
+
+    Validation comes BEFORE any conversion, sort or early return: ``bool(nan)`` is true, a NaN in
+    an argsort lands at an arbitrary end, and a rank statistic of a nonfinite vector is a
+    number about nothing.
+    """
+    # ``np.asarray([0.9, True])`` is a float array: a boolean among numbers is coerced before any
+    # dtype check can see it, so a list is inspected element by element first.
+    if isinstance(scores, (list, tuple)):
+        require(not any(isinstance(entry, (bool, np.bool_)) for entry in scores),
+                f"{name} must be numeric; a boolean entry is refused (it would be read as 0.0 or 1.0)")
+    values = np.asarray(scores)
+    require(values.ndim == 1, f"{name} must be a one-dimensional array, got shape {values.shape}")
+    require(values.dtype.kind in "iuf",
+            f"{name} must be numeric; got dtype {values.dtype} (strings, objects and booleans are refused)")
+    values = values.astype(np.float64)
+    require(bool(np.isfinite(values).all()), f"{name} must be finite; found NaN or infinity")
+    return values
+
+
 def _positives(labels):
+    """Binary labels as a boolean vector: booleans, or numeric 0/1. Nothing else is a label."""
     values = np.asarray(labels)
+    require(values.ndim == 1, f"labels must be a one-dimensional array, got shape {values.shape}")
     if values.dtype == bool:
         return values
-    require(bool(np.isin(values, (0, 1)).all()), "Binary labels must be 0/1 or boolean")
+    require(values.dtype.kind in "iuf",
+            f"Binary labels must be boolean or numeric 0/1; got dtype {values.dtype}")
+    require(bool(np.isin(values, (0, 1)).all()),
+            "Binary labels must be 0/1 or boolean; NaN, infinity and any other value are refused")
     return values.astype(bool)
+
+
+def _aligned(scores, labels):
+    """Validated ``(scores, labels)`` of equal length."""
+    values, positive = _scores(scores), _positives(labels)
+    require(values.shape == positive.shape,
+            f"Scores and labels must align: {values.size} scores, {positive.size} labels")
+    return values, positive
+
+
+def _keys(values, size, name):
+    """A one-dimensional identity or stratum vector aligned to ``size`` rows, with no missing entry."""
+    keys = np.asarray(values)
+    require(keys.ndim == 1 and keys.size == size,
+            f"{name} must be one entry per row: expected {size}, got shape {keys.shape}")
+    require(keys.dtype.kind != "O", f"{name} must not contain missing or mixed-type entries")
+    # Finiteness only where the dtype is numeric, and BEFORE any conversion to strings: once
+    # ``inf`` has become the text "inf" it is an ordinary identity or stratum.
+    require(not (keys.dtype.kind == "f" and not np.isfinite(keys).all()),
+            f"{name} must not contain NaN or infinity")
+    return keys
+
+
+def _count(value, name, *, minimum):
+    require(_is_integer(value) and int(value) >= minimum,
+            f"{name} must be an integer >= {minimum}, got {value!r}")
+    return int(value)
+
+
+def _confidence(value):
+    require(isinstance(value, (int, float, np.floating)) and not isinstance(value, (bool, np.bool_))
+            and np.isfinite(value) and 0.0 < float(value) < 1.0,
+            f"confidence must be strictly between 0 and 1, got {value!r}")
+    return float(value)
+
+
+def _top_k(k):
+    """A genuine positive integer count. ``True``, ``0``, negatives and floats are not one."""
+    require(_is_integer(k) and int(k) >= 1, f"top-k requires an integer k >= 1, got {k!r}")
+    return int(k)
 
 
 def auroc(scores, labels):
     """Tie-aware AUROC by average ranks. ``None`` when only one class is present."""
     from scipy.stats import rankdata
-    values = np.asarray(scores, dtype=np.float64)
-    positive = _positives(labels)
-    require(values.shape == positive.shape, "Scores and labels must align")
+    values, positive = _aligned(scores, labels)
     n_pos = int(positive.sum())
     n_neg = int(positive.size - n_pos)
     if n_pos == 0 or n_neg == 0:
@@ -75,8 +144,7 @@ def average_precision(scores, labels):
     a block. A constant scorer therefore returns exactly the prevalence -- not
     0.5, which is the AUROC null and a different number.
     """
-    values = np.asarray(scores, dtype=np.float64)
-    positive = _positives(labels)
+    values, positive = _aligned(scores, labels)
     n_pos = int(positive.sum())
     if n_pos == 0:
         return 0.0
@@ -93,11 +161,13 @@ def average_precision(scores, labels):
 
 
 def precision_at_k(scores, labels, sequences, k):
-    """Deterministic top-k precision: ``(-score, sequence)`` ordering, no random tie-break."""
-    values = np.asarray(scores, dtype=np.float64)
-    positive = _positives(labels)
-    keys = np.asarray(sequences, dtype=str)
-    require(keys.shape == values.shape, "One sequence per score is required for a stable top-k")
+    """Deterministic top-k precision: ``(-score, sequence)`` ordering, no random tie-break.
+
+    ``None`` (unavailable) when the cohort has fewer than ``k`` rows; an invalid ``k`` is refused.
+    """
+    k = _top_k(k)
+    values, positive = _aligned(scores, labels)
+    keys = _keys(sequences, values.size, "sequences").astype(str)
     if k > values.size:
         return None
     order = np.lexsort((keys, -values))[:k]
@@ -106,10 +176,10 @@ def precision_at_k(scores, labels, sequences, k):
 
 def rank_metrics(scores, labels, sequences, *, k_values=DEFAULT_K_VALUES):
     """The single metric function. Every scorer and every stratum goes through it."""
-    values = np.asarray(scores, dtype=np.float64)
-    positive = _positives(labels)
+    values, positive = _aligned(scores, labels)
     require(values.size > 0, "rank_metrics needs at least one row")
-    require(bool(np.isfinite(values).all()), "Nonfinite score")
+    _keys(sequences, values.size, "sequences")
+    k_values = tuple(_top_k(k) for k in k_values)
     n_pos = int(positive.sum())
     document = {
         "n": int(values.size), "positives": n_pos, "negatives": int(values.size - n_pos),
@@ -125,6 +195,97 @@ def rank_metrics(scores, labels, sequences, *, k_values=DEFAULT_K_VALUES):
     if document["distinct_scores"] == 1:
         document["constant_scorer"] = True
     return document
+
+
+def measured_cohort(frame_ids, outcomes, *, exclusions=None):
+    """The prespecified cohort one comparison is scored on, with every denominator kept.
+
+    A missing assay is a legitimate experimental outcome, not a reason to shrink the table. The
+    frame is the ordered set of identities fixed BEFORE any outcome was read. Each is exactly
+    one of: excluded for a stated reason, measured (``True``/``False``), or unknown (eligible
+    but unmeasured). Unknown is not negative, and it is never deleted from inside a metric,
+    where it would flatter whichever arm happened to be missing the hard cases.
+
+    ``outcomes`` maps identity to ``True``/``False``/``None``; an identity absent from it is
+    unmeasured. Outcomes for identities outside the frame are counted, not scored.
+    """
+    from collections.abc import Mapping
+    require(not isinstance(frame_ids, (str, bytes)), "frame_ids must be a sequence of identities, not one string")
+    ids = list(frame_ids)
+    require(ids and all(isinstance(i, str) and i for i in ids), "The frame needs nonempty string identities")
+    require(len(set(ids)) == len(ids), "The frame lists an identity more than once")
+    require(isinstance(outcomes, Mapping), "outcomes must map identity to a measured boolean or None")
+    exclusions = dict(exclusions or {})
+    require(set(exclusions) <= set(ids), f"Exclusions name identities outside the frame: "
+                                         f"{sorted(set(exclusions) - set(ids))[:3]}")
+    require(all(isinstance(r, str) and r.strip() for r in exclusions.values()),
+            "Every exclusion needs a stated reason")
+    eligible, measured, unknown, positives = [], [], [], []
+    for identity in ids:
+        if identity in exclusions:
+            continue
+        eligible.append(identity)
+        outcome = outcomes.get(identity)
+        require(outcome is None or isinstance(outcome, (bool, np.bool_)),
+                f"The outcome for {identity!r} must be a measured boolean or None, got {outcome!r}")
+        if outcome is None:
+            unknown.append(identity)
+            continue
+        measured.append(identity)
+        if bool(outcome):
+            positives.append(identity)
+    reasons = {}
+    for reason in exclusions.values():
+        reasons[reason] = reasons.get(reason, 0) + 1
+    return {"frame": ids, "eligible": eligible, "measured": measured, "unknown": unknown,
+            "positives": positives, "excluded": exclusions, "exclusion_reasons": reasons,
+            "counts": {"frame": len(ids), "excluded": len(exclusions), "eligible": len(eligible),
+                       "measured": len(measured), "unknown": len(unknown),
+                       "positives": len(positives),
+                       "outcomes_outside_frame": len(set(outcomes) - set(ids))},
+            "note": "unknown (eligible, unmeasured) is not negative; denominators are the counts above"}
+
+
+def rank_arms_on_cohort(cohort, arms, *, k_values=DEFAULT_K_VALUES):
+    """Rank every arm on the SAME measured identities, refusing an arm that did not score them all.
+
+    ``arms`` maps arm name to ``{identity: score}``. An arm must score every eligible identity:
+    one that skipped a hard case would otherwise be compared on an easier cohort and look
+    better. Scores for identities outside the eligible set are ignored and counted.
+    """
+    from collections.abc import Mapping
+    require(isinstance(arms, Mapping) and arms, "arms must map each arm name to its identity scores")
+    # Everything that could be refused is refused BEFORE the measured subset is selected, so a bad
+    # request or a bad score cannot be hidden by the subset (or an empty one) never reaching it:
+    # the requested k first, then every ELIGIBLE candidate's score for every arm, measured or not.
+    k_values = tuple(_top_k(k) for k in k_values)
+    eligible, measured = cohort["eligible"], cohort["measured"]
+    for name, scores in arms.items():
+        require(isinstance(scores, Mapping), f"Arm {name!r} must map identity to score")
+        missing = [i for i in eligible if i not in scores]
+        require(not missing, f"Arm {name!r} has no score for {len(missing)} eligible identit"
+                             f"{'y' if len(missing) == 1 else 'ies'}, e.g. {missing[:3]}; every arm "
+                             "must be scored on the same eligible identities")
+        if eligible:
+            _scores([scores[i] for i in eligible], name=f"Arm {name!r} scores for the eligible identities")
+    report = {"cohort": {"counts": dict(cohort["counts"]),
+                         "exclusion_reasons": dict(cohort["exclusion_reasons"]),
+                         "unknown": list(cohort["unknown"])},
+              "arms": {}}
+    positives = set(cohort["positives"])
+    for name, scores in arms.items():
+        ignored = len(set(scores) - set(eligible))
+        # The denominators this arm was held to: every eligible identity was scored and checked,
+        # including the unknown ones that no metric below will read.
+        coverage = {"eligible_scored": len(eligible), "unknown_scored": len(cohort["unknown"]),
+                    "ignored_scores": ignored}
+        if not measured:
+            report["arms"][name] = {"status": "no measured identities", **coverage}
+            continue
+        block = rank_metrics([scores[i] for i in measured], [i in positives for i in measured],
+                             measured, k_values=k_values)
+        report["arms"][name] = {**block, **coverage}
+    return report
 
 
 def require_reference_diagnostics(records, artifacts):
@@ -175,8 +336,10 @@ def implicit_reward_metrics(policy_scores, reference_scores, labels, sequences, 
     and that rule is unchanged; picking whichever scoring rule ranks best would be
     the selection-on-the-outcome this whole protocol is arranged to avoid.
     """
-    left = np.asarray(policy_scores, dtype=np.float64)
-    right = np.asarray(reference_scores, dtype=np.float64)
+    # Each side is validated before the subtraction: ``inf - inf`` is NaN and ``True - 0.5`` is a
+    # number, and neither says anything about the policy.
+    left = _scores(policy_scores, name="policy scores")
+    right = _scores(reference_scores, name="reference scores")
     require(left.shape == right.shape, "Policy and reference scores must align")
     document = rank_metrics(left - right, labels, sequences, k_values=k_values)
     document["scoring_rule"] = "policy_minus_reference_log_density"
@@ -193,10 +356,9 @@ def stratified_metrics(scores, labels, sequences, strata, *, k_values=(32,), cat
     stratum then shows up as ``n: 0`` instead of silently vanishing from the
     table, which is how a missing population becomes invisible.
     """
-    keys = np.asarray(strata, dtype=str)
-    values = np.asarray(scores, dtype=np.float64)
-    positive = _positives(labels)
-    sequence_array = np.asarray(sequences, dtype=str)
+    values, positive = _aligned(scores, labels)
+    keys = _keys(strata, values.size, "strata").astype(str)
+    sequence_array = _keys(sequences, values.size, "sequences").astype(str)
     wanted = sorted(set(keys.tolist()) | set(categories or ()))
     out = {}
     for key in wanted:
@@ -218,10 +380,13 @@ def bootstrap_paired_differences(score_map, labels, sequences, pairs, *, draws=1
     claimed.
     """
     positive = _positives(labels)
-    keys = np.asarray(sequences, dtype=str)
+    keys = _keys(sequences, positive.size, "sequences").astype(str)
     needed = sorted({name for pair in pairs for name in pair})
     for name in needed:
         require(name in score_map, f"Bootstrap needs a score vector for {name!r}")
+    score_map = {name: _aligned(score_map[name], positive)[0] for name in needed}
+    draws = _count(draws, "draws", minimum=0)
+    confidence = _confidence(confidence)
     rng = np.random.default_rng(seed)
     total = positive.size
     # The OBSERVED difference is computed once on the original sample. The mean of
@@ -247,6 +412,7 @@ def bootstrap_paired_differences(score_map, labels, sequences, pairs, *, draws=1
             collected[f"{a}_minus_{b}"]["average_precision"].append(cache[a][1] - cache[b][1])
     low, high = (1 - confidence) / 2 * 100, (1 + confidence) / 2 * 100
     summary = {"draws_requested": int(draws), "draws_used": usable, "confidence": confidence,
+               "inference": "disabled: zero draws requested" if draws == 0 else "enabled",
                "observed_is": "difference on the original sample, not the bootstrap mean",
                "differences": {}}
     metric_position = {"auroc": 0, "average_precision": 1}
@@ -271,15 +437,34 @@ def bootstrap_paired_differences(score_map, labels, sequences, pairs, *, draws=1
 # correlation with bootstrap interval
 # ---------------------------------------------------------------------------
 
-def spearman(x, y):
-    from scipy.stats import rankdata
-    a = np.asarray(x, dtype=np.float64)
-    b = np.asarray(y, dtype=np.float64)
+def _paired_vectors(x, y):
+    """Validated aligned finite vectors for a rank correlation, or a refusal.
+
+    The pair-count contract is unchanged (at least three aligned pairs). What is new is that
+    nonfinite input is refused rather than ranked: ``rankdata`` propagates NaN, the resulting
+    coefficient is NaN, and every comparison against it is false.
+    """
+    a, b = _scores(x, "x"), _scores(y, "y")
     require(a.shape == b.shape and a.size >= 3, "Spearman needs at least three aligned pairs")
+    return a, b
+
+
+def spearman(x, y):
+    """Spearman rho, or ``None`` when either vector is constant (a ranking that does not exist)."""
+    from scipy.stats import rankdata
+    a, b = _paired_vectors(x, y)
     ra, rb = rankdata(a), rankdata(b)
     if np.std(ra) == 0 or np.std(rb) == 0:
         return None
     return float(np.corrcoef(ra, rb)[0, 1])
+
+
+def _constant_reason(a, b):
+    if np.ptp(a) == 0:
+        return "x is constant, so its ranking is undefined"
+    if np.ptp(b) == 0:
+        return "y is constant, so its ranking is undefined"
+    return None
 
 
 def bootstrap_spearman(x, y, *, draws=2000, seed, confidence=0.95):
@@ -288,10 +473,24 @@ def bootstrap_spearman(x, y, *, draws=2000, seed, confidence=0.95):
     A permutation distribution answers a different question (what rho looks like
     under no association) and its quantiles are a null interval, not a CI. If a
     permutation p-value is wanted it is computed separately and named separately.
+
+    Every requested draw is accounted for. Resampling a small or tied cohort can produce a
+    degenerate draw whose rho is undefined; those are counted (``draws_undefined``) and the
+    interval says whether it describes all draws or only the usable ones. Zero draws is allowed
+    and reports inference as disabled. A constant input has no observed rho, so nothing is drawn.
     """
-    a = np.asarray(x, dtype=np.float64)
-    b = np.asarray(y, dtype=np.float64)
+    a, b = _paired_vectors(x, y)
+    draws = _count(draws, "draws", minimum=0)
+    confidence = _confidence(confidence)
     point = spearman(a, b)
+    base = {"spearman": point, "n": int(a.size), "draws_requested": draws, "draws_used": 0,
+            "draws_undefined": 0, "confidence": confidence, "ci_low": None, "ci_high": None,
+            "interval_kind": "bootstrap_percentile_confidence_interval"}
+    if point is None:
+        return {**base, "inference": "undefined", "ci_status": "observed_undefined",
+                "undefined_reason": _constant_reason(a, b)}
+    if draws == 0:
+        return {**base, "inference": "disabled: zero draws requested", "ci_status": "disabled"}
     rng = np.random.default_rng(seed)
     samples = []
     for _ in range(draws):
@@ -300,25 +499,43 @@ def bootstrap_spearman(x, y, *, draws=2000, seed, confidence=0.95):
         if value is not None:
             samples.append(value)
     low, high = (1 - confidence) / 2 * 100, (1 + confidence) / 2 * 100
-    return {"spearman": point, "n": int(a.size), "draws_requested": int(draws),
-            "draws_used": len(samples), "confidence": confidence,
+    undefined = draws - len(samples)
+    if not samples:
+        status = "no_usable_draws"
+    elif undefined:
+        status = "conditional_on_usable_draws"
+    else:
+        status = "all_draws_defined"
+    return {**base, "draws_used": len(samples), "draws_undefined": undefined,
+            "inference": "enabled", "ci_status": status,
+            "interval_conditioning": (None if not samples else
+                                      "all requested draws" if not undefined else
+                                      f"conditional on the {len(samples)} usable draws of "
+                                      f"{draws}; {undefined} resamples had an undefined rho"),
             "ci_low": float(np.percentile(samples, low)) if samples else None,
-            "ci_high": float(np.percentile(samples, high)) if samples else None,
-            "interval_kind": "bootstrap_percentile_confidence_interval"}
+            "ci_high": float(np.percentile(samples, high)) if samples else None}
 
 
 def permutation_p_value(x, y, *, draws=2000, seed):
-    """Two-sided permutation p-value for Spearman. A null, reported as a p-value."""
-    a = np.asarray(x, dtype=np.float64)
-    b = np.asarray(y, dtype=np.float64)
+    """Two-sided permutation p-value for Spearman. A null, reported as a p-value.
+
+    Exceedances are counted only against a defined observed statistic, under a permutation null
+    whose every draw is defined (permuting one vector keeps both rankings non-degenerate).
+    """
+    a, b = _paired_vectors(x, y)
+    draws = _count(draws, "draws", minimum=0)
     observed = spearman(a, b)
     if observed is None:
-        return {"p_value": None, "note": "degenerate_ranks"}
+        return {"p_value": None, "note": "degenerate_ranks", "undefined_reason": _constant_reason(a, b),
+                "draws": draws}
+    if draws == 0:
+        return {"p_value": None, "note": "inference_disabled_zero_draws", "draws": 0}
     rng = np.random.default_rng(seed)
     extreme = 0
     for _ in range(draws):
         value = spearman(a, rng.permutation(b))
-        if value is not None and abs(value) >= abs(observed):
+        require(value is not None, "A permutation of a non-constant vector cannot be constant")
+        if abs(value) >= abs(observed):
             extreme += 1
     return {"p_value": (extreme + 1) / (draws + 1), "draws": int(draws),
             "interval_kind": "permutation_null_not_a_confidence_interval"}
@@ -548,6 +765,11 @@ def diversity_eligibility(diagnostics, *, training_reference, parent_reference,
                      "guarantee of functional diversity")}
 
 
+def _is_finite_nonnegative(value):
+    return (isinstance(value, (int, float, np.integer, np.floating))
+            and not isinstance(value, (bool, np.bool_)) and bool(np.isfinite(value)) and value >= 0)
+
+
 def select_within_budget(records, *, budgets, metric="val_average_precision"):
     """Best eligible checkpoint at or below each budget, earlier budget breaking ties.
 
@@ -568,6 +790,25 @@ def select_within_budget(records, *, budgets, metric="val_average_precision"):
     caller is expected to report that rather than quietly promoting the zero-budget
     parent into the winner's slot.
     """
+    from collections.abc import Mapping
+    require(isinstance(records, Mapping), "records must map checkpoint name to its record")
+    budgets = list(budgets)
+    for budget in budgets:
+        require(_is_finite_nonnegative(budget), f"A budget must be a finite nonnegative number, got {budget!r}")
+    # Every record is checked, including those beyond every budget asked for: a malformed
+    # record that happens not to be reached today is the one that is selected tomorrow.
+    for name, record in records.items():
+        require(isinstance(record, Mapping), f"The record for {name!r} is not a mapping")
+        require(_is_finite_nonnegative(record.get("budget_seconds")),
+                f"{name!r}: budget_seconds must be a finite nonnegative number, got "
+                f"{record.get('budget_seconds')!r}")
+        require(isinstance(record.get("eligible"), (bool, np.bool_)),
+                f"{name!r}: eligible must be a genuine boolean, got {record.get('eligible')!r} "
+                f"({type(record.get('eligible')).__name__}); a string such as 'false' is truthy")
+        value = record.get(metric)
+        require(value is None or (isinstance(value, (int, float, np.integer, np.floating))
+                                  and not isinstance(value, (bool, np.bool_))),
+                f"{name!r}: {metric} must be a number or None (unavailable), got {value!r}")
     out = {}
     for budget in budgets:
         candidates = [(name, record) for name, record in records.items()

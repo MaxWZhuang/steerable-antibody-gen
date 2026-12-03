@@ -445,11 +445,44 @@ CLAIM_REDUCTION: Mapping[str, str] = {
     # either stage rules out an unseen claim. A measured within-archive delta
     # can still be described. These keys are supplied only when unsupported.
     "upstream_uniref50_exposure": "descriptive-only",
-    "midtraining_decontaminated": "descriptive-only",
+    "midtraining_decontamination_unverified": "descriptive-only",
     "unassessed_structural_equivalence": "closed-book unseen-broader-group",
     "antibody_axis_not_held_out": "record-random",
     "adaptive_reuse_unbudgeted": "descriptive-only",
 }
+
+#: Version of the channel NAMES, as opposed to the sealed reductions above. /1 spelled the
+#: midtraining channel ``midtraining_decontaminated``, which reads as an assertion that the data
+#: ARE decontaminated while it was supplied precisely when that was NOT established. /2 names what
+#: is actually the case: the decontamination is unverified.
+CHANNEL_VOCABULARY = "conformance-channels/2"
+
+#: Historical spelling -> current name. The reader accepts the old key, so a record written under
+#: /1 is still read, and reduces exactly as it did; nothing is rewritten in place.
+CHANNEL_ALIASES: Mapping[str, str] = {
+    "midtraining_decontaminated": "midtraining_decontamination_unverified",
+}
+
+#: How each channel should be described in a NEW report. A channel is listed because evidence is
+#: missing or a condition is violated; missing evidence is never, on its own, evidence of the harm.
+CHANNEL_WORDING: Mapping[str, str] = {
+    "midtraining_decontamination_unverified": (
+        "unverified midtraining decontamination: there is no evidence that the midtraining data "
+        "excluded the evaluation entities. This is missing evidence, not a finding of contamination"),
+}
+
+
+def canonical_channel(channel: str) -> str:
+    """The current name of ``channel``: a historical spelling is mapped, anything else is unchanged."""
+    return CHANNEL_ALIASES.get(channel, channel)
+
+
+def channel_statement(channel: str) -> str:
+    """The sentence a report should use for an unsupported channel."""
+    name = canonical_channel(channel)
+    return CHANNEL_WORDING.get(
+        name, f"unsupported channel {name!r}: the evidence for it is missing or it is violated; "
+              "that alone does not establish a leak")
 
 
 def reduce_claim(
@@ -478,7 +511,9 @@ def reduce_claim(
     supported = strong_claim
     unmapped = []
     for channel in unsupported_channels:
-        weaker = CLAIM_REDUCTION.get(channel)
+        # A historical spelling reduces exactly as its current name does. An unmapped channel is
+        # reported as it was GIVEN, so the reader can see which string had no sealed reduction.
+        weaker = CLAIM_REDUCTION.get(canonical_channel(channel))
         if weaker is None:
             unmapped.append(channel)
             continue
@@ -516,6 +551,7 @@ class ConformanceAttestation:
         """Render for a JSON artifact."""
         payload = asdict(self)
         payload["schema"] = "conformance-attestation/1"
+        payload["channel_vocabulary"] = CHANNEL_VOCABULARY
         payload["conformant"] = self.conformant
         return payload
 
@@ -718,6 +754,9 @@ def validate_level_1(
     supported, unmapped = reduce_claim(
         claim.get("claim_class", "descriptive-only"), unsupported_channels
     )
+    for channel in dict.fromkeys(canonical_channel(c) for c in unsupported_channels):
+        if channel not in unmapped:
+            notes.append(channel_statement(channel))
     if leakage_line.get("claim") != supported:
         failures.append(
             f"the leakage line claims {leakage_line.get('claim')!r} but the "
