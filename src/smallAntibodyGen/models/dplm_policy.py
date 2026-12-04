@@ -988,6 +988,16 @@ class NativeDPLM:
                 finally:
                     torch.random.set_rng_state(cpu_state)
                     dev_gen.set_state(dev_state)
+            elif has_all_bulk:
+                cpu_state = torch.random.get_rng_state()
+                all_states = backend.get_rng_state_all()
+                try:
+                    torch.default_generator.manual_seed(seed_int)
+                    backend.manual_seed_all(seed_int)
+                    model = _build()
+                finally:
+                    torch.random.set_rng_state(cpu_state)
+                    backend.set_rng_state_all(all_states)
             elif has_documented_all:
                 count = int(backend.device_count())
                 if count <= 0 or (index is not None and not (0 <= index < count)):
@@ -1006,18 +1016,14 @@ class NativeDPLM:
                     torch.random.set_rng_state(cpu_state)
                     for dev, state in zip(all_devices, dev_states):
                         backend.set_rng_state(state, dev)
-            elif has_all_bulk:
-                cpu_state = torch.random.get_rng_state()
-                all_states = backend.get_rng_state_all()
-                try:
-                    torch.default_generator.manual_seed(seed_int)
-                    backend.manual_seed_all(seed_int)
-                    model = _build()
-                finally:
-                    torch.random.set_rng_state(cpu_state)
-                    backend.set_rng_state_all(all_states)
             elif has_single and hasattr(backend, "device") and index is not None:
-                with backend.device(index):
+                if target_device.index is not None:
+                    dev_arg = target_device
+                elif isinstance(target_device, torch.device):
+                    dev_arg = torch.device(target_device.type, index)
+                else:
+                    dev_arg = type(target_device)(target_device.type, index)
+                with backend.device(dev_arg):
                     cpu_state = torch.random.get_rng_state()
                     dev_state = backend.get_rng_state()
                     try:
