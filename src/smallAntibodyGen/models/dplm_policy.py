@@ -1013,7 +1013,16 @@ class NativeDPLM:
 
             def _resolve_schema_callable(fn, n_args, *, arg_kinds=None):
                 candidates = []
-                if hasattr(fn, "_opoverload") and hasattr(fn._opoverload, "_schema") and hasattr(fn._opoverload._schema, "arguments"):
+                if isinstance(fn, torch._ops.OpOverloadPacket):
+                    for ov_name, schema in fn._schemas.items():
+                        if hasattr(schema, "arguments"):
+                            ov = _lookup_packet_overload(fn, ov_name, schema)
+                            if ov is not None:
+                                candidates.append((ov, schema))
+                elif isinstance(fn, torch._ops.OpOverload):
+                    if hasattr(fn, "_schema") and hasattr(fn._schema, "arguments"):
+                        candidates.append((fn, fn._schema))
+                elif hasattr(fn, "_opoverload") and hasattr(fn._opoverload, "_schema") and hasattr(fn._opoverload._schema, "arguments"):
                     candidates.append((fn._opoverload, fn._opoverload._schema))
                 elif hasattr(fn, "_schema") and hasattr(fn._schema, "arguments"):
                     candidates.append((fn, fn._schema))
@@ -1049,6 +1058,8 @@ class NativeDPLM:
                 fn = getattr(obj, attr, None)
                 if fn is None:
                     return None
+                if isinstance(fn, (torch._ops.OpOverloadPacket, torch._ops.OpOverload)):
+                    return _resolve_schema_callable(fn, n_args, arg_kinds=arg_kinds)
                 try:
                     sig = inspect.signature(fn)
                 except (TypeError, ValueError):
@@ -1073,17 +1084,20 @@ class NativeDPLM:
             doc_set = _resolve_callable(backend, "set_rng_state", 2, arg_kinds=("tensor", "int"))
             doc_seed = bulk_seed
             raw_count_fn = getattr(backend, "device_count", None)
-            doc_count_val = None
-            if callable(raw_count_fn):
-                try:
-                    raw_count = raw_count_fn()
-                except TypeError:
-                    raw_count = None
-                if isinstance(raw_count, int) and not isinstance(raw_count, bool):
-                    doc_count_val = raw_count
             single_get = _resolve_callable(backend, "get_rng_state", 0)
             single_set = _resolve_callable(backend, "set_rng_state", 1, arg_kinds=("tensor",))
             single_seed = _resolve_callable(backend, "manual_seed", 1, arg_kinds=("int",))
+
+            def _query_device_count():
+                if not callable(raw_count_fn):
+                    return None
+                try:
+                    raw_count = raw_count_fn()
+                except TypeError:
+                    return None
+                if isinstance(raw_count, int) and not isinstance(raw_count, bool):
+                    return raw_count
+                return None
 
             if default_gens is not None and index is not None and 0 <= index < len(default_gens):
                 dev_gen = default_gens[index]
@@ -1106,8 +1120,7 @@ class NativeDPLM:
                 finally:
                     torch.random.set_rng_state(cpu_state)
                     bulk_set(all_states)
-            elif doc_get is not None and doc_set is not None and doc_seed is not None and doc_count_val is not None:
-                count = doc_count_val
+            elif doc_get is not None and doc_set is not None and doc_seed is not None and (count := _query_device_count()) is not None:
                 if count <= 0 or (index is not None and not (0 <= index < count)):
                     raise RuntimeError(
                         f"NativeDPLM.random_init: allocated device index {index} incompatible with "
@@ -1141,7 +1154,7 @@ class NativeDPLM:
                     finally:
                         torch.random.set_rng_state(cpu_state)
                         single_set(dev_state)
-            elif single_get is not None and single_set is not None and single_seed is not None and doc_count_val == 1 and index in (None, 0):
+            elif single_get is not None and single_set is not None and single_seed is not None and index in (None, 0) and _query_device_count() == 1:
                 cpu_state = torch.random.get_rng_state()
                 dev_state = single_get()
                 try:

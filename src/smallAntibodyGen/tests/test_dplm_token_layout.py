@@ -1285,6 +1285,7 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
 
     fake_indexless = types.SimpleNamespace(
         current_device=lambda: 1,
+        device_count=lambda: (_ for _ in ()).throw(NotImplementedError("unused device_count must not be called")),
         default_generators=(_TrackedGen(0, gen0), _TrackedGen(1, gen1)),
     )
     monkeypatch.setattr(torch, "_fake_indexless", fake_indexless, raising=False)
@@ -1316,7 +1317,7 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
     bulk_seeds = [10, 20]
     bulk_events = []
     fake_bulk_backend = types.SimpleNamespace(
-        device_count=lambda: 2,
+        device_count=lambda: (_ for _ in ()).throw(NotImplementedError("unused device_count must not be called")),
         get_rng_state=lambda: bulk_seeds[0],
         set_rng_state=lambda st: bulk_seeds.__setitem__(0, st),
         get_rng_state_all=lambda: list(bulk_seeds),
@@ -1454,6 +1455,8 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
         lib.define("set_rng_state_ov_op.op(Tensor state, int device) -> ()")
         lib.define("set_rng_state_ov_overloads(Tensor state, ScalarType device) -> ()")
         lib.define("set_rng_state_ov_overloads.overloads(Tensor state, int device) -> ()")
+        lib.define("set_rng_state_ov_wrapper(Tensor state, int device) -> ()")
+        lib.define("set_rng_state_ov_wrapper._opoverload(Tensor state, ScalarType device) -> ()")
         def _restore_active(state, device):
             _active_sc_gens[0][int(device)].set_state(state)
 
@@ -1465,6 +1468,8 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
         lib.impl("set_rng_state_ov_op.op", _restore_active, "CompositeExplicitAutograd")
         lib.impl("set_rng_state_ov_overloads", lambda state, device: None, "CompositeExplicitAutograd")
         lib.impl("set_rng_state_ov_overloads.overloads", _restore_active, "CompositeExplicitAutograd")
+        lib.impl("set_rng_state_ov_wrapper", _restore_active, "CompositeExplicitAutograd")
+        lib.impl("set_rng_state_ov_wrapper._opoverload", lambda state, device: None, "CompositeExplicitAutograd")
         _active_libs.append(lib)
 
     sc_gens = [torch.Generator().manual_seed(101), torch.Generator().manual_seed(251)]
@@ -1479,6 +1484,7 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
             torch.ops._dplm_test_o2_rng.set_rng_state_overloaded,
             torch.ops._dplm_test_o2_rng.set_rng_state_ov_op,
             torch.ops._dplm_test_o2_rng.set_rng_state_ov_overloads,
+            torch.ops._dplm_test_o2_rng.set_rng_state_ov_wrapper,
         )):
             sc_events = []
             fake_sc_backend = types.SimpleNamespace(
@@ -1495,8 +1501,13 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
             assert torch.equal(sc_gens[0].get_state(), before_sc[0]) and torch.equal(sc_gens[1].get_state(), before_sc[1])
             assert torch.equal(torch.random.get_rng_state(), before_cpu)
 
-        # Native C builtin device_count (no inspectable signature, e.g. [0].__len__ returning 1) must still work on both single and indexed paths.
-        builtin_count_1 = [0].__len__
+        # Native C builtin device_count with genuinely unreadable signature (Generator.initial_seed returning 1)
+        # must still work on both single and indexed paths.
+        import inspect as _inspect
+        builtin_count_1 = torch.Generator().manual_seed(1).initial_seed
+        assert builtin_count_1() == 1
+        with pytest.raises(ValueError):
+            _inspect.signature(builtin_count_1)
         c_gen = torch.Generator().manual_seed(303)
         before_c = c_gen.get_state()
         c_events = []
