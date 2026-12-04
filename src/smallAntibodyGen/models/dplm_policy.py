@@ -65,6 +65,7 @@ import json
 import math
 import numbers
 import re
+import struct
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -1493,32 +1494,61 @@ def _is_integer_id(value):
 
 
 def _memoryview_as_int_lists(view):
-    """A 2-D integer ``memoryview`` (format already validated) as nested Python ints. ``memoryview.tolist`` decodes only the native format;
-    an explicit byte order (``> < = !``) is read by NumPy, which understands that format and the view's strides."""
+    """A 2-D integer ``memoryview`` (format and 2-D shape already validated) as nested Python ints.
+
+    ``memoryview.tolist`` decodes only the native format, and ``np.asarray`` raises ``BufferError`` on valid indirect buffers
+    (non-negative ``suboffsets``). ``view.tobytes()`` copies every element in logical C order across arbitrary strides and suboffsets,
+    and ``struct.iter_unpack`` decodes every single-integer struct format (``>i``, ``<q``, ``=l``, ``!H``, ...) into exact Python ints."""
     if not view.format.startswith(_EXPLICIT_BYTE_ORDER_PREFIXES):
         return view.tolist()
+    batch, width = view.shape
     try:
-        decoded = np.asarray(view)
-    except (ValueError, TypeError, RuntimeError, NotImplementedError) as error:
-        raise ValueError(f"Native token ids: this torch/NumPy cannot read an integer memoryview of format {view.format!r}: {error}") from error
-    require(decoded.dtype.kind in "iu", f"Native token ids must be an integer memoryview, but format {view.format!r} decodes as {decoded.dtype}")
-    return decoded.tolist()
+        raw = view.tobytes()
+        flat = [item[0] for item in struct.iter_unpack(view.format, raw)]
+    except (ValueError, TypeError, BufferError, struct.error) as error:
+        raise ValueError(f"Native token ids: cannot decode integer memoryview of format {view.format!r}: {error}") from error
+    require(len(flat) == batch * width,
+            f"Native token ids: integer memoryview of shape {view.shape} decoded {len(flat)} entries, expected {batch * width}")
+    return [flat[i * width:(i + 1) * width] for i in range(batch)]
 
 
 def _sparse_as_int_lists(tensor, shape):
     """A sparse integer tensor whose ``shape`` is already a valid ``(B, L)`` as nested Python ints, or a ``ValueError``.
 
-    A two-sparse-dimension COO tensor (coalesced or not) is summed from its raw ``_indices()``/``_values()`` in Python ints: ``to_dense`` and
-    ``coalesce`` have no CPU kernel for ``uint16``/``uint32``/``uint64``, and where they do exist they add duplicate coordinates in the
-    dtype's own modular arithmetic, so entries summing to ``2**64 + 5`` would read as the id ``5``. Here that sum is just not an id. Any
-    other layout is densified (CSR, CSC, ...), after re-expressing it as COO if the dtype has no dense kernel for it."""
-    if tensor.layout == torch.sparse_coo and tensor.sparse_dim() == 2:
+    All three 2-D COO forms -- ``sparse_dim() == 2`` (scalar entries), hybrid ``sparse_dim() == 1`` (whole-row entries), and
+    ``sparse_dim() == 0`` (whole-matrix entries), coalesced or not -- are summed from raw ``_indices()`` / ``_values()`` in exact
+    Python ints: ``to_dense`` and ``coalesce`` have no CPU kernel for ``uint16``/``uint32``/``uint64``, and where they do exist they
+    add duplicate coordinates in the dtype's own modular arithmetic, so entries summing to ``2**64 + 5`` would read as the id ``5``.
+    Here that sum is just not an id. Any other layout is densified (CSR, CSC, ...), after re-expressing it as COO if the dtype has
+    no dense kernel for it."""
+    if tensor.layout == torch.sparse_coo and tensor.sparse_dim() in (0, 1, 2):
         batch, width = shape
         rows = [[0] * width for _ in range(batch)]
-        indices, values = tensor._indices().tolist(), tensor._values().tolist()           # raw storage: valid whether or not coalesced
-        for row, column, value in zip(indices[0], indices[1], values):
-            require(0 <= row < batch and 0 <= column < width, f"Native token ids: a sparse entry at ({row}, {column}) is outside shape {shape}")
-            rows[row][column] += value
+        values = tensor._values().tolist()                                                # raw storage: valid whether or not coalesced
+        if tensor.sparse_dim() == 0:
+            for matrix in values:
+                require(isinstance(matrix, list) and len(matrix) == batch,
+                        f"Native token ids: a 0-sparse COO entry has {len(matrix) if isinstance(matrix, list) else type(matrix).__name__} rows, expected {batch}")
+                for row_index, row_values in enumerate(matrix):
+                    require(isinstance(row_values, list) and len(row_values) == width,
+                            f"Native token ids: a 0-sparse COO row has width {len(row_values) if isinstance(row_values, list) else type(row_values).__name__}, expected {width}")
+                    target = rows[row_index]
+                    for column, value in enumerate(row_values):
+                        target[column] += value
+        elif tensor.sparse_dim() == 1:
+            indices = tensor._indices().tolist()
+            for row, row_values in zip(indices[0], values):
+                require(0 <= row < batch, f"Native token ids: a sparse row entry at {row} is outside batch size {batch}")
+                require(isinstance(row_values, list) and len(row_values) == width,
+                        f"Native token ids: a hybrid COO row has width {len(row_values) if isinstance(row_values, list) else type(row_values).__name__}, expected {width}")
+                target = rows[row]
+                for column, value in enumerate(row_values):
+                    target[column] += value
+        else:
+            indices = tensor._indices().tolist()
+            for row, column, value in zip(indices[0], indices[1], values):
+                require(0 <= row < batch and 0 <= column < width, f"Native token ids: a sparse entry at ({row}, {column}) is outside shape {shape}")
+                rows[row][column] += value
         return rows
     try:
         return tensor.to_dense().tolist()

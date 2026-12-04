@@ -806,6 +806,100 @@ def test_duplicate_entries_that_sum_to_an_id_only_modulo_the_dtype_are_refused(l
         model.diffusion_loss_native_ids(sparse, rng=UntouchedRng())
 
 
+def hybrid_coo_of(dtype_name, row_entries, size, *, coalesced):
+    """A hybrid 1-sparse / 1-dense rank-2 COO tensor (whole-row values) built without sparse CPU kernels."""
+    dtype = getattr(torch, dtype_name, None)
+    if dtype is None:
+        pytest.skip(f"this torch has no {dtype_name}")
+    signed = {"int64": torch.int64, "uint16": torch.int16, "uint32": torch.int32, "uint64": torch.int64}[dtype_name]
+    bits = torch.iinfo(signed).bits
+    to_bits = lambda value: value - (1 << bits) if value >= (1 << (bits - 1)) else value
+    values = torch.tensor([[to_bits(v) for v in row_vals] for _, row_vals in row_entries], dtype=signed).view(dtype)
+    indices = torch.tensor([[row_idx for row_idx, _ in row_entries]], dtype=torch.int64)
+    tensor = torch.sparse_coo_tensor(indices, values, size)
+    if coalesced:
+        tensor._coalesced_(True)
+    assert tensor.layout == torch.sparse_coo and tensor.sparse_dim() == 1 and tensor.dense_dim() == 1 and tensor.dtype == dtype
+    return tensor
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+@pytest.mark.parametrize("dtype_name", ["int64", "uint16", "uint32", "uint64"])
+@pytest.mark.parametrize("coalesced", [True, False], ids=["coalesced", "uncoalesced"])
+def test_a_hybrid_row_coo_batch_trains_exactly_like_the_dense_batch(layout, dtype_name, coalesced):
+    """Rank-2 COO with sparse_dim=1, dense_dim=1 stores whole rows and must work for uint16/32/64 without to_dense()."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    if coalesced:
+        entries = list(enumerate(want))
+    else:
+        entries = [(r, [v // 2 for v in row]) for r, row in enumerate(want)] + [
+            (r, [v - v // 2 for v in row]) for r, row in enumerate(want)
+        ]
+    sparse = hybrid_coo_of(dtype_name, entries, (len(want), len(want[0])), coalesced=coalesced)
+    assert_reads_and_trains_like_dense(layout, sparse, want)
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_hybrid_coo_duplicate_rows_wrapping_mod_2_64_are_refused(layout, monkeypatch):
+    """Duplicate hybrid-COO row entries summing to 2**64 + 5 at position 1 must fail instead of wrapping to token 5."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    width = len(want[0])
+    assert want[0][1] == 5
+    pieces = (2**62, 2**62, 2**62, 2**62 + 5)
+    base_row0 = [0 if c == 1 else v for c, v in enumerate(want[0])]
+    row_entries = [(0, base_row0)] + [(0, [piece if c == 1 else 0 for c in range(width)]) for piece in pieces] + [(1, want[1])]
+    sparse = hybrid_coo_of("int64", row_entries, (len(want), width), coalesced=False)
+    model = native_model(layout)
+    forbid_forward(monkeypatch, model)
+    with pytest.raises(ValueError, match="Row 0 is not a complete"):
+        model.diffusion_loss_native_ids(sparse, rng=UntouchedRng())
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+@pytest.mark.parametrize("dtype_name", ["int64", "uint16", "uint32", "uint64"])
+@pytest.mark.parametrize("coalesced", [True, False], ids=["coalesced", "uncoalesced"])
+def test_a_zero_sparse_dim_coo_batch_trains_exactly_like_the_dense_batch(layout, dtype_name, coalesced):
+    """Rank-2 COO with sparse_dim=0, dense_dim=2 stores whole matrices and must work for uint16/32/64 without to_dense()."""
+    dtype = getattr(torch, dtype_name, None)
+    if dtype is None:
+        pytest.skip(f"this torch has no {dtype_name}")
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    signed = {"int64": torch.int64, "uint16": torch.int16, "uint32": torch.int32, "uint64": torch.int64}[dtype_name]
+    bits = torch.iinfo(signed).bits
+    to_bits = lambda value: value - (1 << bits) if value >= (1 << (bits - 1)) else value
+    if coalesced:
+        mats = [want]
+    else:
+        mats = [[[v // 2 for v in row] for row in want], [[v - v // 2 for v in row] for row in want]]
+    values = torch.tensor([[[to_bits(v) for v in row] for row in mat] for mat in mats], dtype=signed).view(dtype)
+    indices = torch.zeros((0, len(mats)), dtype=torch.int64)
+    sparse = torch.sparse_coo_tensor(indices, values, (len(want), len(want[0])))
+    if coalesced:
+        sparse._coalesced_(True)
+    assert sparse.layout == torch.sparse_coo and sparse.sparse_dim() == 0 and sparse.dense_dim() == 2 and sparse.dtype == dtype
+    assert_reads_and_trains_like_dense(layout, sparse, want)
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+@pytest.mark.parametrize("fmt", [">i", "<q"])
+@pytest.mark.parametrize("fortran", [False, True], ids=["c_order", "fortran_order"])
+def test_prefixed_indirect_suboffsets_memoryview_trains_like_dense(layout, fmt, fortran):
+    """Valid 2-D memoryview with explicit byte-order prefix and suboffsets=(0, -1) (which np.asarray rejects with BufferError)."""
+    _testbuffer = pytest.importorskip("_testbuffer")
+
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    rows_count, cols_count = len(want), len(want[0])
+    flags = _testbuffer.ND_PIL | (_testbuffer.ND_FORTRAN if fortran else 0)
+    # In Fortran order _testbuffer.ndarray fills column-major from the flat initializer, so supply column-major values to represent `want`.
+    flat = [want[r][c] for c in range(cols_count) for r in range(rows_count)] if fortran else [v for row in want for v in row]
+    arr = _testbuffer.ndarray(flat, shape=(rows_count, cols_count), format=fmt, flags=flags)
+    view = memoryview(arr)
+    assert view.suboffsets == (0, -1) and view.format == fmt
+    with pytest.raises(BufferError):
+        np.asarray(view)                                                                   # proves np.asarray really fails on this view
+    assert_reads_and_trains_like_dense(layout, view, want)
+
+
 def test_a_nested_tensor_is_refused_as_not_a_materialized_batch(monkeypatch):
     rows = stacked(GOOD[SINGLE], GOOD[SINGLE])
     try:
