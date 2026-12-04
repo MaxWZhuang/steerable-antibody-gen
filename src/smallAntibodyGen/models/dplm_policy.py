@@ -929,13 +929,47 @@ class NativeDPLM:
 
         # Probe the ACTUAL allocation device (works under PyTorch 2.4+ ``with torch.device(...)``,
         # ``torch.set_default_device(...)``, and legacy ``torch.set_default_tensor_type(...)``) without
-        # touching CUDA when allocating on CPU or meta. Seed and restore ONLY the generator(s) used.
+        # touching CUDA/MPS when allocating on CPU or meta. Seed and restore ONLY the generator(s) used.
         target_device = torch.empty(0).device
         if target_device.type == "cuda":
             with torch.random.fork_rng(devices=[target_device]):
                 torch.default_generator.manual_seed(int(seed))
                 torch.cuda.default_generators[target_device.index].manual_seed(int(seed))
                 model = _build()
+        elif target_device.type == "mps":
+            cpu_state = torch.random.get_rng_state()
+            mps_state = torch.mps.get_rng_state()
+            torch.default_generator.manual_seed(int(seed))
+            torch.mps.manual_seed(int(seed))
+            try:
+                model = _build()
+            finally:
+                torch.random.set_rng_state(cpu_state)
+                torch.mps.set_rng_state(mps_state)
+        elif target_device.type not in ("cpu", "meta") and hasattr(torch, target_device.type):
+            backend = getattr(torch, target_device.type)
+            index = 0 if target_device.index is None else int(target_device.index)
+            cpu_state = torch.random.get_rng_state()
+            default_gens = getattr(backend, "default_generators", None)
+            if default_gens is not None and index < len(default_gens):
+                dev_gen = default_gens[index]
+                dev_state = dev_gen.get_state()
+                torch.default_generator.manual_seed(int(seed))
+                dev_gen.manual_seed(int(seed))
+                try:
+                    model = _build()
+                finally:
+                    torch.random.set_rng_state(cpu_state)
+                    dev_gen.set_state(dev_state)
+            else:
+                dev_state = backend.get_rng_state()
+                torch.default_generator.manual_seed(int(seed))
+                backend.manual_seed(int(seed))
+                try:
+                    model = _build()
+                finally:
+                    torch.random.set_rng_state(cpu_state)
+                    backend.set_rng_state(dev_state)
         else:
             generator_state = torch.random.get_rng_state()
             torch.default_generator.manual_seed(int(seed))

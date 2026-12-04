@@ -1081,16 +1081,15 @@ def test_single_eos_public_guard_directs_callers_to_diffusion_loss_native_ids():
 
 
 def test_checkpointed_cpu_loss_and_random_init_under_ambient_cuda_device():
-    """Run in fresh subprocesses so cold-CUDA assertions are order-independent and the caller's CUDA/RNG state is untouched.
+    """Run in fresh subprocesses so even the CUDA availability probe never initializes the parent driver or mutates caller RNG.
 
     Verifies:
     1. Under ambient torch.device('cuda') with cold CUDA and queued seed 73917, checkpointed CPU loss+backward match reference
        loss, diagnostics, and every named gradient on both layouts while leaving CUDA uninitialized and seed 73917 intact.
     2. Direct NativeDPLM.random_init(seed=17) under both torch.device('cuda') and CUDA default tensor type produces identical
-       CUDA weights across calls, restores the selected GPU's RNG state, and never reseeds another CUDA generator.
+       CUDA weights across calls, restores the selected GPU's RNG state, and never reseeds another CUDA generator (verified
+       with torch.cuda.random.device_count patched to 2 so a global torch.manual_seed bug WOULD overwrite generator 1).
     """
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA device not available")
     import subprocess
 
     repo_src = str(Path(__file__).resolve().parents[2])
@@ -1098,6 +1097,8 @@ def test_checkpointed_cpu_loss_and_random_init_under_ambient_cuda_device():
 
     script_cold_loss = f"""
 import sys, numpy as np, torch
+if not torch.cuda.is_available():
+    sys.exit(42)
 sys.path.insert(0, {repo_src!r})
 sys.path.insert(0, {tests_dir!r})
 from test_dplm_token_layout import native_model, stacked, ROWS, SINGLE, LEGACY, COND, LORA, perturb_adapters
@@ -1123,10 +1124,13 @@ assert not torch.cuda.is_initialized()
 assert torch.cuda.initial_seed() == 73917
 """
     proc1 = subprocess.run([sys.executable, "-c", script_cold_loss], capture_output=True, text=True, check=False)
+    if proc1.returncode == 42:
+        pytest.skip("CUDA device not available")
     assert proc1.returncode == 0, f"cold-CUDA loss check failed:\nSTDOUT:\n{proc1.stdout}\nSTDERR:\n{proc1.stderr}"
 
     script_cuda_init = f"""
 import sys, warnings, torch
+import torch.cuda.random as cuda_random
 sys.path.insert(0, {repo_src!r})
 sys.path.insert(0, {tests_dir!r})
 from smallAntibodyGen.models import dplm_policy as dplm
@@ -1135,16 +1139,22 @@ from test_dplm_policy import tiny_config
 torch.cuda.init()
 other_gen = torch.Generator(device='cuda').manual_seed(73917)
 orig_defaults = torch.cuda.default_generators
+orig_count = torch.cuda.device_count
+orig_random_count = cuda_random.device_count
 torch.cuda.default_generators = (orig_defaults[0], other_gen)
+torch.cuda.device_count = lambda: 2
+cuda_random.device_count = lambda: 2
 try:
     with torch.device('cuda'):
         orig_defaults[0].manual_seed(4242)
         before_cuda = orig_defaults[0].get_state()
         first = dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
         after_first = orig_defaults[0].get_state()
+        orig_defaults[0].manual_seed(9999)
+        before_second = orig_defaults[0].get_state()
         second = dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
         after_second = orig_defaults[0].get_state()
-    assert torch.equal(before_cuda, after_first) and torch.equal(before_cuda, after_second)
+    assert torch.equal(before_cuda, after_first) and torch.equal(before_second, after_second)
     assert other_gen.initial_seed() == 73917
     for k, va in first.model.state_dict().items():
         vb = second.model.state_dict()[k]
@@ -1169,9 +1179,37 @@ try:
         assert va.device.type == 'cuda' and torch.equal(va, vb)
 finally:
     torch.cuda.default_generators = orig_defaults
+    torch.cuda.device_count = orig_count
+    cuda_random.device_count = orig_random_count
 """
     proc2 = subprocess.run([sys.executable, "-c", script_cuda_init], capture_output=True, text=True, check=False)
     assert proc2.returncode == 0, f"CUDA random_init check failed:\nSTDOUT:\n{proc2.stdout}\nSTDERR:\n{proc2.stderr}"
+
+
+def test_native_dplm_random_init_scopes_and_restores_mps_generator(monkeypatch):
+    """When the allocation probe reports an MPS device, random_init must save, seed, and restore torch.mps RNG state."""
+    events = []
+    sentinel_state = torch.tensor([11, 22, 33], dtype=torch.uint8)
+    real_empty = torch.empty
+
+    class _FakeProbe:
+        device = torch.device("mps")
+
+    def fake_empty(*args, **kwargs):
+        if args == (0,) and not kwargs:
+            return _FakeProbe()
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    monkeypatch.setattr(torch.mps, "get_rng_state", lambda: (events.append("mps_get"), sentinel_state)[1])
+    monkeypatch.setattr(torch.mps, "manual_seed", lambda s: events.append(("mps_seed", s)))
+    monkeypatch.setattr(torch.mps, "set_rng_state", lambda st: events.append(("mps_set", torch.equal(st, sentinel_state))))
+
+    before_cpu = torch.random.get_rng_state()
+    built = dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+    assert built.identity["seed"] == 17
+    assert torch.equal(torch.random.get_rng_state(), before_cpu)
+    assert events == ["mps_get", ("mps_seed", 17), ("mps_set", True)]
 
 
 def test_a_nested_tensor_is_refused_as_not_a_materialized_batch(monkeypatch):
