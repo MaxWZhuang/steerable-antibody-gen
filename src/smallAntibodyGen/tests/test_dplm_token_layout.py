@@ -559,12 +559,16 @@ STRUCTURAL = {
 
 
 def native_model(layout, *, lora=None, conditioned_model=False, checkpointing=False, weighting="constant", timesteps=4, seed=1):
-    """A tiny REAL model on CPU in fp32 with dropout 0. ``conditioned_model=False`` is a model that has no condition tables at all."""
-    native = dplm.NativeDPLM.random_init(tiny_config(), seed=seed, std=0.3)
-    torch.manual_seed(seed)
-    model = dplm.ConditionedDPLM(native, SPEC if conditioned_model else None, token_layout=layout, lora=lora,
-                                 activation_checkpointing=checkpointing,
-                                 diffusion={"num_timesteps": timesteps, "weighting": weighting, "decode_steps": 3})
+    """A tiny REAL model on CPU in fp32 with dropout 0. ``conditioned_model=False`` is a model that has no condition tables at all.
+
+    The construction is seeded (LoRA's A factors and the condition tables draw from the process-wide Torch CPU generator), and it runs
+    inside ``fork_rng`` so that seeding is scoped: the caller's CPU RNG state is byte-identical before and after (``devices=[]``: no CUDA)."""
+    with torch.random.fork_rng(devices=[]):
+        native = dplm.NativeDPLM.random_init(tiny_config(), seed=seed, std=0.3)
+        torch.manual_seed(seed)
+        model = dplm.ConditionedDPLM(native, SPEC if conditioned_model else None, token_layout=layout, lora=lora,
+                                     activation_checkpointing=checkpointing,
+                                     diffusion={"num_timesteps": timesteps, "weighting": weighting, "decode_steps": 3})
     assert model._device().type == "cpu"                                              # these tests state their device; none selects CUDA
     return model
 
@@ -633,6 +637,24 @@ def assert_second_row_refused(monkeypatch, layout, damaged):
     assert "Row 1 " in message and repr(layout) in message and "Row 0 " not in message
 
 
+@pytest.mark.parametrize("lora", [None, LORA], ids=["full_ft", "lora"])
+@pytest.mark.parametrize("conditioned_model", [False, True], ids=["unconditioned", "conditioned"])
+def test_building_the_fixture_model_leaves_the_process_wide_torch_rng_state_untouched(lora, conditioned_model):
+    """The fixture seeds its own construction, so it must not move, or depend on, the ambient CPU generator (one test must not change the
+    draws of the next)."""
+    with torch.random.fork_rng(devices=[]):                                         # scopes THIS test's own seeding as well
+        torch.manual_seed(1234)
+        before = torch.random.get_rng_state()
+        first = native_model(SINGLE, lora=lora, conditioned_model=conditioned_model)
+        assert torch.equal(torch.random.get_rng_state(), before)                    # byte-identical CPU generator state afterwards
+        torch.manual_seed(98765)                                                    # a different ambient state ...
+        second = native_model(SINGLE, lora=lora, conditioned_model=conditioned_model)
+        assert first.state_dict().keys() == second.state_dict().keys()
+        assert all(torch.equal(value, second.state_dict()[name]) for name, value in first.state_dict().items())      # ... same model
+        torch.manual_seed(1)                                                        # control: the seeding the fixture performs DOES move the state
+        assert not torch.equal(torch.random.get_rng_state(), before)
+
+
 # -- 1. boundary and refusal order -------------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("layout", [SINGLE, LEGACY])
@@ -651,12 +673,43 @@ def test_the_native_boundary_accepts_paired_and_heavy_only_rows_of_the_matching_
 @pytest.mark.parametrize("convert", [
     lambda rows: torch.tensor(rows, dtype=torch.int32), lambda rows: torch.tensor(rows, dtype=torch.uint8),
     lambda rows: np.array(rows, dtype=np.int64), lambda rows: np.array(rows, dtype=np.uint8),
-    lambda rows: [[np.int64(v) for v in row] for row in rows], lambda rows: tuple(tuple(row) for row in rows), lambda rows: rows],
-    ids=["int32_tensor", "uint8_tensor", "int64_array", "uint8_array", "list_of_numpy_ints", "tuple_of_tuples", "list_of_lists"])
+    lambda rows: [[np.int64(v) for v in row] for row in rows], lambda rows: tuple(tuple(row) for row in rows), lambda rows: rows,
+    lambda rows: memoryview(np.array(rows, dtype=np.int64)), lambda rows: memoryview(np.array(rows, dtype=np.uint8)),
+    lambda rows: torch.tensor(rows, dtype=torch.int64).to_sparse()],
+    ids=["int32_tensor", "uint8_tensor", "int64_array", "uint8_array", "list_of_numpy_ints", "tuple_of_tuples", "list_of_lists",
+         "int64_memoryview", "uint8_memoryview", "sparse_coo_int64_tensor"])
 def test_every_integer_container_is_accepted_and_returned_as_one_long_tensor(layout, convert):
     want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
     checked = dplm._require_native_layout_rows(convert(want), token_layout=layout)
     assert checked.dtype == torch.long and checked.tolist() == want
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+@pytest.mark.parametrize("convert", [lambda rows: memoryview(np.array(rows, dtype=np.int64)),
+                                     lambda rows: torch.tensor(rows, dtype=torch.int64).to_sparse()],
+                         ids=["int64_memoryview", "sparse_coo_int64_tensor"])
+def test_a_memoryview_or_sparse_batch_trains_exactly_like_the_same_dense_batch(layout, convert):
+    """§2 restricts the container only by integer dtype and rectangular shape, so these two valid forms must give the dense batch's loss.
+    The sparse form does not store ``<cls>`` (id 0) at all: a densify that dropped or shifted entries would change the rows the loss
+    corrupts, so equal loss BYTES (and diagnostics) under the same seeded generator show the very same ids reached the corruption."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    model = native_model(layout)
+    dense_loss, dense_diagnostics = model.diffusion_loss_native_ids(torch.tensor(want), rng=np.random.default_rng(3))
+    loss, diagnostics = model.diffusion_loss_native_ids(convert(want), rng=np.random.default_rng(3))
+    assert raw(loss) == raw(dense_loss) and diagnostics == dense_diagnostics
+
+
+def test_a_nested_tensor_is_refused_as_not_a_materialized_batch(monkeypatch):
+    rows = stacked(GOOD[SINGLE], GOOD[SINGLE])
+    try:
+        nested = torch.nested.nested_tensor([torch.tensor(row) for row in rows])
+    except (RuntimeError, NotImplementedError, TypeError, AttributeError) as error:           # pragma: no cover - depends on the installed torch
+        pytest.skip(f"this torch cannot build a nested integer tensor: {error}")
+    assert nested.is_nested
+    model = native_model(SINGLE)
+    forbid_forward(monkeypatch, model)
+    with pytest.raises(ValueError, match="nested or meta"):
+        model.diffusion_loss_native_ids(nested, rng=UntouchedRng())
 
 
 @pytest.mark.parametrize("form", FORMS)
@@ -710,6 +763,15 @@ def container_faults(layout):
         "bool_array": (np.array(good, dtype=np.bool_), "integer array"),
         "timedelta_array": (np.array(good, dtype="timedelta64[ns]"), "integer array"),
         "object_array": (np.array(good, dtype=object), "integer array"),
+        "bool_memoryview": (memoryview(np.array(good, dtype=np.bool_)), "integer memoryview"),
+        "float64_memoryview": (memoryview(np.array(good, dtype=np.float64)), "integer memoryview"),
+        "float32_memoryview": (memoryview(np.array(good, dtype=np.float32)), "integer memoryview"),
+        "rank_1_memoryview": (memoryview(np.array(first, dtype=np.int64)), "2-D"),
+        "rank_3_memoryview": (memoryview(np.array(good, dtype=np.int64)[None]), "2-D"),
+        "zero_rows_memoryview": (memoryview(np.zeros((0, len(first)), dtype=np.int64)), "B > 0"),
+        "meta_tensor": (torch.zeros((2, len(first)), dtype=torch.long, device="meta"), "nested or meta"),
+        "sparse_float_tensor": (torch.tensor(good, dtype=torch.float32).to_sparse(), "integer tensor"),
+        "sparse_rank_3_tensor": (torch.tensor(good)[None].to_sparse(), "2-D"),
         "ragged_list": ([first, good[1][:-1]], "ragged"),
         "bool_element": ([[False] + first[1:], good[1]], "must be integers"),
         "integral_float_element": ([[0.0] + first[1:], good[1]], "must be integers"),
@@ -732,6 +794,28 @@ def test_a_wrongly_typed_shaped_or_empty_batch_is_refused_before_anything_runs(l
     forbid_forward(monkeypatch, model)
     with pytest.raises(ValueError, match=pattern):
         model.diffusion_loss_native_ids(batch, rng=UntouchedRng())
+
+
+@pytest.mark.parametrize("fault", ["integral_float_in_row_1", "short_row_1"])
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_a_damaged_second_row_container_error_names_the_row_and_the_declared_layout(layout, fault, monkeypatch):
+    """The container-level refusals (a non-integer id, a ragged batch) are row-specific too: they must say WHICH row, and for which layout,
+    exactly as the grammar refusal does. Row 0 is valid in both batches, so naming Row 0 (or no row) would be the wrong answer."""
+    good = list(GOOD[layout])
+    dplm._require_native_layout_rows(stacked(good, good), token_layout=layout)                  # positive control: the same ids are valid
+    position = good.index(13)                                                                     # a heavy residue (D)
+    if fault == "integral_float_in_row_1":
+        damaged = list(good)
+        damaged[position] = 13.0                                                                  # integral-valued, so a cast would accept it
+        batch, specific = [list(good), damaged], f"position {position}"
+    else:
+        batch, specific = [list(good), good[:-1]], f"Row 1 has {len(good) - 1} ids"
+    model = native_model(layout)
+    forbid_forward(monkeypatch, model)
+    with pytest.raises(ValueError) as caught:
+        model.diffusion_loss_native_ids(batch, rng=UntouchedRng())
+    message = str(caught.value)
+    assert "Row 1 " in message and "Row 0 " not in message and repr(layout) in message and specific in message
 
 
 def test_an_unknown_layout_is_refused_by_the_native_row_check():
@@ -781,14 +865,18 @@ def test_only_the_training_entry_point_is_strict_corrupted_rows_still_reach_the_
 
 
 @pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-def test_the_encoders_existing_position_limit_applies_to_the_padded_width(layout):
-    """No new limit: the same row padded to the limit fits and one pad wider raises the encoder's own error (the row's content is unchanged)."""
+def test_the_encoders_existing_position_limit_applies_to_the_padded_width_before_anything_is_drawn(layout, monkeypatch):
+    """No new limit: the same row padded to the limit fits and one pad wider is refused with the encoder's own limit (the row's content is
+    unchanged). The refusal must come BEFORE the generator is drawn from or the trunk entered: otherwise a rejected batch advances the
+    corruption RNG, and the retry (e.g. after trimming) corrupts differently from a run that never saw the bad batch."""
     limit = tiny_config().max_position_embeddings
     unpadded = ROWS[layout]["heavy_only_unpadded"]
     model = native_model(layout)
-    model.diffusion_loss_native_ids([unpadded + [1] * (limit - len(unpadded))], rng=np.random.default_rng(0))
-    with pytest.raises(ValueError, match=f"exceeds the model's {limit} positions"):
-        model.diffusion_loss_native_ids([unpadded + [1] * (limit + 1 - len(unpadded))], rng=np.random.default_rng(0))
+    model.diffusion_loss_native_ids([unpadded + [1] * (limit - len(unpadded))], rng=np.random.default_rng(0))      # positive control: fits
+    forbid_forward(monkeypatch, model)
+    with pytest.raises(ValueError, match=f"exceeds the model's {limit} positions") as caught:
+        model.diffusion_loss_native_ids([unpadded + [1] * (limit + 1 - len(unpadded))], rng=UntouchedRng())
+    assert f"{limit + 1} positions" in str(caught.value) and repr(layout) in str(caught.value)       # the length, the limit and the declared layout
 
 
 # -- 2. the hand-computed objective and the full logit gradient ------------------------------------------------------------------------------
@@ -853,7 +941,10 @@ def test_the_native_objective_equals_the_hand_computed_loss_with_its_full_logit_
     assert set(diagnostics) == DIAGNOSTIC_KEYS                                         # the compatibility contract: these six, no token_layout
     assert diagnostics["active_targets"] == 3 and diagnostics["corrupted_fraction"] == 3 / 5
     assert diagnostics["mean_timestep"] == 2.0 and diagnostics["num_timesteps"] == 4 and diagnostics["weighting"] == weighting
-    assert diagnostics["objective"].startswith("sum over corrupted positions of weight(t)")
+    assert diagnostics["objective"] == (                                               # the COMPLETE declared literal (plan §3), not a prefix: the
+        "sum over corrupted positions of weight(t) x the negative log "                # denominator is the corrupted-position count, not the row count
+        "probability of the true residue (renormalised over the twenty "
+        "canonical residues), divided by the corrupted-position count")
     loss.backward()
     expected = oracle_gradient(weighting)
     torch.testing.assert_close(logits.grad, expected, rtol=1e-5, atol=1e-7)
