@@ -1387,6 +1387,35 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
     assert torch.equal(builtin_gen0.get_state(), before_b0) and torch.equal(builtin_gen1.get_state(), before_b1)
     assert torch.equal(torch.random.get_rng_state(), before_cpu)
 
+    # Case 2e: Real 1-arg torch.library operator (whose Python signature is (*args, **kwargs)) and plain *args setter
+    # MUST NOT pass the 2-arg restore check and MUST fail closed before calling manual_seed_all or mutating any RNG state.
+    op_gen0 = torch.Generator().manual_seed(101)
+    op_gen1 = torch.Generator().manual_seed(251)
+    before_o0, before_o1 = op_gen0.get_state(), op_gen1.get_state()
+    if not hasattr(torch.ops, "_dplm_test_o2_rng") or not hasattr(torch.ops._dplm_test_o2_rng, "set_rng_state_1arg"):
+        @torch.library.custom_op("_dplm_test_o2_rng::set_rng_state_1arg", mutates_args=())
+        def _test_set_rng_state_1arg(state: torch.Tensor) -> None:
+            op_gen0.set_state(state)
+    op_setters = [
+        torch.ops._dplm_test_o2_rng.set_rng_state_1arg,
+        torch.ops._dplm_test_o2_rng.set_rng_state_1arg.default,
+        lambda *args, **kwargs: op_gen0.set_state(args[0]),
+    ]
+    for idx, setter in enumerate(op_setters):
+        fake_op_backend = types.SimpleNamespace(
+            device_count=lambda: 2,
+            get_rng_state=lambda dev: (op_gen0, op_gen1)[dev].get_state(),
+            set_rng_state=setter,
+            manual_seed_all=lambda s: (op_gen0.manual_seed(s), op_gen1.manual_seed(s)),
+        )
+        name = f"_fake_op_setter_{idx}"
+        monkeypatch.setattr(torch, name, fake_op_backend, raising=False)
+        monkeypatch.setattr(torch, "empty", lambda *a, _n=name, **kw: _FakeProbe(_n, 1) if a == (0,) and not kw else real_empty(*a, **kw))
+        with pytest.raises(RuntimeError, match="cannot reproducibly seed and restore"):
+            dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+        assert torch.equal(op_gen0.get_state(), before_o0) and torch.equal(op_gen1.get_state(), before_o1)
+        assert torch.equal(torch.random.get_rng_state(), before_cpu)
+
     # Case 3: backend with manual_seed/get/set but NO device_count and NO backend.device MUST fail closed (never assume 1 device!)
     ambig_seeds = [101, 251]
     fake_ambig = types.SimpleNamespace(

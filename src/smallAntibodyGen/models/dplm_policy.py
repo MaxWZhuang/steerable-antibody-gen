@@ -972,11 +972,31 @@ class NativeDPLM:
                 index = None
             default_gens = getattr(backend, "default_generators", None)
 
+            def _schema_accepts(fn, n_args):
+                schemas = []
+                if hasattr(fn, "_opoverload") and hasattr(fn._opoverload, "_schema") and hasattr(fn._opoverload._schema, "arguments"):
+                    schemas.append(fn._opoverload._schema)
+                elif hasattr(fn, "_schema") and hasattr(fn._schema, "arguments"):
+                    schemas.append(fn._schema)
+                elif hasattr(fn, "_schemas") and isinstance(fn._schemas, dict):
+                    schemas.extend(s for s in fn._schemas.values() if hasattr(s, "arguments"))
+                for schema in schemas:
+                    pos = [a for a in schema.arguments if not getattr(a, "kwarg_only", False)]
+                    min_pos = sum(
+                        1 for a in pos
+                        if not (a.has_default_value() if hasattr(a, "has_default_value") else (getattr(a, "default_value", None) is not None))
+                    )
+                    if min_pos <= n_args <= len(pos):
+                        return True
+                return False
+
             def _accepts_args(fn, n_args):
                 try:
                     sig = inspect.signature(fn)
                 except (TypeError, ValueError):
-                    return False
+                    return _schema_accepts(fn, n_args)
+                if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()):
+                    return _schema_accepts(fn, n_args)
                 try:
                     sig.bind(*([None] * n_args))
                     return True
