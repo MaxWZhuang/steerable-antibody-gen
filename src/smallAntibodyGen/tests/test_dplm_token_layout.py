@@ -1313,11 +1313,13 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
         dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
         assert doc_events == [17] and doc_seeds == [101, 251] and torch.equal(torch.random.get_rng_state(), before_cpu)
 
-    # Case 2b: Bulk *_all API takes precedence even when zero-arg current-device get_rng_state()/set_rng_state(st) are also present!
+    # Case 2b: Bulk *_all API takes precedence even when zero-arg current-device get_rng_state()/set_rng_state(st) are also present,
+    # and even when optional device_count() and current_device() stubs raise NotImplementedError on an indexless allocation!
     bulk_seeds = [10, 20]
     bulk_events = []
     fake_bulk_backend = types.SimpleNamespace(
         device_count=lambda: (_ for _ in ()).throw(NotImplementedError("unused device_count must not be called")),
+        current_device=lambda: (_ for _ in ()).throw(NotImplementedError("unavailable current_device must not block bulk")),
         get_rng_state=lambda: bulk_seeds[0],
         set_rng_state=lambda st: bulk_seeds.__setitem__(0, st),
         get_rng_state_all=lambda: list(bulk_seeds),
@@ -1325,9 +1327,11 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
         manual_seed_all=lambda s: (bulk_events.append(s), bulk_seeds.__setitem__(0, s), bulk_seeds.__setitem__(1, s)),
     )
     monkeypatch.setattr(torch, "_fake_bulk_dev", fake_bulk_backend, raising=False)
-    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_bulk_dev", 1) if a == (0,) and not kw else real_empty(*a, **kw))
-    dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-    assert bulk_events == [17] and bulk_seeds == [10, 20] and torch.equal(torch.random.get_rng_state(), before_cpu)
+    for probed_index in (1, None):
+        bulk_events.clear()
+        monkeypatch.setattr(torch, "empty", lambda *a, _i=probed_index, **kw: _FakeProbe("_fake_bulk_dev", _i) if a == (0,) and not kw else real_empty(*a, **kw))
+        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+        assert bulk_events == [17] and bulk_seeds == [10, 20] and torch.equal(torch.random.get_rng_state(), before_cpu)
 
     # Case 2c: Backend with manual_seed_all + indexed get_rng_state(dev=None) + current-device-only set_rng_state(st) (NO 2-arg setter)
     # MUST NOT select manual_seed_all (which would fail on set_rng_state(st, dev) in finally); it uses backend.device(...) when complete
@@ -1355,6 +1359,22 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
     )
     monkeypatch.setattr(torch, "_fake_mixed_ctx", fake_mixed_ctx, raising=False)
     monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_mixed_ctx", 1) if a == (0,) and not kw else real_empty(*a, **kw))
+    dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+    assert mixed_events == [(1, 17)] and mixed_seeds == [101, 251] and torch.equal(torch.random.get_rng_state(), before_cpu)
+
+    # Also verify an unavailable device_count() stub (NotImplementedError) does NOT block a working device context
+    # even when optional-device get/set_rng_state and manual_seed_all are present.
+    mixed_events.clear()
+    fake_unavail_count_ctx = types.SimpleNamespace(
+        device=switch_mixed,
+        device_count=lambda: (_ for _ in ()).throw(NotImplementedError("device_count unavailable")),
+        get_rng_state=lambda dev=None: mixed_seeds[mixed_cur[0] if dev is None else dev],
+        set_rng_state=lambda st, dev=None: mixed_seeds.__setitem__(mixed_cur[0] if dev is None else dev, st),
+        manual_seed=lambda s: (mixed_events.append((mixed_cur[0], s)), mixed_seeds.__setitem__(mixed_cur[0], s)),
+        manual_seed_all=lambda s: (_ for _ in ()).throw(AssertionError("must fall through to device context when device_count raises NotImplementedError")),
+    )
+    monkeypatch.setattr(torch, "_fake_unavail_count_ctx", fake_unavail_count_ctx, raising=False)
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_unavail_count_ctx", 1) if a == (0,) and not kw else real_empty(*a, **kw))
     dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
     assert mixed_events == [(1, 17)] and mixed_seeds == [101, 251] and torch.equal(torch.random.get_rng_state(), before_cpu)
 

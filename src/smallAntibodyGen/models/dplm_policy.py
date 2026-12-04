@@ -966,8 +966,12 @@ class NativeDPLM:
                 )
             if target_device.index is not None:
                 index = int(target_device.index)
-            elif hasattr(backend, "current_device"):
-                index = int(backend.current_device())
+            elif callable(getattr(backend, "current_device", None)):
+                try:
+                    raw_idx = backend.current_device()
+                except (TypeError, NotImplementedError):
+                    raw_idx = None
+                index = raw_idx if (isinstance(raw_idx, int) and not isinstance(raw_idx, bool)) else None
             else:
                 index = None
             default_gens = getattr(backend, "default_generators", None)
@@ -1093,7 +1097,7 @@ class NativeDPLM:
                     return None
                 try:
                     raw_count = raw_count_fn()
-                except TypeError:
+                except (TypeError, NotImplementedError):
                     return None
                 if isinstance(raw_count, int) and not isinstance(raw_count, bool):
                     return raw_count
