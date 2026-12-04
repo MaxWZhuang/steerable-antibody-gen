@@ -1009,6 +1009,76 @@ def test_compressed_sparse_valid_and_invalid_csr_never_call_to_dense(layout, mon
         model.diffusion_loss_native_ids(bad_csr, rng=UntouchedRng())
     assert f"(1, {width})" in str(caught.value) and f"({batch}, {width})" in str(caught.value)
 
+    # Unsorted compressed segments in CSR, CSC, BSR, and BSC must all be refused before RNG/forward
+    with torch.sparse.check_sparse_tensor_invariants(False):
+        r0_c = [c for c, v in enumerate(want[0]) if v != 0]
+        r0_v = [v for v in want[0] if v != 0]
+        r1_c = [c for c, v in enumerate(want[1]) if v != 0]
+        r1_v = [v for v in want[1] if v != 0]
+        unsorted_csr = torch.sparse_csr_tensor(
+            torch.tensor([0, len(r0_c), len(r0_c) + len(r1_c)], dtype=torch.int64),
+            torch.tensor(r0_c + [r1_c[1], r1_c[0]] + r1_c[2:], dtype=torch.int64),
+            torch.tensor(r0_v + [r1_v[1], r1_v[0]] + r1_v[2:], dtype=torch.int64),
+            size=(batch, width),
+        )
+        unsorted_bsr = torch.sparse_bsr_tensor(
+            torch.tensor([0, len(r0_c), len(r0_c) + len(r1_c)], dtype=torch.int64),
+            torch.tensor(r0_c + [r1_c[1], r1_c[0]] + r1_c[2:], dtype=torch.int64),
+            torch.tensor(r0_v + [r1_v[1], r1_v[0]] + r1_v[2:], dtype=torch.int64).reshape(-1, 1, 1),
+            size=(batch, width),
+        )
+        csc_base = dense.to_sparse_csc()
+        ccol_l = csc_base.ccol_indices().tolist()
+        ridx_l = csc_base.row_indices().tolist()
+        cval_l = csc_base.values().tolist()
+        # Find a column with 2 entries (rows 0 and 1) and swap them
+        swap_col = next(c for c in range(width) if ccol_l[c + 1] - ccol_l[c] >= 2)
+        s0 = ccol_l[swap_col]
+        ridx_l[s0], ridx_l[s0 + 1] = ridx_l[s0 + 1], ridx_l[s0]
+        cval_l[s0], cval_l[s0 + 1] = cval_l[s0 + 1], cval_l[s0]
+        unsorted_csc = torch.sparse_csc_tensor(
+            torch.tensor(ccol_l, dtype=torch.int64),
+            torch.tensor(ridx_l, dtype=torch.int64),
+            torch.tensor(cval_l, dtype=torch.int64),
+            size=(batch, width),
+        )
+        unsorted_bsc = torch.sparse_bsc_tensor(
+            torch.tensor(ccol_l, dtype=torch.int64),
+            torch.tensor(ridx_l, dtype=torch.int64),
+            torch.tensor(cval_l, dtype=torch.int64).reshape(-1, 1, 1),
+            size=(batch, width),
+        )
+        float_col_csr = torch.sparse_csr_tensor(
+            torch.tensor([0, len(r0_c), len(r0_c) + len(r1_c)], dtype=torch.int64),
+            torch.tensor(r0_c + r1_c, dtype=torch.float32),
+            torch.tensor(r0_v + r1_v, dtype=torch.int64),
+            size=(batch, width),
+        )
+        bad_terminal_csr = torch.sparse_csr_tensor(
+            torch.tensor([0, len(r0_c), len(r0_c) + len(r1_c) - 1], dtype=torch.int64),
+            torch.tensor(r0_c + r1_c, dtype=torch.int64),
+            torch.tensor(r0_v + r1_v, dtype=torch.int64),
+            size=(batch, width),
+        )
+    for bad_unsorted in (unsorted_csr, unsorted_bsr, unsorted_csc, unsorted_bsc):
+        with pytest.raises(ValueError, match=f"{layout}.*unsorted"):
+            model.diffusion_loss_native_ids(bad_unsorted, rng=UntouchedRng())
+    with pytest.raises(ValueError, match=f"{layout}.*int32/int64"):
+        model.diffusion_loss_native_ids(float_col_csr, rng=UntouchedRng())
+    with pytest.raises(ValueError, match=f"{layout}.*Row 1"):
+        model.diffusion_loss_native_ids(bad_terminal_csr, rng=UntouchedRng())
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_dense_mkldnn_uint8_tensor_trains_like_dense(layout):
+    """Valid dense MKLDNN integer batches (.to_mkldnn()) must not be rejected as unsupported sparse layouts."""
+    if not torch.backends.mkldnn.is_available():
+        pytest.skip("MKLDNN backend not available")
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    mkldnn_batch = torch.tensor(want, dtype=torch.uint8).to_mkldnn()
+    assert mkldnn_batch.layout == torch._mkldnn
+    assert_reads_and_trains_like_dense(layout, mkldnn_batch, want)
+
 
 @pytest.mark.parametrize("layout", [SINGLE, LEGACY])
 def test_numbers_integral_values_such_as_sympy_integer_train_like_dense(layout):
