@@ -972,7 +972,13 @@ class NativeDPLM:
                 index = None
             default_gens = getattr(backend, "default_generators", None)
 
-            _INT_SCHEMA_TYPES = frozenset({"int", "Optional[int]", "int?", "Scalar", "Optional[Scalar]", "Any"})
+            _INT_SCHEMA_TYPES = frozenset({
+                "int", "Optional[int]", "int?",
+                "SymInt", "Optional[SymInt]",
+                "number", "Optional[number]",
+                "Scalar", "Optional[Scalar]",
+                "Any",
+            })
             _TENSOR_SCHEMA_TYPES = frozenset({"Tensor", "Optional[Tensor]", "Tensor?", "Any"})
             _STATE_LIST_SCHEMA_TYPES = frozenset({"List[Tensor]", "Optional[List[Tensor]]", "Any"})
 
@@ -998,7 +1004,9 @@ class NativeDPLM:
                     )
                     if not (min_pos <= n_args <= len(pos)):
                         continue
-                    if arg_types is not None and any(str(a.type) not in allowed for a, allowed in zip(pos[:n_args], arg_types)):
+                    if arg_types is not None and any(
+                        str(getattr(a, "real_type", a.type)) not in allowed for a, allowed in zip(pos[:n_args], arg_types)
+                    ):
                         continue
                     return True
                 return False

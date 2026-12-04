@@ -1404,11 +1404,16 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
         @torch.library.custom_op("_dplm_test_o2_rng::set_rng_state_str_dev", mutates_args=())
         def _test_set_rng_state_str_dev(state: torch.Tensor, device: str) -> None:
             pass
+    if not hasattr(torch.ops._dplm_test_o2_rng, "set_rng_state_dtype_dev"):
+        @torch.library.custom_op("_dplm_test_o2_rng::set_rng_state_dtype_dev", mutates_args=())
+        def _test_set_rng_state_dtype_dev(state: torch.Tensor, device: torch.dtype) -> None:
+            pass
     op_setters = [
         torch.ops._dplm_test_o2_rng.set_rng_state_1arg,
         torch.ops._dplm_test_o2_rng.set_rng_state_1arg.default,
         torch.ops._dplm_test_o2_rng.set_rng_state_req_kw,
         torch.ops._dplm_test_o2_rng.set_rng_state_str_dev,
+        torch.ops._dplm_test_o2_rng.set_rng_state_dtype_dev,
         lambda *args, **kwargs: op_gen0.set_state(args[0]),
     ]
     for idx, setter in enumerate(op_setters):
@@ -1424,6 +1429,36 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
         with pytest.raises(RuntimeError, match="cannot reproducibly seed and restore"):
             dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
         assert torch.equal(op_gen0.get_state(), before_o0) and torch.equal(op_gen1.get_state(), before_o1)
+        assert torch.equal(torch.random.get_rng_state(), before_cpu)
+
+    # Case 2e-positive: Working Scalar ('number') and Optional[Scalar] ('Optional[number]') torch.library setters succeed and restore both generators.
+    sc_gens = [torch.Generator().manual_seed(101), torch.Generator().manual_seed(251)]
+    before_sc = [g.get_state() for g in sc_gens]
+    if not hasattr(torch.ops._dplm_test_o2_rng, "set_rng_state_scalar_dev"):
+        @torch.library.custom_op("_dplm_test_o2_rng::set_rng_state_scalar_dev", mutates_args=(), schema="(Tensor state, Scalar device) -> ()")
+        def _test_set_rng_state_scalar_dev(state, device):
+            sc_gens[int(device)].set_state(state)
+    if not hasattr(torch.ops._dplm_test_o2_rng, "set_rng_state_opt_scalar_dev"):
+        @torch.library.custom_op("_dplm_test_o2_rng::set_rng_state_opt_scalar_dev", mutates_args=(), schema="(Tensor state, Scalar? device=None) -> ()")
+        def _test_set_rng_state_opt_scalar_dev(state, device=None):
+            sc_gens[0 if device is None else int(device)].set_state(state)
+    for idx, ok_setter in enumerate((
+        torch.ops._dplm_test_o2_rng.set_rng_state_scalar_dev,
+        torch.ops._dplm_test_o2_rng.set_rng_state_opt_scalar_dev,
+    )):
+        sc_events = []
+        fake_sc_backend = types.SimpleNamespace(
+            device_count=lambda: 2,
+            get_rng_state=lambda dev: sc_gens[dev].get_state(),
+            set_rng_state=ok_setter,
+            manual_seed_all=lambda s: (sc_events.append(s), sc_gens[0].manual_seed(s), sc_gens[1].manual_seed(s)),
+        )
+        name = f"_fake_sc_ok_{idx}"
+        monkeypatch.setattr(torch, name, fake_sc_backend, raising=False)
+        monkeypatch.setattr(torch, "empty", lambda *a, _n=name, **kw: _FakeProbe(_n, 1) if a == (0,) and not kw else real_empty(*a, **kw))
+        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+        assert sc_events == [17]
+        assert torch.equal(sc_gens[0].get_state(), before_sc[0]) and torch.equal(sc_gens[1].get_state(), before_sc[1])
         assert torch.equal(torch.random.get_rng_state(), before_cpu)
 
     # Case 2f: A valid Python setter with explicit (state, device, *args) MUST succeed and restore both generators byte-for-byte.
