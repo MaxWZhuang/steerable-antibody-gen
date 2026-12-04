@@ -412,10 +412,25 @@ def _is_derived_cache(name: str) -> bool:
     return last.startswith("cached_") or last.endswith("_cached")
 
 
+def _shares_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether two dense tensors are the same object OR share underlying storage (e.g. via ``load_state_dict(..., assign=True)``)."""
+    if a is b:
+        return True
+    return (
+        a.device == b.device
+        and a.numel() > 0
+        and b.numel() > 0
+        and a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
+    )
+
+
 def _require_causal(model) -> None:
-    """Refuse bidirectional attention: EXACT_AR scoring requires strictly causal attention in config and every layer."""
+    """Refuse bidirectional attention: EXACT_AR scoring requires strictly causal attention in outer config, backbone config, and every layer."""
     if not bool(getattr(model.config, "is_causal", True)):
         raise ValueError("p-IgGen EXACT_AR requires causal attention (config.is_causal=True), found is_causal=False")
+    backbone_cfg = getattr(model.gpt_neox, "config", None)
+    if backbone_cfg is not None and not bool(getattr(backbone_cfg, "is_causal", True)):
+        raise ValueError("p-IgGen EXACT_AR requires causal attention (gpt_neox.config.is_causal=True), found is_causal=False")
     for index, layer in enumerate(model.gpt_neox.layers):
         attention = layer.attention
         if not bool(getattr(attention, "is_causal", True)):
@@ -440,10 +455,10 @@ def _executed_architecture(model) -> dict:
             raise ValueError(f"the live modules have {key}={value}, the config declares {declared.get(key)!r}")
     if int(model.embed_out.in_features) != hidden or int(model.embed_out.out_features) != live["vocab_size"]:
         raise ValueError("the output projection does not match the embedding table")
-    tied = model.embed_out.weight is backbone.embed_in.weight
+    tied = _shares_storage(model.embed_out.weight, backbone.embed_in.weight)
     if bool(declared.get("tie_word_embeddings", False)) != tied:
         raise ValueError(f"the config declares tie_word_embeddings={declared.get('tie_word_embeddings')!r}, the live output projection "
-                         f"{'is' if tied else 'is not'} the input embedding")
+                         f"{'shares storage with' if tied else 'is distinct from'} the input embedding")
     heads = int(declared["num_attention_heads"])
     per_layer = []
     for index, layer in enumerate(layers):
@@ -746,12 +761,12 @@ class PIgGenPolicy(AntibodyPolicy):
                 raise ValueError(f"checkpoint entry {name} has dtype {got.dtype}, expected {tensor.dtype}")
             if got.is_floating_point() and not bool(torch.isfinite(got).all()):
                 raise ValueError(f"checkpoint entry {name} holds a non-finite value")
-        if self.model.embed_out.weight is self.model.gpt_neox.embed_in.weight:
+        if _shares_storage(self.model.embed_out.weight, self.model.gpt_neox.embed_in.weight):
             in_w = state["gpt_neox.embed_in.weight"]
             out_w = state["embed_out.weight"]
             if not bool(torch.equal(in_w, out_w)):
                 raise ValueError(
-                    "the receiver ties embed_in.weight and embed_out.weight as one storage, so a checkpoint whose "
+                    "the receiver ties embed_in.weight and embed_out.weight (same storage), so a checkpoint whose "
                     "incoming embed_in.weight and embed_out.weight tensors disagree cannot be represented faithfully"
                 )
         if state_tensors_digest(state) != meta["state_sha256"]:
@@ -765,7 +780,9 @@ class PIgGenPolicy(AntibodyPolicy):
         snapshot = {name: tensor.detach().clone() for name, tensor in self.model.state_dict().items()}
         try:
             self.model.load_state_dict(dict(state), strict=True)
+            if self.state_sha256() != meta["state_sha256"]:
+                raise ValueError("the restored live tensors do not match the checkpoint state_sha256 (aliased receiver storage)")
         except BaseException:
-            self.model.load_state_dict(snapshot, strict=True)                  # the preflight makes this unreachable; keep all-or-nothing
+            self.model.load_state_dict(snapshot, strict=True)                  # keep restore all-or-nothing
             raise
         return copy.deepcopy(dict(meta))

@@ -1107,3 +1107,56 @@ def test_score_chunk_moves_mps_tensor_to_cpu_before_fp64_accumulation(monkeypatc
     got = pol.score_sequences([seq]).values[0]
     assert cpu_calls[0] == 1
     assert got == pytest.approx(expected, abs=1e-12)
+
+
+def test_replaced_backbone_with_noncausal_config_is_refused():
+    """Setting ``model.gpt_neox.config.is_causal = False`` on a separately constructed backbone must be refused everywhere."""
+    import copy
+    model = tiny_model(seed=2)
+    other_backbone = copy.deepcopy(model.gpt_neox)
+    other_backbone.config.is_causal = False
+    model.set_submodule("gpt_neox", other_backbone)
+    assert getattr(model.config, "is_causal", True) is True and model.gpt_neox.config.is_causal is False
+    with pytest.raises(ValueError, match="gpt_neox.config.is_causal"):
+        make_policy(model)
+
+    pol = make_policy(tiny_model(seed=2))
+    pol.model.set_submodule("gpt_neox", copy.deepcopy(other_backbone))
+    with pytest.raises(ValueError, match="gpt_neox.config.is_causal"):
+        pol.score_sequences([AntibodySequence("AR", "C")])
+    with pytest.raises(ValueError, match="gpt_neox.config.is_causal"):
+        pol.representation([AntibodySequence("AR", "C")])
+    with pytest.raises(ValueError, match="gpt_neox.config.is_causal"):
+        pol.identity()
+
+
+def test_untied_receiver_with_storage_aliased_embeddings_from_assign_true_is_refused_before_copy():
+    """Loading a tied state_dict into an untied receiver with ``assign=True`` creates two distinct Parameter objects sharing
+    storage; restoring an ordinary untied checkpoint must refuse BEFORE overwriting the receiver."""
+    from transformers import GPTNeoXConfig, GPTNeoXForCausalLM
+    torch.manual_seed(13)
+    tied_cfg = GPTNeoXConfig(
+        vocab_size=26, hidden_size=16, num_hidden_layers=2, num_attention_heads=2, intermediate_size=32,
+        max_position_embeddings=32, bos_token_id=0, eos_token_id=2, hidden_dropout=0.0, attention_dropout=0.0,
+        tie_word_embeddings=True,
+    )
+    tied_src = GPTNeoXForCausalLM(tied_cfg)
+    tied_src.tie_weights()
+
+    untied_cfg = GPTNeoXConfig(
+        vocab_size=26, hidden_size=16, num_hidden_layers=2, num_attention_heads=2, intermediate_size=32,
+        max_position_embeddings=32, bos_token_id=0, eos_token_id=2, hidden_dropout=0.0, attention_dropout=0.0,
+        tie_word_embeddings=False,
+    )
+    receiver_model = GPTNeoXForCausalLM(untied_cfg)
+    receiver_model.load_state_dict(tied_src.state_dict(), assign=True)
+    assert receiver_model.embed_out.weight is not receiver_model.gpt_neox.embed_in.weight
+    assert receiver_model.embed_out.weight.untyped_storage().data_ptr() == receiver_model.gpt_neox.embed_in.weight.untyped_storage().data_ptr()
+
+    source = make_policy(GPTNeoXForCausalLM(untied_cfg))
+    state, meta = source.checkpoint_state()
+    receiver = make_policy(receiver_model)
+    before = receiver.state_sha256()
+    with pytest.raises(ValueError):
+        receiver.load_checkpoint_state(state, meta)
+    assert receiver.state_sha256() == before
