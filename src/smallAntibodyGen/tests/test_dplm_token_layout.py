@@ -567,7 +567,7 @@ def native_model(layout, *, lora=None, conditioned_model=False, checkpointing=Fa
     inside ``fork_rng`` so that seeding is scoped: the caller's CPU RNG state is byte-identical before and after (``devices=[]``: no CUDA)."""
     with torch.random.fork_rng(devices=[]):
         native = dplm.NativeDPLM.random_init(tiny_config(), seed=seed, std=0.3)
-        torch.manual_seed(seed)
+        torch.default_generator.manual_seed(seed)
         model = dplm.ConditionedDPLM(native, SPEC if conditioned_model else None, token_layout=layout, lora=lora,
                                      activation_checkpointing=checkpointing,
                                      diffusion={"num_timesteps": timesteps, "weighting": weighting, "decode_steps": 3})
@@ -898,6 +898,88 @@ def test_prefixed_indirect_suboffsets_memoryview_trains_like_dense(layout, fmt, 
     with pytest.raises(BufferError):
         np.asarray(view)                                                                   # proves np.asarray really fails on this view
     assert_reads_and_trains_like_dense(layout, view, want)
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+@pytest.mark.parametrize("fmt", [">i", "<q"])
+def test_sequence_of_prefixed_1d_memoryview_rows_trains_like_dense(layout, fmt):
+    """A tuple of 1-D explicitly prefixed integer memoryviews (where direct iteration raises NotImplementedError) decodes like dense."""
+    _testbuffer = pytest.importorskip("_testbuffer")
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    row_views = tuple(memoryview(_testbuffer.ndarray(list(row), shape=(len(row),), format=fmt)) for row in want)
+    assert row_views[0].format == fmt
+    with pytest.raises(NotImplementedError):
+        list(row_views[0])                                                                 # proves direct iteration would fail
+    assert_reads_and_trains_like_dense(layout, row_views, want)
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_sequence_of_non_integer_or_2d_memoryview_rows_is_refused(layout, monkeypatch):
+    """A list of 1-D pointer ('P') views, a row-1 prefixed float ('>f') view, or a 2-D view must fail with ValueError naming Row and layout."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    model = native_model(layout)
+    forbid_forward(monkeypatch, model)
+    # 1. Pointer-format ('P') 1-D memoryview rows (iterating yields Python ints if format is not checked!)
+    pointer_size = np.dtype(np.uintp).itemsize
+    pointer_dtype = np.dtype(f"u{pointer_size}")
+    pointer_rows = [memoryview(np.array(row, dtype=pointer_dtype).tobytes()).cast("P") for row in want]
+    assert pointer_rows[0].format == "P" and isinstance(pointer_rows[0][0], int)
+    with pytest.raises(ValueError, match=f"Row 0.*{layout}"):
+        model.diffusion_loss_native_ids(pointer_rows, rng=UntouchedRng())
+    # 2. Prefixed float ('>f') 1-D memoryview in Row 1 (must raise ValueError, never leak NotImplementedError)
+    float_row1 = [memoryview(np.array(want[0], dtype=">i")), memoryview(np.array(want[1], dtype=">f4"))]
+    assert float_row1[1].format == ">f"
+    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
+        model.diffusion_loss_native_ids(float_row1, rng=UntouchedRng())
+    # 3. 2-D integer memoryview nested inside a list
+    nested_2d = [memoryview(np.array(want, dtype=np.int64))]
+    with pytest.raises(ValueError, match=f"Row 0.*{layout}"):
+        model.diffusion_loss_native_ids(nested_2d, rng=UntouchedRng())
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_over_width_sparse_coo_is_refused_before_sparse_expansion(layout, monkeypatch):
+    """Declared width exceeding max_position_embeddings must fail from shape metadata before _sparse_as_int_lists allocates dense rows."""
+    limit = tiny_config().max_position_embeddings
+    model = native_model(layout)
+    forbid_forward(monkeypatch, model)
+    monkeypatch.setattr(
+        dplm,
+        "_sparse_as_int_lists",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("_sparse_as_int_lists must not run on over-width sparse batch")),
+    )
+    for oversized_width in (limit + 1, 10_000_000):
+        sparse = torch.sparse_coo_tensor(
+            torch.tensor([[0], [0]], dtype=torch.int64),
+            torch.tensor([0], dtype=torch.int64),
+            (2, oversized_width),
+        )
+        with pytest.raises(ValueError, match=f"exceeds the model's {limit} positions") as caught:
+            model.diffusion_loss_native_ids(sparse, rng=UntouchedRng())
+        assert f"{oversized_width} positions" in str(caught.value) and repr(layout) in str(caught.value)
+
+
+def test_native_model_fixture_scopes_seeding_to_cpu_without_touching_cuda_seed(monkeypatch):
+    """Building native_model / random_init must not call torch.manual_seed (which overwrites pending CUDA seeds) and must restore CPU RNG."""
+    before_cpu = torch.random.get_rng_state()
+    monkeypatch.setattr(
+        torch,
+        "manual_seed",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("torch.manual_seed mutates CUDA RNG; use torch.default_generator.manual_seed")),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "manual_seed",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("CPU fixture must not touch CUDA seed")),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "manual_seed_all",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("CPU fixture must not touch CUDA seed")),
+    )
+    model = native_model(SINGLE, lora=LORA, conditioned_model=True, seed=7)
+    assert model._device().type == "cpu"
+    assert torch.equal(torch.random.get_rng_state(), before_cpu)
 
 
 def test_a_nested_tensor_is_refused_as_not_a_materialized_batch(monkeypatch):

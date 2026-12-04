@@ -919,7 +919,7 @@ class NativeDPLM:
         (which would make every comparison against it weak).
         """
         generator_state = torch.random.get_rng_state()
-        torch.manual_seed(int(seed))
+        torch.default_generator.manual_seed(int(seed))
         try:
             model = DPLMEncoder(config, storage_dtype=torch.float32)
             if std is not None:
@@ -1493,22 +1493,30 @@ def _is_integer_id(value):
     return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_, np.timedelta64))
 
 
-def _memoryview_as_int_lists(view):
-    """A 2-D integer ``memoryview`` (format and 2-D shape already validated) as nested Python ints.
+def _memoryview_as_int_lists(view, *, row_index=None, layout=None):
+    """A 1-D or 2-D integer ``memoryview`` (format and ndim already validated) as Python ints.
 
     ``memoryview.tolist`` decodes only the native format, and ``np.asarray`` raises ``BufferError`` on valid indirect buffers
     (non-negative ``suboffsets``). ``view.tobytes()`` copies every element in logical C order across arbitrary strides and suboffsets,
     and ``struct.iter_unpack`` decodes every single-integer struct format (``>i``, ``<q``, ``=l``, ``!H``, ...) into exact Python ints."""
+    prefix = f"Row {row_index} (declared layout {layout!r}) " if row_index is not None else ""
     if not view.format.startswith(_EXPLICIT_BYTE_ORDER_PREFIXES):
         return view.tolist()
-    batch, width = view.shape
     try:
         raw = view.tobytes()
         flat = [item[0] for item in struct.iter_unpack(view.format, raw)]
     except (ValueError, TypeError, BufferError, struct.error) as error:
-        raise ValueError(f"Native token ids: cannot decode integer memoryview of format {view.format!r}: {error}") from error
+        raise ValueError(
+            f"Native token ids: {prefix}cannot decode integer memoryview of format {view.format!r}: {error}"
+        ) from error
+    if view.ndim == 1:
+        width = view.shape[0]
+        require(len(flat) == width,
+                f"Native token ids: {prefix}integer memoryview of shape {view.shape} decoded {len(flat)} entries, expected {width}")
+        return flat
+    batch, width = view.shape
     require(len(flat) == batch * width,
-            f"Native token ids: integer memoryview of shape {view.shape} decoded {len(flat)} entries, expected {batch * width}")
+            f"Native token ids: {prefix}integer memoryview of shape {view.shape} decoded {len(flat)} entries, expected {batch * width}")
     return [flat[i * width:(i + 1) * width] for i in range(batch)]
 
 
@@ -1562,16 +1570,27 @@ def _sparse_as_int_lists(tensor, shape):
     raise ValueError(f"Native token ids: a {tensor.layout} integer tensor of dtype {tensor.dtype} cannot be read on this torch: {failure}") from failure
 
 
-def _native_rows_as_int_lists(native_tokens, *, layout):
+def _require_width_within_limit(width, *, max_positions, layout):
+    """Enforce ``width <= max_positions`` from metadata BEFORE expanding sparse tensors or decoding row buffers."""
+    if max_positions is not None:
+        limit = int(max_positions)
+        require(width <= limit,
+                f"A padded batch of {width} positions exceeds the model's {limit} positions (declared token_layout "
+                f"{layout!r}). Nothing is truncated: a dropped light chain would leave the paired-context claim false, "
+                "and nothing has been drawn from rng or run through the model.")
+
+
+def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
     """``native_tokens`` as a rectangular ``list[list[int]]`` of Python ints, or a ``ValueError``.
 
     The input TYPE is established first and nothing is cast to ``torch.long`` until it is known to hold integers: ``torch.as_tensor``
     would turn ``True`` into ``1``, ``0.0`` into ``0`` and a time delta into a count, and each of those would then pass for a token id.
     ``layout`` is the model's declared token layout; it only names the batch in the row-specific errors (a ragged or non-integer row).
+    When ``max_positions`` is supplied, the declared width is checked BEFORE expanding sparse tensors or decoding row buffers.
 
     Accepted: an integer ``torch.Tensor`` (strided, or sparse, which is read only after its shape is known to be a valid ``(B, L)``, in
     exact Python ints; never nested or meta), an integer numpy array, a 2-D ``memoryview`` of a single integer format (native, or with
-    one byte-order prefix such as ``>i``), or a rectangular sequence of integer ids."""
+    one byte-order prefix such as ``>i``), or a rectangular sequence of integer ids (including 1-D integer ``memoryview`` rows)."""
     if isinstance(native_tokens, torch.Tensor):
         require(not native_tokens.is_nested and not native_tokens.is_meta,
                 "Native token ids must be a materialized integer tensor: a nested or meta tensor holds no readable ids")
@@ -1599,20 +1618,36 @@ def _native_rows_as_int_lists(native_tokens, *, layout):
             require(isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray)),
                     "Native token ids must be a 2-D (B, L) batch: every row must itself be a sequence of ids, "
                     f"but Row {index} of the {layout!r} batch is a {type(row).__name__}")
+            if isinstance(row, memoryview):
+                require(row.ndim == 1,
+                        f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
+                        f"{row.ndim}-D memoryview, expected 1-D")
+                require(_NATIVE_MEMORYVIEW_INTEGER_FORMAT.fullmatch(row.format) is not None,
+                        f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a memoryview "
+                        f"with non-integer format {row.format!r} (a bool, float, character or pointer buffer is refused)")
         width = len(rows[0])
         require(width > 0, f"Native token ids must be a 2-D (B, L) batch with L > 0, got an empty Row 0 (declared layout {layout!r})")
         for index, row in enumerate(rows[1:], start=1):
             require(len(row) == width,
                     f"Native token rows are ragged for the declared layout {layout!r}: Row {index} has {len(row)} ids but the first "
                     f"row has {width}; pad the batch explicitly")
+        _require_width_within_limit(width, max_positions=max_positions, layout=layout)
+        decoded = []
         for index, row in enumerate(rows):
-            for position, value in enumerate(row):
-                require(_is_integer_id(value),
-                        f"Native token ids must be integers; Row {index} position {position} (declared layout {layout!r}) is "
-                        f"{value!r} ({type(value).__name__})")
-        return [[int(value) for value in row] for row in rows]
+            if isinstance(row, memoryview):
+                decoded.append(_memoryview_as_int_lists(row, row_index=index, layout=layout))
+            else:
+                values = []
+                for position, value in enumerate(row):
+                    require(_is_integer_id(value),
+                            f"Native token ids must be integers; Row {index} position {position} (declared layout {layout!r}) is "
+                            f"{value!r} ({type(value).__name__})")
+                    values.append(int(value))
+                decoded.append(values)
+        return decoded
     require(len(shape) == 2, f"Native token ids must be a 2-D (B, L) batch, got shape {shape}")
     require(shape[0] > 0 and shape[1] > 0, f"Native token ids must be a 2-D (B, L) batch with B > 0 and L > 0, got shape {shape}")
+    _require_width_within_limit(shape[1], max_positions=max_positions, layout=layout)
     if isinstance(native_tokens, torch.Tensor) and native_tokens.layout != torch.strided:
         return _sparse_as_int_lists(native_tokens, shape)        # a sparse integer tensor: its value is the dense (B, L) it stands for
     if isinstance(native_tokens, memoryview):
@@ -1620,7 +1655,7 @@ def _native_rows_as_int_lists(native_tokens, *, layout):
     return native_tokens.tolist()
 
 
-def _require_native_layout_rows(native_tokens, *, token_layout):
+def _require_native_layout_rows(native_tokens, *, token_layout, max_positions=None):
     """Validated CLEAN native rows as a ``torch.long`` ``(B, L)`` tensor (CPU: the caller moves it), or a ``ValueError``.
 
     The native training entry point's counterpart of :func:`_require_legacy_public_rows`. Here every row must fully match the declared
@@ -1629,7 +1664,7 @@ def _require_native_layout_rows(native_tokens, *, token_layout):
     an interior ``<pad>``, a missing or extra delimiter and the OTHER layout's row. Nothing is translated, so the check is on the very
     ids the loss will corrupt. Everything is validated before the caller draws from an RNG, indexes a lookup table or runs the trunk."""
     layout = require_token_layout(token_layout)
-    rows = _native_rows_as_int_lists(native_tokens, layout=layout)
+    rows = _native_rows_as_int_lists(native_tokens, layout=layout, max_positions=max_positions)
     description, grammar = _NATIVE_ROW_GRAMMARS[layout]
     for index, row in enumerate(rows):
         shape = "".join(_NATIVE_ROW_SYMBOLS.get(token, "x") for token in row)
@@ -1847,12 +1882,11 @@ class ConditionedDPLM(nn.Module):
         objectives cannot drift apart. Corrupted rows are still accepted by :meth:`forward_native_ids` / :meth:`logits_native_ids`: only
         this training entry point is strict.
         """
-        native = _require_native_layout_rows(native_tokens, token_layout=self.token_layout)
-        length, limit = int(native.shape[1]), int(self.config.max_position_embeddings)
-        require(length <= limit,
-                f"A padded batch of {length} positions exceeds the model's {limit} positions (declared token_layout "
-                f"{self.token_layout!r}). Nothing is truncated: a dropped light chain would leave the paired-context claim false, "
-                "and nothing has been drawn from rng or run through the model.")
+        native = _require_native_layout_rows(
+            native_tokens,
+            token_layout=self.token_layout,
+            max_positions=int(self.config.max_position_embeddings),
+        )
         return self._diffusion_loss_from_native(native.to(self._device()), rng=rng, condition_indices=condition_indices)
 
     def _diffusion_loss_from_native(self, native, *, rng, condition_indices=None):
