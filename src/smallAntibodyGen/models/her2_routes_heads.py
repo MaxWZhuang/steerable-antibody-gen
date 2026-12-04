@@ -33,6 +33,17 @@ MIN_OBSERVATION_SCALE = 1e-3
 LOG_MIN_OBSERVATION_SCALE = math.log(MIN_OBSERVATION_SCALE)
 
 
+def _floor(values, minimum):
+    """``max(values, minimum)`` whose gradient passes AT the floor on every torch version.
+
+    ``clamp_min`` changed between releases: torch 2.7 passes the gradient when the input equals the
+    bound, torch 2.15 drops it, so a scale sitting exactly on ``MIN_OBSERVATION_SCALE`` had a scale
+    gradient on one version and none on the other. Only a value strictly below the floor is replaced;
+    a NaN is not, so it propagates as it does through ``clamp_min``.
+    """
+    return torch.where(values < minimum, minimum, values)
+
+
 def differentiable_zero(reference):
     """A zero that still carries a gradient path back to ``reference``.
 
@@ -147,8 +158,9 @@ def _log_tail_integral(c, w):
             upper_edge = edges[index + 1] if index + 1 < len(edges) else None
             # Where the row ends exactly on an edge, the panel that ENDS there takes the derivative of
             # ``top`` and the next panel, which has not started, has span and derivative zero. ``clamp``
-            # and ``clamp_min`` both pass the gradient at equality, so a row at ``c * w = 4`` (or 16)
-            # counted its boundary integrand twice; selecting with ``where`` makes the ownership explicit.
+            # and ``clamp_min`` pass the gradient at equality on torch 2.7 (not on 2.15), so a row at
+            # ``c * w = 4`` (or 16) counted its boundary integrand twice on one version and not the other;
+            # selecting with ``where`` makes the ownership explicit and the same on both.
             panel_top = top if upper_edge is None else torch.where(
                 top <= upper_edge, top, torch.full_like(top, upper_edge))
             span = torch.where(panel_top > lower_edge, panel_top - lower_edge, torch.zeros_like(panel_top))
@@ -233,7 +245,7 @@ def interval_log_probability(mu, scale, lower, upper, *, finite_lower, finite_up
                 "A Gaussian needs finite means and positive finite scales")
         require(torch.isfinite(lower[finite_lower]).all() and torch.isfinite(upper[finite_upper]).all(),
                 "A bound marked finite must have a finite value")
-        scale = scale.clamp_min(MIN_OBSERVATION_SCALE)
+        scale = _floor(scale, MIN_OBSERVATION_SCALE)
         both = finite_lower & finite_upper
         require((lower[both] <= upper[both]).all(), "Inverted observation interval")
         out = mu * 0.0 + scale * 0.0                      # fully open rows: log 1, still connected
@@ -430,7 +442,7 @@ class ObservationHeads(torch.nn.Module):
 
     def assay_scale(self, assay_indices):
         """The learned noise scale per assay, floored in log space before exponentiation."""
-        return torch.exp(self.log_scale.index_select(0, assay_indices).clamp_min(LOG_MIN_OBSERVATION_SCALE))
+        return torch.exp(_floor(self.log_scale.index_select(0, assay_indices), LOG_MIN_OBSERVATION_SCALE))
 
     # -- likelihoods -------------------------------------------------------
     def ordinal_log_probabilities(self, latent):
@@ -556,7 +568,7 @@ class ObservationHeads(torch.nn.Module):
             precision = torch.float32
         # Floor in log space BEFORE exponentiating: below log(1e-3) - 87 the float32 exp is exactly
         # zero, and a scale of zero is not a small noise level but an invalid Gaussian.
-        log_scale = self.log_scale.index_select(0, active_ids).clamp_min(LOG_MIN_OBSERVATION_SCALE)
+        log_scale = _floor(self.log_scale.index_select(0, active_ids), LOG_MIN_OBSERVATION_SCALE)
         scale = log_scale.to(torch.promote_types(log_scale.dtype, precision)).exp()
         if reported is not None:
             extra = torch.as_tensor(reported, dtype=scale.dtype, device=scale.device)
