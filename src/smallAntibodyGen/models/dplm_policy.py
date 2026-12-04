@@ -972,7 +972,11 @@ class NativeDPLM:
                 index = None
             default_gens = getattr(backend, "default_generators", None)
 
-            def _schema_accepts(fn, n_args):
+            _INT_SCHEMA_TYPES = frozenset({"int", "Optional[int]", "int?", "Scalar", "Optional[Scalar]", "Any"})
+            _TENSOR_SCHEMA_TYPES = frozenset({"Tensor", "Optional[Tensor]", "Tensor?", "Any"})
+            _STATE_LIST_SCHEMA_TYPES = frozenset({"List[Tensor]", "Optional[List[Tensor]]", "Any"})
+
+            def _schema_accepts(fn, n_args, *, arg_types=None):
                 schemas = []
                 if hasattr(fn, "_opoverload") and hasattr(fn._opoverload, "_schema") and hasattr(fn._opoverload._schema, "arguments"):
                     schemas.append(fn._opoverload._schema)
@@ -981,22 +985,36 @@ class NativeDPLM:
                 elif hasattr(fn, "_schemas") and isinstance(fn._schemas, dict):
                     schemas.extend(s for s in fn._schemas.values() if hasattr(s, "arguments"))
                 for schema in schemas:
+                    if any(
+                        getattr(a, "kwarg_only", False)
+                        and not (a.has_default_value() if hasattr(a, "has_default_value") else (getattr(a, "default_value", None) is not None))
+                        for a in schema.arguments
+                    ):
+                        continue
                     pos = [a for a in schema.arguments if not getattr(a, "kwarg_only", False)]
                     min_pos = sum(
                         1 for a in pos
                         if not (a.has_default_value() if hasattr(a, "has_default_value") else (getattr(a, "default_value", None) is not None))
                     )
-                    if min_pos <= n_args <= len(pos):
-                        return True
+                    if not (min_pos <= n_args <= len(pos)):
+                        continue
+                    if arg_types is not None and any(str(a.type) not in allowed for a, allowed in zip(pos[:n_args], arg_types)):
+                        continue
+                    return True
                 return False
 
-            def _accepts_args(fn, n_args):
+            def _accepts_args(fn, n_args, *, arg_types=None):
                 try:
                     sig = inspect.signature(fn)
                 except (TypeError, ValueError):
-                    return _schema_accepts(fn, n_args)
-                if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()):
-                    return _schema_accepts(fn, n_args)
+                    return _schema_accepts(fn, n_args, arg_types=arg_types)
+                explicit_pos = [
+                    p for p in sig.parameters.values()
+                    if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                ]
+                has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+                if len(explicit_pos) < n_args or (n_args == 0 and has_var_pos and not explicit_pos):
+                    return _schema_accepts(fn, n_args, arg_types=arg_types)
                 try:
                     sig.bind(*([None] * n_args))
                     return True
@@ -1006,20 +1024,20 @@ class NativeDPLM:
             has_single = (
                 all(hasattr(backend, attr) for attr in ("get_rng_state", "set_rng_state", "manual_seed"))
                 and _accepts_args(backend.get_rng_state, 0)
-                and _accepts_args(backend.set_rng_state, 1)
-                and _accepts_args(backend.manual_seed, 1)
+                and _accepts_args(backend.set_rng_state, 1, arg_types=(_TENSOR_SCHEMA_TYPES,))
+                and _accepts_args(backend.manual_seed, 1, arg_types=(_INT_SCHEMA_TYPES,))
             )
             has_documented_all = (
                 all(hasattr(backend, attr) for attr in ("get_rng_state", "set_rng_state", "manual_seed_all", "device_count"))
-                and _accepts_args(backend.get_rng_state, 1)
-                and _accepts_args(backend.set_rng_state, 2)
-                and _accepts_args(backend.manual_seed_all, 1)
+                and _accepts_args(backend.get_rng_state, 1, arg_types=(_INT_SCHEMA_TYPES,))
+                and _accepts_args(backend.set_rng_state, 2, arg_types=(_TENSOR_SCHEMA_TYPES, _INT_SCHEMA_TYPES))
+                and _accepts_args(backend.manual_seed_all, 1, arg_types=(_INT_SCHEMA_TYPES,))
             )
             has_all_bulk = (
                 all(hasattr(backend, attr) for attr in ("get_rng_state_all", "set_rng_state_all", "manual_seed_all"))
                 and _accepts_args(backend.get_rng_state_all, 0)
-                and _accepts_args(backend.set_rng_state_all, 1)
-                and _accepts_args(backend.manual_seed_all, 1)
+                and _accepts_args(backend.set_rng_state_all, 1, arg_types=(_STATE_LIST_SCHEMA_TYPES,))
+                and _accepts_args(backend.manual_seed_all, 1, arg_types=(_INT_SCHEMA_TYPES,))
             )
             if default_gens is not None and index is not None and 0 <= index < len(default_gens):
                 dev_gen = default_gens[index]
