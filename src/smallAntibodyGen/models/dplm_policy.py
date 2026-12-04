@@ -972,25 +972,39 @@ class NativeDPLM:
                 index = None
             default_gens = getattr(backend, "default_generators", None)
 
-            _INT_SCHEMA_TYPES = frozenset({
-                "int", "Optional[int]", "int?",
-                "SymInt", "Optional[SymInt]",
-                "number", "Optional[number]",
-                "Scalar", "Optional[Scalar]",
-                "Any",
-            })
-            _TENSOR_SCHEMA_TYPES = frozenset({"Tensor", "Optional[Tensor]", "Tensor?", "Any"})
-            _STATE_LIST_SCHEMA_TYPES = frozenset({"List[Tensor]", "Optional[List[Tensor]]", "Any"})
+            def _schema_type_accepts(t, expected):
+                kind = t.kind() if hasattr(t, "kind") else str(t)
+                if kind == "OptionalType":
+                    inner = t.containedTypes()
+                    return bool(inner) and _schema_type_accepts(inner[0], expected)
+                if kind == "UnionType":
+                    return any(_schema_type_accepts(c, expected) for c in t.containedTypes())
+                if kind == "AnyType":
+                    return True
+                if expected == "int":
+                    return kind in ("IntType", "NumberType", "SymIntType")
+                if expected == "tensor":
+                    return kind == "TensorType"
+                if expected == "state_list":
+                    if kind != "ListType":
+                        return False
+                    inner = t.containedTypes()
+                    return bool(inner) and _schema_type_accepts(inner[0], "tensor")
+                return False
 
-            def _schema_accepts(fn, n_args, *, arg_types=None):
-                schemas = []
+            def _resolve_schema_callable(fn, n_args, *, arg_kinds=None):
+                candidates = []
                 if hasattr(fn, "_opoverload") and hasattr(fn._opoverload, "_schema") and hasattr(fn._opoverload._schema, "arguments"):
-                    schemas.append(fn._opoverload._schema)
+                    candidates.append((fn._opoverload, fn._opoverload._schema))
                 elif hasattr(fn, "_schema") and hasattr(fn._schema, "arguments"):
-                    schemas.append(fn._schema)
+                    candidates.append((fn, fn._schema))
                 elif hasattr(fn, "_schemas") and isinstance(fn._schemas, dict):
-                    schemas.extend(s for s in fn._schemas.values() if hasattr(s, "arguments"))
-                for schema in schemas:
+                    for ov_name, schema in fn._schemas.items():
+                        if hasattr(schema, "arguments"):
+                            ov = getattr(fn, ov_name or "default", None)
+                            if ov is not None:
+                                candidates.append((ov, schema))
+                for callable_obj, schema in candidates:
                     if any(
                         getattr(a, "kwarg_only", False)
                         and not (a.has_default_value() if hasattr(a, "has_default_value") else (getattr(a, "default_value", None) is not None))
@@ -1004,49 +1018,46 @@ class NativeDPLM:
                     )
                     if not (min_pos <= n_args <= len(pos)):
                         continue
-                    if arg_types is not None and any(
-                        str(getattr(a, "real_type", a.type)) not in allowed for a, allowed in zip(pos[:n_args], arg_types)
+                    if arg_kinds is not None and any(
+                        not _schema_type_accepts(getattr(a, "real_type", a.type), expected)
+                        for a, expected in zip(pos[:n_args], arg_kinds)
                     ):
                         continue
-                    return True
-                return False
+                    return callable_obj
+                return None
 
-            def _accepts_args(fn, n_args, *, arg_types=None):
+            def _resolve_callable(obj, attr, n_args, *, arg_kinds=None):
+                fn = getattr(obj, attr, None)
+                if fn is None:
+                    return None
                 try:
                     sig = inspect.signature(fn)
                 except (TypeError, ValueError):
-                    return _schema_accepts(fn, n_args, arg_types=arg_types)
+                    return _resolve_schema_callable(fn, n_args, arg_kinds=arg_kinds)
                 explicit_pos = [
                     p for p in sig.parameters.values()
                     if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
                 ]
                 has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
                 if len(explicit_pos) < n_args or (n_args == 0 and has_var_pos and not explicit_pos):
-                    return _schema_accepts(fn, n_args, arg_types=arg_types)
+                    return _resolve_schema_callable(fn, n_args, arg_kinds=arg_kinds)
                 try:
                     sig.bind(*([None] * n_args))
-                    return True
+                    return fn
                 except TypeError:
-                    return False
+                    return None
 
-            has_single = (
-                all(hasattr(backend, attr) for attr in ("get_rng_state", "set_rng_state", "manual_seed"))
-                and _accepts_args(backend.get_rng_state, 0)
-                and _accepts_args(backend.set_rng_state, 1, arg_types=(_TENSOR_SCHEMA_TYPES,))
-                and _accepts_args(backend.manual_seed, 1, arg_types=(_INT_SCHEMA_TYPES,))
-            )
-            has_documented_all = (
-                all(hasattr(backend, attr) for attr in ("get_rng_state", "set_rng_state", "manual_seed_all", "device_count"))
-                and _accepts_args(backend.get_rng_state, 1, arg_types=(_INT_SCHEMA_TYPES,))
-                and _accepts_args(backend.set_rng_state, 2, arg_types=(_TENSOR_SCHEMA_TYPES, _INT_SCHEMA_TYPES))
-                and _accepts_args(backend.manual_seed_all, 1, arg_types=(_INT_SCHEMA_TYPES,))
-            )
-            has_all_bulk = (
-                all(hasattr(backend, attr) for attr in ("get_rng_state_all", "set_rng_state_all", "manual_seed_all"))
-                and _accepts_args(backend.get_rng_state_all, 0)
-                and _accepts_args(backend.set_rng_state_all, 1, arg_types=(_STATE_LIST_SCHEMA_TYPES,))
-                and _accepts_args(backend.manual_seed_all, 1, arg_types=(_INT_SCHEMA_TYPES,))
-            )
+            bulk_get = _resolve_callable(backend, "get_rng_state_all", 0)
+            bulk_set = _resolve_callable(backend, "set_rng_state_all", 1, arg_kinds=("state_list",))
+            bulk_seed = _resolve_callable(backend, "manual_seed_all", 1, arg_kinds=("int",))
+            doc_get = _resolve_callable(backend, "get_rng_state", 1, arg_kinds=("int",))
+            doc_set = _resolve_callable(backend, "set_rng_state", 2, arg_kinds=("tensor", "int"))
+            doc_seed = bulk_seed
+            doc_count = _resolve_callable(backend, "device_count", 0)
+            single_get = _resolve_callable(backend, "get_rng_state", 0)
+            single_set = _resolve_callable(backend, "set_rng_state", 1, arg_kinds=("tensor",))
+            single_seed = _resolve_callable(backend, "manual_seed", 1, arg_kinds=("int",))
+
             if default_gens is not None and index is not None and 0 <= index < len(default_gens):
                 dev_gen = default_gens[index]
                 cpu_state = torch.random.get_rng_state()
@@ -1058,18 +1069,18 @@ class NativeDPLM:
                 finally:
                     torch.random.set_rng_state(cpu_state)
                     dev_gen.set_state(dev_state)
-            elif has_all_bulk:
+            elif bulk_get is not None and bulk_set is not None and bulk_seed is not None:
                 cpu_state = torch.random.get_rng_state()
-                all_states = backend.get_rng_state_all()
+                all_states = bulk_get()
                 try:
                     torch.default_generator.manual_seed(seed_int)
-                    backend.manual_seed_all(seed_int)
+                    bulk_seed(seed_int)
                     model = _build()
                 finally:
                     torch.random.set_rng_state(cpu_state)
-                    backend.set_rng_state_all(all_states)
-            elif has_documented_all:
-                count = int(backend.device_count())
+                    bulk_set(all_states)
+            elif doc_get is not None and doc_set is not None and doc_seed is not None and doc_count is not None:
+                count = int(doc_count())
                 if count <= 0 or (index is not None and not (0 <= index < count)):
                     raise RuntimeError(
                         f"NativeDPLM.random_init: allocated device index {index} incompatible with "
@@ -1077,16 +1088,16 @@ class NativeDPLM:
                     )
                 all_devices = list(range(count))
                 cpu_state = torch.random.get_rng_state()
-                dev_states = [backend.get_rng_state(dev) for dev in all_devices]
+                dev_states = [doc_get(dev) for dev in all_devices]
                 try:
                     torch.default_generator.manual_seed(seed_int)
-                    backend.manual_seed_all(seed_int)
+                    doc_seed(seed_int)
                     model = _build()
                 finally:
                     torch.random.set_rng_state(cpu_state)
                     for dev, state in zip(all_devices, dev_states):
-                        backend.set_rng_state(state, dev)
-            elif has_single and hasattr(backend, "device") and index is not None:
+                        doc_set(state, dev)
+            elif single_get is not None and single_set is not None and single_seed is not None and hasattr(backend, "device") and index is not None:
                 if target_device.index is not None:
                     dev_arg = target_device
                 elif isinstance(target_device, torch.device):
@@ -1095,24 +1106,24 @@ class NativeDPLM:
                     dev_arg = type(target_device)(target_device.type, index)
                 with backend.device(dev_arg):
                     cpu_state = torch.random.get_rng_state()
-                    dev_state = backend.get_rng_state()
+                    dev_state = single_get()
                     try:
                         torch.default_generator.manual_seed(seed_int)
-                        backend.manual_seed(seed_int)
+                        single_seed(seed_int)
                         model = _build()
                     finally:
                         torch.random.set_rng_state(cpu_state)
-                        backend.set_rng_state(dev_state)
-            elif has_single and hasattr(backend, "device_count") and int(backend.device_count()) == 1 and index in (None, 0):
+                        single_set(dev_state)
+            elif single_get is not None and single_set is not None and single_seed is not None and doc_count is not None and int(doc_count()) == 1 and index in (None, 0):
                 cpu_state = torch.random.get_rng_state()
-                dev_state = backend.get_rng_state()
+                dev_state = single_get()
                 try:
                     torch.default_generator.manual_seed(seed_int)
-                    backend.manual_seed(seed_int)
+                    single_seed(seed_int)
                     model = _build()
                 finally:
                     torch.random.set_rng_state(cpu_state)
-                    backend.set_rng_state(dev_state)
+                    single_set(dev_state)
             else:
                 raise RuntimeError(
                     f"NativeDPLM.random_init cannot reproducibly seed and restore accelerator backend {target_device.type!r}"

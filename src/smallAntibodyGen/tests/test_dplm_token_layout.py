@@ -1431,35 +1431,61 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
         assert torch.equal(op_gen0.get_state(), before_o0) and torch.equal(op_gen1.get_state(), before_o1)
         assert torch.equal(torch.random.get_rng_state(), before_cpu)
 
-    # Case 2e-positive: Working Scalar ('number') and Optional[Scalar] ('Optional[number]') torch.library setters succeed and restore both generators.
-    sc_gens = [torch.Generator().manual_seed(101), torch.Generator().manual_seed(251)]
-    before_sc = [g.get_state() for g in sc_gens]
+    # Case 2e-positive: Working Scalar, Optional[Scalar], Union(int, str), Union(int, Device), and overloaded
+    # (default ScalarType + named int) torch.library setters all succeed, invoke the exact validated overload,
+    # restore both generators byte-for-byte, and stay safe across repeated pytest invocations in one interpreter.
+    _active_sc_gens = globals().setdefault("_O2_TEST_SC_GENS", [None])
+    _active_libs = globals().setdefault("_O2_TEST_LIBS", [])
     if not hasattr(torch.ops._dplm_test_o2_rng, "set_rng_state_scalar_dev"):
         @torch.library.custom_op("_dplm_test_o2_rng::set_rng_state_scalar_dev", mutates_args=(), schema="(Tensor state, Scalar device) -> ()")
         def _test_set_rng_state_scalar_dev(state, device):
-            sc_gens[int(device)].set_state(state)
+            _active_sc_gens[0][int(device)].set_state(state)
     if not hasattr(torch.ops._dplm_test_o2_rng, "set_rng_state_opt_scalar_dev"):
         @torch.library.custom_op("_dplm_test_o2_rng::set_rng_state_opt_scalar_dev", mutates_args=(), schema="(Tensor state, Scalar? device=None) -> ()")
         def _test_set_rng_state_opt_scalar_dev(state, device=None):
-            sc_gens[0 if device is None else int(device)].set_state(state)
-    for idx, ok_setter in enumerate((
-        torch.ops._dplm_test_o2_rng.set_rng_state_scalar_dev,
-        torch.ops._dplm_test_o2_rng.set_rng_state_opt_scalar_dev,
-    )):
-        sc_events = []
-        fake_sc_backend = types.SimpleNamespace(
-            device_count=lambda: 2,
-            get_rng_state=lambda dev: sc_gens[dev].get_state(),
-            set_rng_state=ok_setter,
-            manual_seed_all=lambda s: (sc_events.append(s), sc_gens[0].manual_seed(s), sc_gens[1].manual_seed(s)),
-        )
-        name = f"_fake_sc_ok_{idx}"
-        monkeypatch.setattr(torch, name, fake_sc_backend, raising=False)
-        monkeypatch.setattr(torch, "empty", lambda *a, _n=name, **kw: _FakeProbe(_n, 1) if a == (0,) and not kw else real_empty(*a, **kw))
-        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-        assert sc_events == [17]
-        assert torch.equal(sc_gens[0].get_state(), before_sc[0]) and torch.equal(sc_gens[1].get_state(), before_sc[1])
-        assert torch.equal(torch.random.get_rng_state(), before_cpu)
+            _active_sc_gens[0][0 if device is None else int(device)].set_state(state)
+    if not hasattr(torch.ops._dplm_test_o2_rng, "set_rng_state_union_str"):
+        lib = torch.library.Library("_dplm_test_o2_rng", "FRAGMENT")
+        lib.define("set_rng_state_union_str(Tensor state, Union(int, str) device) -> ()")
+        lib.define("set_rng_state_union_dev(Tensor state, Union(int, Device) device) -> ()")
+        lib.define("set_rng_state_overloaded(Tensor state, ScalarType device) -> ()")
+        lib.define("set_rng_state_overloaded.int_dev(Tensor state, int device) -> ()")
+        def _restore_active(state, device):
+            _active_sc_gens[0][int(device)].set_state(state)
+
+        lib.impl("set_rng_state_union_str", _restore_active, "CompositeExplicitAutograd")
+        lib.impl("set_rng_state_union_dev", _restore_active, "CompositeExplicitAutograd")
+        lib.impl("set_rng_state_overloaded", lambda state, device: None, "CompositeExplicitAutograd")     # wrong ScalarType default: no-op!
+        lib.impl("set_rng_state_overloaded.int_dev", _restore_active, "CompositeExplicitAutograd")
+        _active_libs.append(lib)
+
+    sc_gens = [torch.Generator().manual_seed(101), torch.Generator().manual_seed(251)]
+    before_sc = [g.get_state() for g in sc_gens]
+    _active_sc_gens[0] = sc_gens
+    try:
+        for idx, ok_setter in enumerate((
+            torch.ops._dplm_test_o2_rng.set_rng_state_scalar_dev,
+            torch.ops._dplm_test_o2_rng.set_rng_state_opt_scalar_dev,
+            torch.ops._dplm_test_o2_rng.set_rng_state_union_str,
+            torch.ops._dplm_test_o2_rng.set_rng_state_union_dev,
+            torch.ops._dplm_test_o2_rng.set_rng_state_overloaded,
+        )):
+            sc_events = []
+            fake_sc_backend = types.SimpleNamespace(
+                device_count=lambda: 2,
+                get_rng_state=lambda dev: sc_gens[dev].get_state(),
+                set_rng_state=ok_setter,
+                manual_seed_all=lambda s: (sc_events.append(s), sc_gens[0].manual_seed(s), sc_gens[1].manual_seed(s)),
+            )
+            name = f"_fake_sc_ok_{idx}"
+            monkeypatch.setattr(torch, name, fake_sc_backend, raising=False)
+            monkeypatch.setattr(torch, "empty", lambda *a, _n=name, **kw: _FakeProbe(_n, 1) if a == (0,) and not kw else real_empty(*a, **kw))
+            dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+            assert sc_events == [17]
+            assert torch.equal(sc_gens[0].get_state(), before_sc[0]) and torch.equal(sc_gens[1].get_state(), before_sc[1])
+            assert torch.equal(torch.random.get_rng_state(), before_cpu)
+    finally:
+        _active_sc_gens[0] = None
 
     # Case 2f: A valid Python setter with explicit (state, device, *args) MUST succeed and restore both generators byte-for-byte.
     var_gen0 = torch.Generator().manual_seed(101)
