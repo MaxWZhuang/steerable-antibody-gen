@@ -1369,6 +1369,24 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
         dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
     assert mixed_seeds == [101, 251] and torch.equal(torch.random.get_rng_state(), before_cpu)
 
+    # Case 2d: Built-in C setter with no inspectable signature (Generator.set_state) MUST NOT be assumed to accept 2 args
+    # and MUST fail closed before calling manual_seed_all or mutating any RNG state.
+    builtin_gen0 = torch.Generator().manual_seed(101)
+    builtin_gen1 = torch.Generator().manual_seed(251)
+    before_b0, before_b1 = builtin_gen0.get_state(), builtin_gen1.get_state()
+    fake_builtin_setter = types.SimpleNamespace(
+        device_count=lambda: 2,
+        get_rng_state=lambda dev: (builtin_gen0, builtin_gen1)[dev].get_state(),
+        set_rng_state=builtin_gen0.set_state,                                                  # C builtin: inspect.signature raises ValueError
+        manual_seed_all=lambda s: (builtin_gen0.manual_seed(s), builtin_gen1.manual_seed(s)),
+    )
+    monkeypatch.setattr(torch, "_fake_builtin_setter", fake_builtin_setter, raising=False)
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_builtin_setter", 1) if a == (0,) and not kw else real_empty(*a, **kw))
+    with pytest.raises(RuntimeError, match="cannot reproducibly seed and restore"):
+        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+    assert torch.equal(builtin_gen0.get_state(), before_b0) and torch.equal(builtin_gen1.get_state(), before_b1)
+    assert torch.equal(torch.random.get_rng_state(), before_cpu)
+
     # Case 3: backend with manual_seed/get/set but NO device_count and NO backend.device MUST fail closed (never assume 1 device!)
     ambig_seeds = [101, 251]
     fake_ambig = types.SimpleNamespace(

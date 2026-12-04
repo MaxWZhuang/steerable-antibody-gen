@@ -976,7 +976,7 @@ class NativeDPLM:
                 try:
                     sig = inspect.signature(fn)
                 except (TypeError, ValueError):
-                    return True
+                    return False
                 try:
                     sig.bind(*([None] * n_args))
                     return True
