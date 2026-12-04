@@ -1450,6 +1450,10 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
         lib.define("set_rng_state_union_dev(Tensor state, Union(int, Device) device) -> ()")
         lib.define("set_rng_state_overloaded(Tensor state, ScalarType device) -> ()")
         lib.define("set_rng_state_overloaded.int_dev(Tensor state, int device) -> ()")
+        lib.define("set_rng_state_ov_op(Tensor state, ScalarType device) -> ()")
+        lib.define("set_rng_state_ov_op.op(Tensor state, int device) -> ()")
+        lib.define("set_rng_state_ov_overloads(Tensor state, ScalarType device) -> ()")
+        lib.define("set_rng_state_ov_overloads.overloads(Tensor state, int device) -> ()")
         def _restore_active(state, device):
             _active_sc_gens[0][int(device)].set_state(state)
 
@@ -1457,6 +1461,10 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
         lib.impl("set_rng_state_union_dev", _restore_active, "CompositeExplicitAutograd")
         lib.impl("set_rng_state_overloaded", lambda state, device: None, "CompositeExplicitAutograd")     # wrong ScalarType default: no-op!
         lib.impl("set_rng_state_overloaded.int_dev", _restore_active, "CompositeExplicitAutograd")
+        lib.impl("set_rng_state_ov_op", lambda state, device: None, "CompositeExplicitAutograd")
+        lib.impl("set_rng_state_ov_op.op", _restore_active, "CompositeExplicitAutograd")
+        lib.impl("set_rng_state_ov_overloads", lambda state, device: None, "CompositeExplicitAutograd")
+        lib.impl("set_rng_state_ov_overloads.overloads", _restore_active, "CompositeExplicitAutograd")
         _active_libs.append(lib)
 
     sc_gens = [torch.Generator().manual_seed(101), torch.Generator().manual_seed(251)]
@@ -1469,6 +1477,8 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
             torch.ops._dplm_test_o2_rng.set_rng_state_union_str,
             torch.ops._dplm_test_o2_rng.set_rng_state_union_dev,
             torch.ops._dplm_test_o2_rng.set_rng_state_overloaded,
+            torch.ops._dplm_test_o2_rng.set_rng_state_ov_op,
+            torch.ops._dplm_test_o2_rng.set_rng_state_ov_overloads,
         )):
             sc_events = []
             fake_sc_backend = types.SimpleNamespace(
@@ -1484,6 +1494,34 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
             assert sc_events == [17]
             assert torch.equal(sc_gens[0].get_state(), before_sc[0]) and torch.equal(sc_gens[1].get_state(), before_sc[1])
             assert torch.equal(torch.random.get_rng_state(), before_cpu)
+
+        # Native C builtin device_count (no inspectable signature, e.g. [0].__len__ returning 1) must still work on both single and indexed paths.
+        builtin_count_1 = [0].__len__
+        c_gen = torch.Generator().manual_seed(303)
+        before_c = c_gen.get_state()
+        c_events = []
+        fake_c_count_single = types.SimpleNamespace(
+            device_count=builtin_count_1,
+            get_rng_state=lambda: c_gen.get_state(),
+            set_rng_state=lambda st: c_gen.set_state(st),
+            manual_seed=lambda s: (c_events.append(s), c_gen.manual_seed(s)),
+        )
+        monkeypatch.setattr(torch, "_fake_c_count_single", fake_c_count_single, raising=False)
+        monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_c_count_single", 0) if a == (0,) and not kw else real_empty(*a, **kw))
+        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+        assert c_events == [17] and torch.equal(c_gen.get_state(), before_c) and torch.equal(torch.random.get_rng_state(), before_cpu)
+
+        c_events.clear()
+        fake_c_count_idx = types.SimpleNamespace(
+            device_count=builtin_count_1,
+            get_rng_state=lambda dev: c_gen.get_state(),
+            set_rng_state=lambda st, dev: c_gen.set_state(st),
+            manual_seed_all=lambda s: (c_events.append(s), c_gen.manual_seed(s)),
+        )
+        monkeypatch.setattr(torch, "_fake_c_count_idx", fake_c_count_idx, raising=False)
+        monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_c_count_idx", 0) if a == (0,) and not kw else real_empty(*a, **kw))
+        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+        assert c_events == [17] and torch.equal(c_gen.get_state(), before_c) and torch.equal(torch.random.get_rng_state(), before_cpu)
     finally:
         _active_sc_gens[0] = None
 
