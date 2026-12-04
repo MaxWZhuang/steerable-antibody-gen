@@ -100,7 +100,10 @@ NATIVE_SOURCE_FILES = (
 
 def _invalidate_rotary_caches(model: torch.nn.Module) -> None:
     """Zero every derived rotary cached-length counter (``cached_*seq_len``) so the next forward recomputes rotary
-    frequencies from live tensors instead of trusting a cache built before a weight restore or another forward."""
+    frequencies from live tensors instead of trusting a cache built before a weight restore or another forward.
+
+    Replaces tensor counters with ``torch.zeros_like(value)`` rather than calling in-place ``zero_()`` so counters
+    allocated under ``torch.inference_mode()`` can be cleared safely outside inference mode."""
     with torch.no_grad():
         for module in model.modules():
             for name in sorted(set(module._buffers) | set(vars(module))):
@@ -108,7 +111,11 @@ def _invalidate_rotary_caches(model: torch.nn.Module) -> None:
                     continue
                 value = getattr(module, name, None)
                 if isinstance(value, torch.Tensor):
-                    value.zero_()
+                    zeroed = torch.zeros_like(value)
+                    if name in module._buffers:
+                        module._buffers[name] = zeroed
+                    else:
+                        setattr(module, name, zeroed)
                 elif isinstance(value, (int, float)) and not isinstance(value, bool):
                     setattr(module, name, type(value)(0))
 
@@ -671,13 +678,13 @@ class ConditionedAbLang2(torch.nn.Module):
                     "Loading a checkpoint changed a parameter dtype; precision must survive a restore")
             if tie is not None:
                 _declared_tie(self.native)                   # the tie must have survived the commit as ONE object
+            _invalidate_rotary_caches(self)
         except BaseException:
             with torch.no_grad():
                 for tensor, saved in backups:
                     tensor.copy_(saved)
-            raise
-        finally:
             _invalidate_rotary_caches(self)
+            raise
         return {"format": self.FORMAT, "keys": len(state)}
 
     def frozen_reference(self, *, strict=True):
@@ -887,7 +894,7 @@ class ConditionedAbLang2(torch.nn.Module):
         """
         with torch.no_grad():
             conditioned = self.forward(tokens, condition_indices=condition_indices)
-            was_enabled = self._handle is not None
+            was_enabled = self.conditioning_hook_attached()
             if was_enabled:
                 self.disable_conditioning()
             try:

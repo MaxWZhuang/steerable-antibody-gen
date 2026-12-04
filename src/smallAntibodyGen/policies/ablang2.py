@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Mapping, Sequence
 
 import torch
@@ -51,6 +52,16 @@ def _is_rotary(module: torch.nn.Module) -> bool:
 
 
 _invalidate_rotary_caches = ab._invalidate_rotary_caches
+
+
+_SYNTHETIC_ABLANG_NS = re.compile(r"^_smallantibodygen_ablang2_[0-9a-f]{64}(?=\.|$)")
+
+
+def _logical_type_name(module: torch.nn.Module) -> str:
+    """Path-independent ``module.qualname``: normalizes the private install-path import namespace back to ``ablang2``
+    so the same pinned release produces identical ``effective_config_sha256`` across machines and mount paths."""
+    mod = _SYNTHETIC_ABLANG_NS.sub("ablang2", type(module).__module__)
+    return f"{mod}.{type(module).__qualname__}"
 
 
 def _attr_value(value):
@@ -135,21 +146,22 @@ def _executed_trunk(model: ab.ConditionedAbLang2) -> dict:
         layers.append({"head_dim": None if head_dim is None else int(head_dim),
                        "query_scale": None if scaling is None else float(scaling),
                        "score_divisor": None if head_dim is None else math.sqrt(int(head_dim))})
+    all_modules = [(name, module) for name, module in native.named_modules(remove_duplicate=False) if name]
     modules = {
-        name: {"type": f"{type(module).__module__}.{type(module).__qualname__}", "attrs": _module_attrs(module)}
-        for name, module in native.named_modules() if name
+        name: {"type": _logical_type_name(module), "attrs": _module_attrs(module)}
+        for name, module in all_modules
     }
     return {"pad_ids": pad, "mask_ids": mask, "attention": layers,
-            "layer_norm_eps": {name: float(module.eps) for name, module in native.named_modules()
+            "layer_norm_eps": {name: float(module.eps) for name, module in all_modules
                                if isinstance(module, torch.nn.LayerNorm)},
-            "activations": {name: f"{type(module).__module__}.{type(module).__qualname__}"
-                            for name, module in native.named_modules()
+            "activations": {name: _logical_type_name(module)
+                            for name, module in all_modules
                             if type(module).__module__ == "torch.nn.modules.activation"
                             or name.endswith((".intermediate_layer.1", ".ff.1"))},
             "modules": modules,
             "declared_activation": declared.get("a_fn"),
             "rotary": {name: _module_attrs(module)
-                       for name, module in native.named_modules() if _is_rotary(module)}}
+                       for name, module in all_modules if _is_rotary(module)}}
 
 
 def _checked_lineage(given) -> ModelLineage:

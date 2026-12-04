@@ -1228,3 +1228,59 @@ def test_load_pinned_ablang2_refuses_silent_dtype_rounding_under_float16_default
             ab.load_pinned_ablang2(weights_dir, package_root=tmp_path, expect_parameters=False)
     finally:
         torch.set_default_dtype(prev_dtype)
+
+
+def test_shared_module_instances_across_blocks_are_fingerprinted_per_executed_slot():
+    """Sharing a module instance across two encoder blocks must still distinguish which activation occupies each slot."""
+    pol = policy(None)
+    shared_gelu = pol.model.native.AbRep.encoder_blocks[0].act
+    shared_pool = nn.MaxPool1d(2)
+    pol.model.native.AbRep.encoder_blocks[1].act = shared_pool
+    id_with_pool = pol.identity()
+    pol.model.native.AbRep.encoder_blocks[1].act = shared_gelu   # reused instance: named_modules() alone would drop slot 1
+    id_with_gelu = pol.identity()
+    assert id_with_pool["effective_config_sha256"] != id_with_gelu["effective_config_sha256"]
+    assert "AbRep.encoder_blocks.1.act" in id_with_gelu["effective_config"]["trunk"]["modules"]
+
+
+def test_model_restore_clears_rotary_counter_warmed_under_inference_mode():
+    """A rotary tensor counter populated inside ``torch.inference_mode()`` must be cleared safely on restore outside inference mode."""
+    model, other = make_model(None, seed=0), make_model(None, seed=4)
+    tokens = torch.tensor([SHORT_ROW], dtype=torch.long)
+    with torch.inference_mode():
+        model.eval()
+        _ = model.forward(tokens)
+    assert model.native.AbRep.encoder_blocks[0].multihead_attention.rotary.cached_freqs_seq_len.is_inference()
+    state, meta = other.checkpoint_state()
+    model.load_checkpoint_state(state, meta, for_inference=True)
+    counter = model.native.AbRep.encoder_blocks[0].multihead_attention.rotary.cached_freqs_seq_len
+    assert int(counter) == 0 and not counter.is_inference()
+    assert AbLang2Policy(model).state_sha256() == AbLang2Policy(other).state_sha256()
+
+
+def test_native_parity_does_not_reattach_an_externally_removed_conditioning_hook():
+    """Calling ``native_parity`` after ``model.enable_conditioning().remove()`` must keep ``conditioning_hook_attached()`` False."""
+    model = make_model(SPEC)
+    model.enable_conditioning().remove()
+    assert model.conditioning_hook_attached() is False
+    report = model.native_parity(torch.tensor([SHORT_ROW], dtype=torch.long))
+    assert report["bit_identical"] is True
+    assert model.conditioning_hook_attached() is False
+
+
+def test_effective_config_digest_is_independent_of_install_path(tmp_path, private_modules):
+    """Loading identical native release code from two distinct paths must produce the exact same ``effective_config_sha256``."""
+    pkg_a, weights_a = fake_release(tmp_path / "mount_a", disagree=False)
+    pkg_b, weights_b = fake_release(tmp_path / "mount_b", disagree=False)
+    # Match weights_a bytes onto weights_b so both loads have identical weights & source bytes at different paths
+    (weights_b / "model.pt").write_bytes((weights_a / "model.pt").read_bytes())
+    (weights_b / "hparams.json").write_bytes((weights_a / "hparams.json").read_bytes())
+    nat_a = ab.load_pinned_ablang2(weights_a, package_root=pkg_a, expect_parameters=False)
+    nat_b = ab.load_pinned_ablang2(weights_b, package_root=pkg_b, expect_parameters=False)
+    assert type(nat_a.model).__module__ != type(nat_b.model).__module__   # distinct path-hashed synthetic namespaces
+    nat_a.model.AbRep.encoder_blocks = nn.ModuleList([nn.Identity()])
+    nat_b.model.AbRep.encoder_blocks = nn.ModuleList([nn.Identity()])
+    pol_a = AbLang2Policy(ab.ConditionedAbLang2(nat_a, None))
+    pol_b = AbLang2Policy(ab.ConditionedAbLang2(nat_b, None))
+    assert pol_a.identity()["effective_config_sha256"] == pol_b.identity()["effective_config_sha256"]
+    assert "_smallantibodygen_ablang2_" not in json.dumps(pol_a.effective_config())
