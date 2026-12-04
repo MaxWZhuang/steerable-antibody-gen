@@ -1244,7 +1244,7 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
     @contextlib.contextmanager
     def switch_dev(target):
         prev = current[0]
-        current[0] = target.index
+        current[0] = target if isinstance(target, int) else target.index
         try:
             yield
         finally:
@@ -1263,17 +1263,47 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
     assert events == [(1, 17)]
     assert dev_seeds == [100, 151] and current[0] == 0 and torch.equal(torch.random.get_rng_state(), before_cpu)
 
-    # Case 2: PyTorch's documented custom-backend contract (backend_registration.py: manual_seed_all + device_count + indexed get/set_rng_state)
+    # Case 1b: indexless allocation (target_device.index is None) with default_generators and current_device() == 1
+    gen0 = torch.Generator().manual_seed(100)
+    gen1 = torch.Generator().manual_seed(151)
+    before_g0, before_g1 = gen0.get_state(), gen1.get_state()
+    gen_events = []
+
+    class _TrackedGen:
+        def __init__(self, idx, g):
+            self._idx, self._g = idx, g
+        def get_state(self):
+            return self._g.get_state()
+        def set_state(self, st):
+            self._g.set_state(st)
+        def manual_seed(self, s):
+            gen_events.append((self._idx, s))
+            self._g.manual_seed(s)
+
+    fake_indexless = types.SimpleNamespace(
+        current_device=lambda: 1,
+        default_generators=(_TrackedGen(0, gen0), _TrackedGen(1, gen1)),
+    )
+    monkeypatch.setattr(torch, "_fake_indexless", fake_indexless, raising=False)
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_indexless", None) if a == (0,) and not kw else real_empty(*a, **kw))
+    dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+    assert gen_events == [(1, 17)]
+    assert torch.equal(gen0.get_state(), before_g0) and torch.equal(gen1.get_state(), before_g1)
+
+    # Case 2: PyTorch's documented custom-backend contract (manual_seed_all + device_count + indexed get/set_rng_state),
+    # EVEN when the backend ALSO exposes backend.device and a 2-arg manual_seed(seed, device) helper AND index is None!
     doc_seeds = [101, 251]
     doc_events = []
     fake_doc_backend = types.SimpleNamespace(
+        device=switch_dev,
+        manual_seed=lambda s, dev: (_ for _ in ()).throw(AssertionError("2-arg manual_seed must not preempt documented manual_seed_all")),
         device_count=lambda: 2,
         get_rng_state=lambda dev: doc_seeds[dev],
         set_rng_state=lambda st, dev: doc_seeds.__setitem__(dev, st),
         manual_seed_all=lambda s: (doc_events.append(s), doc_seeds.__setitem__(0, s), doc_seeds.__setitem__(1, s)),
     )
     monkeypatch.setattr(torch, "_fake_doc_dev", fake_doc_backend, raising=False)
-    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_doc_dev", 1) if a == (0,) and not kw else real_empty(*a, **kw))
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_doc_dev", None) if a == (0,) and not kw else real_empty(*a, **kw))
     dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
     assert doc_events == [17] and doc_seeds == [101, 251] and torch.equal(torch.random.get_rng_state(), before_cpu)
 
