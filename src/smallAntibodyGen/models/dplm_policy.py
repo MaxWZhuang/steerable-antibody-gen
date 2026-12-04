@@ -1828,9 +1828,11 @@ def _sparse_as_int_lists(tensor, shape, *, layout):
     def _require_compressed_index_buffers(comp_t, plain_t, kind_name):
         require(
             comp_t.ndim == 1 and plain_t.ndim == 1
-            and comp_t.dtype in (torch.int32, torch.int64) and plain_t.dtype == comp_t.dtype,
-            f"Native token ids (declared layout {layout!r}): {kind_name} index buffers must be 1-D with matching int32/int64 dtypes, "
-            f"got {comp_t.dtype} {tuple(comp_t.shape)} and {plain_t.dtype} {tuple(plain_t.shape)}",
+            and comp_t.dtype in (torch.int32, torch.int64) and plain_t.dtype == comp_t.dtype
+            and comp_t.stride(0) == 1 and plain_t.stride(0) == 1,
+            f"Native token ids (declared layout {layout!r}): {kind_name} index buffers must be 1-D with matching int32/int64 dtypes "
+            f"and unit stride, got {comp_t.dtype} {tuple(comp_t.shape)} stride={comp_t.stride()} and "
+            f"{plain_t.dtype} {tuple(plain_t.shape)} stride={plain_t.stride()}",
         )
         return comp_t.tolist(), plain_t.tolist()
 

@@ -1110,6 +1110,45 @@ def test_compressed_sparse_valid_and_invalid_csr_never_call_to_dense(layout, mon
     with pytest.raises(ValueError, match=f"{layout}.*coalesced"):
         model.diffusion_loss_native_ids(dup_0sparse, rng=UntouchedRng())
 
+    # Equal adjacent coordinates (distinguishes strict `>` from `>=`) in 2-sparse and hybrid 1-sparse COO:
+    # split values reconstruct the exact valid batch (matching dense when uncoalesced, refused before RNG when coalesced).
+    nz = nonzero_entries(want)
+    dup2_entries = [(nz[0][0], nz[0][1], nz[0][2] // 2), (nz[0][0], nz[0][1], nz[0][2] - nz[0][2] // 2)] + nz[1:]
+    assert_reads_and_trains_like_dense(layout, coo_of("int64", dup2_entries, (batch, width), coalesced=False), want)
+    with pytest.raises(ValueError, match=f"{layout}.*coalesced"):
+        model.diffusion_loss_native_ids(coo_of("int64", dup2_entries, (batch, width), coalesced=True), rng=UntouchedRng())
+    dup1_entries = [(0, [v // 2 for v in want[0]]), (0, [v - v // 2 for v in want[0]]), (1, want[1])]
+    assert_reads_and_trains_like_dense(layout, hybrid_coo_of("int64", dup1_entries, (batch, width), coalesced=False), want)
+    with pytest.raises(ValueError, match=f"{layout}.*coalesced"):
+        model.diffusion_loss_native_ids(hybrid_coo_of("int64", dup1_entries, (batch, width), coalesced=True), rng=UntouchedRng())
+
+    # Non-unit-stride index buffers (stride 2) in CSR, CSC, BSR, and BSC must all be refused before RNG/forward.
+    def _stride2(t):
+        buf = torch.zeros(t.numel() * 2, dtype=t.dtype)
+        buf[::2] = t
+        view = buf[::2]
+        assert view.stride(0) == 2
+        return view
+
+    csr_ok = dense.to_sparse_csr()
+    csc_ok = dense.to_sparse_csc()
+    bsr_ok = dense.to_sparse_bsr((1, 1))
+    bsc_ok = dense.to_sparse_bsc((1, 1))
+    with torch.sparse.check_sparse_tensor_invariants(False):
+        strided_bad = [
+            torch.sparse_csr_tensor(_stride2(csr_ok.crow_indices()), csr_ok.col_indices(), csr_ok.values(), size=(batch, width)),
+            torch.sparse_csr_tensor(csr_ok.crow_indices(), _stride2(csr_ok.col_indices()), csr_ok.values(), size=(batch, width)),
+            torch.sparse_csc_tensor(_stride2(csc_ok.ccol_indices()), csc_ok.row_indices(), csc_ok.values(), size=(batch, width)),
+            torch.sparse_csc_tensor(csc_ok.ccol_indices(), _stride2(csc_ok.row_indices()), csc_ok.values(), size=(batch, width)),
+            torch.sparse_bsr_tensor(_stride2(bsr_ok.crow_indices()), bsr_ok.col_indices(), bsr_ok.values(), size=(batch, width)),
+            torch.sparse_bsr_tensor(bsr_ok.crow_indices(), _stride2(bsr_ok.col_indices()), bsr_ok.values(), size=(batch, width)),
+            torch.sparse_bsc_tensor(_stride2(bsc_ok.ccol_indices()), bsc_ok.row_indices(), bsc_ok.values(), size=(batch, width)),
+            torch.sparse_bsc_tensor(bsc_ok.ccol_indices(), _stride2(bsc_ok.row_indices()), bsc_ok.values(), size=(batch, width)),
+        ]
+    for bad_strided in strided_bad:
+        with pytest.raises(ValueError, match=f"{layout}.*unit stride"):
+            model.diffusion_loss_native_ids(bad_strided, rng=UntouchedRng())
+
 
 @pytest.mark.parametrize("layout", [SINGLE, LEGACY])
 def test_dense_mkldnn_uint8_tensor_trains_like_dense(layout):
