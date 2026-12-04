@@ -1187,7 +1187,7 @@ finally:
 
 
 def test_native_dplm_random_init_scopes_and_restores_mps_generator(monkeypatch):
-    """When the allocation probe reports an MPS device, random_init must save, seed, and restore torch.mps RNG state."""
+    """When the allocation probe reports an MPS device, random_init saves, seeds, and restores both CPU and MPS RNG, even on seeding failure."""
     events = []
     sentinel_state = torch.tensor([11, 22, 33], dtype=torch.uint8)
     real_empty = torch.empty
@@ -1210,6 +1210,78 @@ def test_native_dplm_random_init_scopes_and_restores_mps_generator(monkeypatch):
     assert built.identity["seed"] == 17
     assert torch.equal(torch.random.get_rng_state(), before_cpu)
     assert events == ["mps_get", ("mps_seed", 17), ("mps_set", True)]
+
+    # Exception during accelerator seeding MUST still restore BOTH CPU and MPS states.
+    events.clear()
+    monkeypatch.setattr(torch.mps, "manual_seed", lambda _s: (_ for _ in ()).throw(RuntimeError("mps seed boom")))
+    with pytest.raises(RuntimeError, match="mps seed boom"):
+        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+    assert torch.equal(torch.random.get_rng_state(), before_cpu)
+    assert events == ["mps_get", ("mps_set", True)]
+
+
+def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_supports_seed_all(monkeypatch):
+    """Generic non-CPU/CUDA/MPS backends must target the allocated device index (not device 0) and handle *_all-only backends."""
+    import contextlib
+    import types
+
+    real_empty = torch.empty
+
+    class _FakeDev:
+        def __init__(self, dev_type, index):
+            self.type = dev_type
+            self.index = index
+
+    class _FakeProbe:
+        def __init__(self, dev_type, index):
+            self.device = _FakeDev(dev_type, index)
+
+    # Case 1: two-device backend with backend.device(...) switching to device 1 (current device starts at 0)
+    current = [0]
+    dev_seeds = [100, 151]
+    events = []
+
+    @contextlib.contextmanager
+    def switch_dev(target):
+        prev = current[0]
+        current[0] = target.index
+        try:
+            yield
+        finally:
+            current[0] = prev
+
+    fake_backend = types.SimpleNamespace(
+        device=switch_dev,
+        get_rng_state=lambda: dev_seeds[current[0]],
+        set_rng_state=lambda s: dev_seeds.__setitem__(current[0], s),
+        manual_seed=lambda s: (events.append((current[0], s)), dev_seeds.__setitem__(current[0], s)),
+    )
+    monkeypatch.setattr(torch, "_fake_xpu", fake_backend, raising=False)
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_xpu", 1) if a == (0,) and not kw else real_empty(*a, **kw))
+    before_cpu = torch.random.get_rng_state()
+    dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+    assert events == [(1, 17)]
+    assert dev_seeds == [100, 151] and current[0] == 0 and torch.equal(torch.random.get_rng_state(), before_cpu)
+
+    # Case 2: backend exposing only *_all APIs
+    all_seeds = [10, 20]
+    all_events = []
+    fake_all_backend = types.SimpleNamespace(
+        get_rng_state_all=lambda: list(all_seeds),
+        set_rng_state_all=lambda states: (all_seeds.clear(), all_seeds.extend(states)),
+        manual_seed_all=lambda s: (all_events.append(s), all_seeds.__setitem__(0, s), all_seeds.__setitem__(1, s)),
+    )
+    monkeypatch.setattr(torch, "_fake_all_dev", fake_all_backend, raising=False)
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_all_dev", 1) if a == (0,) and not kw else real_empty(*a, **kw))
+    dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+    assert all_events == [17] and all_seeds == [10, 20] and torch.equal(torch.random.get_rng_state(), before_cpu)
+
+    # Case 3: backend lacking state APIs fails cleanly BEFORE mutating CPU RNG state
+    monkeypatch.setattr(torch, "_fake_bare", types.SimpleNamespace(), raising=False)
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_bare", 0) if a == (0,) and not kw else real_empty(*a, **kw))
+    with pytest.raises(RuntimeError, match="cannot reproducibly seed and restore"):
+        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+    assert torch.equal(torch.random.get_rng_state(), before_cpu)
 
 
 def test_a_nested_tensor_is_refused_as_not_a_materialized_batch(monkeypatch):
