@@ -79,8 +79,12 @@ _REQUIRED_IDS = {PAD_TOKEN: 0, "R": 2, START_TOKEN: 23, END_TOKEN: 24}
 
 #: Weight or adapter files that could be loaded INSTEAD of (or merged with) the verified ``model.safetensors``. Matched on the
 #: lower-cased name; the one permitted name is the exact, case-sensitive ``model.safetensors``.
-_COMPETING_WEIGHT_PATTERNS = ("*.safetensors", "*.safetensors.index.json", "*.bin", "*.bin.index.json", "*.pt", "*.pth",
-                              "tf_model.h5", "flax_model.msgpack", "adapter_config.json", "adapter_model.*")
+_COMPETING_WEIGHT_PATTERNS = (
+    "*.safetensors", "*.safetensors.index.json", "*.bin", "*.bin.index.json", "*.pt", "*.pth",
+    "tf_model*.h5", "tf_model*.h5.index.json",
+    "flax_model*.msgpack", "flax_model*.msgpack.index.json",
+    "adapter_config.json", "adapter_model.*",
+)
 
 CHECKPOINT_FORMAT = "piggen-policy/1"
 PROVENANCE_SCHEMA = "piggen-release/1"
@@ -269,7 +273,7 @@ def _load_release_pins() -> tuple:
         pins[name] = (size, sha)
     if set(pins) != set(RELEASE_FILES):
         raise ValueError(f"the release manifest lacks {sorted(set(RELEASE_FILES) - set(pins))}")
-    return pins, hashlib.sha256(data).hexdigest()
+    return pins, digest(document)
 
 
 def _read_release_file(directory: Path, name: str) -> bytes:
@@ -408,11 +412,23 @@ def _is_derived_cache(name: str) -> bool:
     return last.startswith("cached_") or last.endswith("_cached")
 
 
+def _require_causal(model) -> None:
+    """Refuse bidirectional attention: EXACT_AR scoring requires strictly causal attention in config and every layer."""
+    if not bool(getattr(model.config, "is_causal", True)):
+        raise ValueError("p-IgGen EXACT_AR requires causal attention (config.is_causal=True), found is_causal=False")
+    for index, layer in enumerate(model.gpt_neox.layers):
+        attention = layer.attention
+        if not bool(getattr(attention, "is_causal", True)):
+            raise ValueError(f"layer {index} attention has is_causal=False; p-IgGen EXACT_AR requires strictly causal attention")
+
+
 def _executed_architecture(model) -> dict:
     """What the modules that actually RUN say about themselves, checked against what the config declares. A value the live modules
     contradict is a ``ValueError``: the identity would otherwise describe a configuration the scorer does not read."""
     config, backbone = model.config, model.gpt_neox
+    _require_causal(model)
     declared = {key: value for key, value in config.to_dict().items() if key in _DECLARED_KEYS}
+    declared["is_causal"] = bool(getattr(config, "is_causal", True))
     layers = list(backbone.layers)
     if not layers:
         raise ValueError("the model has no transformer layers")
@@ -438,7 +454,10 @@ def _executed_architecture(model) -> dict:
         parallel = getattr(layer, "use_parallel_residual", None)
         if parallel is not None and bool(parallel) != bool(declared.get("use_parallel_residual")):
             raise ValueError(f"layer {index} runs use_parallel_residual={parallel}, the config declares {declared.get('use_parallel_residual')!r}")
+        scaling = getattr(attention, "scaling", None)
         per_layer.append({"head_size": None if head_size is None else int(head_size),
+                          "scaling": None if scaling is None else float(scaling),
+                          "is_causal": bool(getattr(attention, "is_causal", True)),
                           "rotary_ndims": getattr(attention, "rotary_ndims", None),
                           "qkv_bias": attention.query_key_value.bias is not None, "parallel_residual": parallel})
     return _plain({
@@ -491,6 +510,7 @@ class PIgGenPolicy(AntibodyPolicy):
         #: At most this many sequences go through the model in one forward (``None``: the whole batch). A chunk size changes no score
         #: beyond float32 rounding, so it is not part of the identity.
         self.score_batch_size = _checked_budget("score_batch_size", score_batch_size)
+        _require_causal(model)
         self.model = model
 
     @classmethod
@@ -601,17 +621,26 @@ class PIgGenPolicy(AntibodyPolicy):
     # -- scoring ------------------------------------------------------------------------------------
     def _score_chunk(self, rows: list) -> list:
         ids, mask = self._padded(rows)
-        logits = self.model(input_ids=ids, attention_mask=mask, use_cache=False).logits
+        prev_return_dict = self.model.config.return_dict
+        self.model.config.return_dict = True
+        try:
+            logits = self.model(input_ids=ids, attention_mask=mask, use_cache=False, return_dict=True).logits
+        finally:
+            self.model.config.return_dict = prev_return_dict
         if tuple(logits.shape) != (*ids.shape, len(self.vocab)):
             raise ValueError(f"the model returned logits of shape {tuple(logits.shape)}, expected {(*ids.shape, len(self.vocab))}")
         log_probs = torch.log_softmax(logits[:, :-1, :].to(torch.float32), dim=-1)            # over ALL native tokens
         picked = log_probs.gather(-1, ids[:, 1:].unsqueeze(-1)).squeeze(-1)                    # the next token's own log probability
-        total = torch.where(mask[:, 1:].bool(), picked, torch.zeros_like(picked)).to(torch.float64).sum(dim=-1)
+        masked = torch.where(mask[:, 1:].bool(), picked, torch.zeros_like(picked))
+        # Apple MPS does not support float64; accumulate on CPU there so Mac scoring matches CPU/CUDA precision.
+        accum = masked.cpu() if masked.device.type == "mps" else masked
+        total = accum.to(torch.float64).sum(dim=-1)
         return [float(value) for value in total.tolist()]
 
     def score_sequences(self, seqs: Sequence[AntibodySequence], *, mode: ScoringMode | None = None) -> ScoredSequences:
         # The mode is judged before the batch is even read, so a bad one is refused on an empty batch too.
         self._resolve_scoring_mode(mode, supported=(ScoringMode.EXACT_AR,))
+        _require_causal(self.model)
         rows = [self._prepare(seq) for seq in self._materialised(seqs)]       # every refusal happens here: no forward has run yet
         values: list = []
         if rows:
@@ -631,6 +660,7 @@ class PIgGenPolicy(AntibodyPolicy):
         eval mode, every module's own training flag restored afterwards."""
         if type(per_residue) is not bool:
             raise ValueError(f"per_residue is True or False, got {per_residue!r}")
+        _require_causal(self.model)
         rows = [self._prepare(seq) for seq in self._materialised(seqs)]       # every refusal happens here: no forward has run yet
         model, device, pad = self.model, self._device(), self.vocab[PAD_TOKEN]
         hidden = int(model.config.hidden_size)
@@ -640,7 +670,10 @@ class PIgGenPolicy(AntibodyPolicy):
 
         def forward(tokens, indices):
             tokens = tokens.to(device)
-            return model.gpt_neox(input_ids=tokens, attention_mask=tokens.ne(pad).long(), use_cache=False).last_hidden_state
+            out = model.gpt_neox(
+                input_ids=tokens, attention_mask=tokens.ne(pad).long(), use_cache=False, return_dict=True
+            )
+            return out[0] if isinstance(out, tuple) else out.last_hidden_state
 
         parts = []
         with inference_scope(model):
@@ -713,6 +746,14 @@ class PIgGenPolicy(AntibodyPolicy):
                 raise ValueError(f"checkpoint entry {name} has dtype {got.dtype}, expected {tensor.dtype}")
             if got.is_floating_point() and not bool(torch.isfinite(got).all()):
                 raise ValueError(f"checkpoint entry {name} holds a non-finite value")
+        if self.model.embed_out.weight is self.model.gpt_neox.embed_in.weight:
+            in_w = state["gpt_neox.embed_in.weight"]
+            out_w = state["embed_out.weight"]
+            if not bool(torch.equal(in_w, out_w)):
+                raise ValueError(
+                    "the receiver ties embed_in.weight and embed_out.weight as one storage, so a checkpoint whose "
+                    "incoming embed_in.weight and embed_out.weight tensors disagree cannot be represented faithfully"
+                )
         if state_tensors_digest(state) != meta["state_sha256"]:
             raise ValueError("the checkpoint tensors do not match the payload digest (state_sha256) its metadata records")
 
@@ -723,7 +764,7 @@ class PIgGenPolicy(AntibodyPolicy):
         self._preflight_checkpoint(state, meta)
         snapshot = {name: tensor.detach().clone() for name, tensor in self.model.state_dict().items()}
         try:
-            self.model.load_state_dict(state, strict=True)
+            self.model.load_state_dict(dict(state), strict=True)
         except BaseException:
             self.model.load_state_dict(snapshot, strict=True)                  # the preflight makes this unreachable; keep all-or-nothing
             raise

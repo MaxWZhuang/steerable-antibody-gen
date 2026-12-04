@@ -808,8 +808,9 @@ def test_a_native_state_that_does_not_match_the_architecture_is_refused(fault, r
 
 COMPETING = ["extra.safetensors", "EXTRA.SAFETENSORS", "model-00001-of-00002.SafeTensors", "model.safetensors.index.json",
              "Model.Safetensors.Index.JSON", "pytorch_model.bin", "Pytorch_Model.BIN", "pytorch_model.bin.index.json", "optimizer.PT",
-             "weights.pth", "TF_MODEL.H5", "Flax_Model.msgpack", "adapter_config.json", "ADAPTER_CONFIG.JSON",
-             "adapter_model.safetensors", "Adapter_Model.BIN"]
+             "weights.pth", "TF_MODEL.H5", "tf_model.h5.index.json", "tf_model-00001-of-00002.h5",
+             "Flax_Model.msgpack", "flax_model.msgpack.index.json", "flax_model-00001-of-00002.msgpack",
+             "adapter_config.json", "ADAPTER_CONFIG.JSON", "adapter_model.safetensors", "Adapter_Model.BIN"]
 
 
 @pytest.mark.parametrize("verify", [False, True], ids=["unverified", "verified"])
@@ -961,3 +962,148 @@ def test_the_real_policy_runs_the_request_blind_null_control_end_to_end(tmp_path
     assert audit["mode"] == "request_blind_null_control" and audit["condition"] is None and audit["policy_conditioned"] is False
     assert audit["scoring_mode"] == "exact_ar" and audit["diagonal_minus_off_diagonal"] == {"requested_hits": 0, "joint_hits": 0, "distinct_joint_hits": 0}
     assert audit == verify_unconditioned_audit(directory)
+
+
+# -- Astra R1 regression checks ------------------------------------------------------------------------------------------------------
+
+def test_noncausal_model_is_refused_at_construction_scoring_representation_and_identity():
+    """Bidirectional attention must NEVER silently emit a score labeled EXACT_AR or a causal policy identity."""
+    model = tiny_model()
+    model.config.is_causal = False
+    with pytest.raises(ValueError, match="causal"):
+        make_policy(model)
+
+    pol = make_policy(tiny_model())
+    pol.model.config.is_causal = False
+    with pytest.raises(ValueError, match="causal"):
+        pol.score_sequences([AntibodySequence("AR", "C")])
+    with pytest.raises(ValueError, match="causal"):
+        pol.representation([AntibodySequence("AR", "C")])
+    with pytest.raises(ValueError, match="causal"):
+        pol.identity()
+
+    pol2 = make_policy(tiny_model())
+    pol2.model.gpt_neox.layers[-1].attention.is_causal = False
+    with pytest.raises(ValueError, match="causal"):
+        pol2.score_sequences([AntibodySequence("AR", "C")])
+
+
+def test_per_layer_attention_scaling_is_bound_in_effective_config_and_checkpoint_preflight():
+    """Altering a layer's ``attention.scaling`` must move ``effective_config_sha256`` and block checkpoint transfer into an unmodified receiver."""
+    src = make_policy(tiny_model(seed=0))
+    dst = make_policy(tiny_model(seed=7))
+    id_before = src.identity()
+    src.model.gpt_neox.layers[-1].attention.scaling *= 0.5
+    id_after = src.identity()
+    assert id_after["effective_config_sha256"] != id_before["effective_config_sha256"]
+    state, meta = src.checkpoint_state()
+    dst_before = dst.state_sha256()
+    with pytest.raises(ValueError, match="effective config"):
+        dst.load_checkpoint_state(state, meta)
+    assert dst.state_sha256() == dst_before
+
+
+def test_release_manifest_crlf_and_lf_line_endings_produce_identical_provenance_and_compatible_checkpoints(tmp_path, monkeypatch):
+    """Git CRLF vs LF checkout line endings in ``piggen_backbone.json`` must produce identical provenance and transferable checkpoints."""
+    src_dir = tmp_path / "release"
+    src_dir.mkdir()
+    model = tiny_model(seed=1)
+    from safetensors.torch import save_file
+    cfg = model.config.to_dict()
+    cfg["architectures"] = ["GPTNeoXForCausalLM"]
+    (src_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    (src_dir / "tokenizer.json").write_text(
+        json.dumps({"model": {"type": "BPE", "vocab": pg.PIGGEN_AUDITED_VOCABULARY, "merges": []}}), encoding="utf-8"
+    )
+    save_file(model.state_dict(), str(src_dir / "model.safetensors"))
+    for extra in pg.RELEASE_FILES:
+        if not (src_dir / extra).exists():
+            (src_dir / extra).write_text("{}", encoding="utf-8")
+
+    entries = []
+    for name in pg.RELEASE_FILES:
+        raw = (src_dir / name).read_bytes()
+        entries.append({"relative_path": f"piggen/{name}", "size_bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()})
+    doc = {"release_version": pg.PIGGEN_REVISION, "files": entries}
+
+    lf_manifest = tmp_path / "manifest_lf.json"
+    crlf_manifest = tmp_path / "manifest_crlf.json"
+    lf_bytes = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+    crlf_bytes = lf_bytes.replace(b"\n", b"\r\n")
+    assert lf_bytes != crlf_bytes
+    lf_manifest.write_bytes(lf_bytes)
+    crlf_manifest.write_bytes(crlf_bytes)
+
+    monkeypatch.setattr(pg, "PIGGEN_MANIFEST_PATH", lf_manifest)
+    loaded_lf = pg.load_pinned_piggen(src_dir, expect_architecture=False, verify_manifest=True)
+    monkeypatch.setattr(pg, "PIGGEN_MANIFEST_PATH", crlf_manifest)
+    loaded_crlf = pg.load_pinned_piggen(src_dir, expect_architecture=False, verify_manifest=True)
+
+    assert loaded_lf.provenance == loaded_crlf.provenance
+    pol_lf = pg.PIgGenPolicy(loaded_lf.model, loaded_lf.vocab, provenance=loaded_lf.provenance)
+    pol_crlf = pg.PIgGenPolicy(loaded_crlf.model, loaded_crlf.vocab, provenance=loaded_crlf.provenance)
+    state, meta = pol_lf.checkpoint_state()
+    pol_crlf.load_checkpoint_state(state, meta)
+    assert pol_crlf.state_sha256() == pol_lf.state_sha256()
+
+
+def test_tied_embedding_receiver_refuses_conflicting_checkpoint_aliases_before_write():
+    """A tied-embedding receiver must refuse a checkpoint whose ``embed_in.weight`` and ``embed_out.weight`` disagree."""
+    from transformers import GPTNeoXConfig, GPTNeoXForCausalLM
+    torch.manual_seed(11)
+    cfg = GPTNeoXConfig(
+        vocab_size=26, hidden_size=16, num_hidden_layers=2, num_attention_heads=2, intermediate_size=32,
+        max_position_embeddings=32, bos_token_id=0, eos_token_id=2, hidden_dropout=0.0, attention_dropout=0.0,
+        tie_word_embeddings=True,
+    )
+    model = GPTNeoXForCausalLM(cfg)
+    model.tie_weights()
+    assert model.embed_out.weight is model.gpt_neox.embed_in.weight
+    pol = make_policy(model)
+    before = pol.state_sha256()
+    state, meta = pol.checkpoint_state()
+    state["embed_out.weight"] = state["embed_out.weight"] + 1.0
+    meta["state_sha256"] = pg.state_tensors_digest(state)
+    with pytest.raises(ValueError, match="ties embed_in.weight and embed_out.weight"):
+        pol.load_checkpoint_state(state, meta)
+    assert pol.state_sha256() == before
+
+
+def test_return_dict_false_on_native_model_still_scores_and_reads_representations():
+    """Passing ``return_dict=True`` explicitly makes scoring and representation resilient to ``model.config.return_dict = False``."""
+    ref = make_policy(tiny_model(seed=3))
+    pol = make_policy(tiny_model(seed=3))
+    pol.model.config.return_dict = False
+    seq = AntibodySequence("AR", "C")
+    assert pol.score_sequences([seq]).values == pytest.approx(ref.score_sequences([seq]).values, abs=1e-6)
+    torch.testing.assert_close(pol.representation([seq]), ref.representation([seq]), atol=1e-6, rtol=1e-6)
+
+
+def test_score_chunk_moves_mps_tensor_to_cpu_before_fp64_accumulation(monkeypatch):
+    """Behaviorally verify that when ``masked`` reports ``device.type == 'mps'``, ``_score_chunk`` moves it to CPU BEFORE
+    casting to ``torch.float64`` (calling ``.to(torch.float64)`` directly on an MPS tensor raises TypeError)."""
+    pol = make_policy(tiny_model(seed=5))
+    seq = AntibodySequence("AR", "C")
+    expected = pol.score_sequences([seq]).values[0]
+    real_where = torch.where
+    cpu_calls = [0]
+
+    class _FakeMpsTensor:
+        device = type("_Dev", (), {"type": "mps"})()
+
+        def __init__(self, inner: torch.Tensor):
+            self._inner = inner
+
+        def cpu(self):
+            cpu_calls[0] += 1
+            return self._inner
+
+        def to(self, *args, **kwargs):
+            if torch.float64 in args or kwargs.get("dtype") is torch.float64:
+                raise TypeError("Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64")
+            return self._inner.to(*args, **kwargs)
+
+    monkeypatch.setattr(pg.torch, "where", lambda *a, **kw: _FakeMpsTensor(real_where(*a, **kw)))
+    got = pol.score_sequences([seq]).values[0]
+    assert cpu_calls[0] == 1
+    assert got == pytest.approx(expected, abs=1e-12)
