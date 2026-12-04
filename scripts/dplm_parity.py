@@ -27,6 +27,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from smallAntibodyGen.evaluation import portfolio  # noqa: E402
 from smallAntibodyGen.experiments import her2_routes_dplm_pins as pins_lib  # noqa: E402
 from smallAntibodyGen.experiments import her2_routes_serial as serial  # noqa: E402
 from smallAntibodyGen.models import dplm_policy as dplm  # noqa: E402
@@ -97,34 +98,85 @@ def _default_antibody_constructs():
     ]
 
 
+_CONSTRUCT_KEYS = frozenset({"record_id", "heavy", "light", "sites", "source"})
+_NATIVE_IMPLEMENTATIONS = frozenset({"DPLMEncoder", "smallAntibodyGen.models.dplm_policy.DPLMEncoder"})
+
+
+def _require_text(value, label: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str) or (not allow_empty and (not value or value != value.strip())):
+        raise ValueError(f"{label} must be a {'string' if allow_empty else 'nonempty trimmed string'}, got {value!r}")
+    return value
+
+
 def _load_constructs(path: str | None):
     if path is None:
         return _default_antibody_constructs()
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    raw = portfolio.strict_json_loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(raw, list) or not raw:
         raise ValueError("constructs JSON must be a nonempty list")
     constructs = []
-    for item in raw:
-        sites = tuple((str(chain), int(idx)) for chain, idx in item["sites"])
-        constructs.append(serial.Construct(
-            str(item["heavy"]),
-            str(item.get("light", "")),
-            sites,
-            source=str(item.get("source", "constructs-json")),
-            record_id=str(item["record_id"]),
-        ))
+    for pos, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"constructs[{pos}] must be an object, got {type(item).__name__}")
+        extra = sorted(set(item) - _CONSTRUCT_KEYS)
+        if extra:
+            raise ValueError(f"constructs[{pos}] has unexpected key(s): {extra}")
+        for req in ("record_id", "heavy", "sites"):
+            if req not in item:
+                raise ValueError(f"constructs[{pos}] is missing required key {req!r}")
+        record_id = _require_text(item["record_id"], f"constructs[{pos}].record_id")
+        heavy = _require_text(item["heavy"], f"constructs[{pos}].heavy")
+        light = _require_text(item.get("light", ""), f"constructs[{pos}].light", allow_empty=True)
+        source = _require_text(item.get("source", "constructs-json"), f"constructs[{pos}].source")
+        raw_sites = item["sites"]
+        if not isinstance(raw_sites, list) or not raw_sites:
+            raise ValueError(f"constructs[{pos}].sites must be a nonempty list")
+        sites = []
+        for s_idx, pair in enumerate(raw_sites):
+            if not (isinstance(pair, list) and len(pair) == 2):
+                raise ValueError(f"constructs[{pos}].sites[{s_idx}] must be a [chain, index] pair")
+            chain, index = pair
+            if not isinstance(chain, str) or type(index) is not int:
+                raise ValueError(
+                    f"constructs[{pos}].sites[{s_idx}] must be [str, int] (not bool/float), got {pair!r}"
+                )
+            sites.append((chain, index))
+        constructs.append(serial.Construct(heavy, light, tuple(sites), source=source, record_id=record_id))
     return constructs
+
+
+def _verify_native_prespec_identity(spec_native: dict, entry: dict, variant: str) -> None:
+    """Require exact match between prespecification native identity and the loaded pinned variant."""
+    allowed_revs = {entry["revision"], f"{entry['repo']}@{entry['revision']}"}
+    if spec_native["checkpoint_revision"] not in allowed_revs:
+        raise ValueError(
+            f"prespecification checkpoint_revision {spec_native['checkpoint_revision']!r} "
+            f"does not match pinned {variant!r} ({sorted(allowed_revs)})"
+        )
+    if spec_native["implementation"] not in _NATIVE_IMPLEMENTATIONS:
+        raise ValueError(
+            f"prespecification implementation {spec_native['implementation']!r} "
+            f"does not match DPLMEncoder ({sorted(_NATIVE_IMPLEMENTATIONS)})"
+        )
+    vocab_block = entry["files"]["vocab.txt"]
+    allowed_toks = set()
+    for key in ("git_blob_sha1", "sha256"):
+        if key in vocab_block:
+            digest = vocab_block[key]
+            allowed_toks.add(digest)
+            allowed_toks.add(f"vocab-{dplm.DPLM_VOCAB_SIZE}@{digest}")
+    if spec_native["tokenizer_revision"] not in allowed_toks:
+        raise ValueError(
+            f"prespecification tokenizer_revision {spec_native['tokenizer_revision']!r} "
+            f"does not match pinned vocab.txt digests for {variant!r}"
+        )
 
 
 def run_pinned_parity(args) -> int:
     spec = parity.load_prespecification(args.prespec)
     pins_doc = pins_lib.load_pins(args.pins)
     entry = pins_lib.variant_entry(pins_doc, args.variant)
-    if entry["revision"] not in spec["native"]["checkpoint_revision"]:
-        raise ValueError(
-            f"prespecification checkpoint_revision {spec['native']['checkpoint_revision']!r} "
-            f"does not name the pinned {args.variant!r} revision {entry['revision']!r}"
-        )
+    _verify_native_prespec_identity(spec["native"], entry, args.variant)
     storage_dtype, autocast_dtype = hf_ref.resolve_dtype_mode(spec["dtype"])
     device = spec["device"]
     constructs = _load_constructs(args.constructs_json)

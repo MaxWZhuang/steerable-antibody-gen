@@ -71,12 +71,13 @@ models = [
     "einops",
     "peft",
 ]
-# Antibody numbering, folding, humanness, and sequence-distance tools.
+# Antibody numbering, folding, and sequence-distance tools available on PyPI.
+# `biophi` (BioPhi/OASis) and `anarci` are Bioconda-only (not on PyPI), so they
+# are intentionally omitted here to keep `pip install -e ".[antibody]"` installable.
 antibody = [
     "biopython",
     "abnumber",
     "ImmuneBuilder",
-    "biophi",
     "edlib",
     "parasail",
 ]

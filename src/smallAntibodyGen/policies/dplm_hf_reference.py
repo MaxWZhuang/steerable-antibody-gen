@@ -95,16 +95,25 @@ def load_hf_esm_reference(weights_dir: str | Path, *, pins: Mapping[str, Any], v
     entry = pins_lib.variant_entry(pins, variant)
     directory = Path(weights_dir)
     pins_lib.verify_variant_files(directory, entry)
+    if (directory / "adapter_config.json").exists():
+        raise ValueError(
+            f"{directory} contains an unexpected adapter_config.json; refusing to auto-load "
+            "a PEFT adapter into the base reference model"
+        )
     storage_dtype, autocast_dtype = resolve_dtype_mode(dtype)
     target_device = torch.device(device)
-    _, esm_cls = _import_transformers()
+    transformers, esm_cls = _import_transformers()
     identity = reference_identity()
+    major = int(transformers.__version__.split(".", 1)[0])
+    dtype_kwarg = {"dtype": storage_dtype} if major >= 5 else {"torch_dtype": storage_dtype}
     model = esm_cls.from_pretrained(
         str(directory),
         local_files_only=True,
-        dtype=storage_dtype,
         low_cpu_mem_usage=True,
+        **dtype_kwarg,
     )
+    if getattr(model, "_hf_peft_config_loaded", False):
+        raise ValueError("transformers auto-loaded a PEFT adapter into the base reference model")
     model = model.to(device=target_device)
     model.eval()
     return HFESMReferenceForward(
