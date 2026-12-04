@@ -1160,3 +1160,47 @@ def test_untied_receiver_with_storage_aliased_embeddings_from_assign_true_is_ref
     with pytest.raises(ValueError):
         receiver.load_checkpoint_state(state, meta)
     assert receiver.state_sha256() == before
+
+
+def test_flat_packed_untied_parameters_preserve_identity_and_checkpoint_restore():
+    """Disjoint slices of one flat buffer (``vector_to_parameters``) are untied and must keep identity and checkpoint restore working."""
+    from torch.nn.utils import parameters_to_vector, vector_to_parameters
+    model = tiny_model(seed=4)
+    pol = make_policy(model)
+    before_id = pol.identity()
+    flat = parameters_to_vector(model.parameters()).detach().clone()
+    # Rebind each parameter as a disjoint view into the single packed buffer (as FSDP/ZeRO/flat-param buffers do)
+    offset = 0
+    for parent_name, module in model.named_modules():
+        for pname, param in list(module._parameters.items()):
+            if param is None:
+                continue
+            n = param.numel()
+            module._parameters[pname] = torch.nn.Parameter(flat[offset:offset + n].view_as(param), requires_grad=param.requires_grad)
+            offset += n
+    assert model.embed_out.weight.untyped_storage().data_ptr() == model.gpt_neox.embed_in.weight.untyped_storage().data_ptr()
+    assert model.embed_out.weight.data_ptr() != model.gpt_neox.embed_in.weight.data_ptr()
+    assert pol.identity() == before_id
+    state, meta = pol.checkpoint_state()
+    pol.load_checkpoint_state(state, meta)
+    assert pol.identity() == before_id
+
+
+def test_tied_assign_true_model_preserves_tie_and_identity_in_frozen_reference():
+    """A tied model loaded via ``assign=True`` (distinct Parameter objects sharing elements) must yield a ``frozen_reference``
+    whose embeddings remain tied and whose identity equals the source policy's."""
+    from transformers import GPTNeoXConfig, GPTNeoXForCausalLM
+    torch.manual_seed(17)
+    cfg = GPTNeoXConfig(
+        vocab_size=26, hidden_size=16, num_hidden_layers=2, num_attention_heads=2, intermediate_size=32,
+        max_position_embeddings=32, bos_token_id=0, eos_token_id=2, hidden_dropout=0.0, attention_dropout=0.0,
+        tie_word_embeddings=True,
+    )
+    src = GPTNeoXForCausalLM(cfg)
+    src.tie_weights()
+    dst = GPTNeoXForCausalLM(cfg)
+    dst.load_state_dict(src.state_dict(), assign=True)
+    pol = make_policy(dst)
+    ref = pol.frozen_reference()
+    assert ref.model.embed_out.weight is ref.model.gpt_neox.embed_in.weight
+    assert ref.identity() == pol.identity()

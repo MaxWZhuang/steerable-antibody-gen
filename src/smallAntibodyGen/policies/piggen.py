@@ -412,16 +412,27 @@ def _is_derived_cache(name: str) -> bool:
     return last.startswith("cached_") or last.endswith("_cached")
 
 
+def _byte_span(t: torch.Tensor) -> tuple[int, int]:
+    """Inclusive-exclusive byte interval ``[lo, hi)`` spanned by a non-empty dense tensor's elements."""
+    lo = t.data_ptr()
+    if t.ndim == 0:
+        return lo, lo + t.element_size()
+    max_elem_offset = sum((dim - 1) * stride for dim, stride in zip(t.shape, t.stride()) if dim > 0)
+    return lo, lo + (max_elem_offset + 1) * t.element_size()
+
+
 def _shares_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Whether two dense tensors are the same object OR share underlying storage (e.g. via ``load_state_dict(..., assign=True)``)."""
+    """Whether two dense tensors are the same object OR overlap in live element memory (distinguishing true aliases
+    from disjoint slices of a shared flat buffer such as ``torch.nn.utils.vector_to_parameters``)."""
     if a is b:
         return True
-    return (
-        a.device == b.device
-        and a.numel() > 0
-        and b.numel() > 0
-        and a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
-    )
+    if a.device != b.device or a.numel() == 0 or b.numel() == 0:
+        return False
+    if a.untyped_storage().data_ptr() != b.untyped_storage().data_ptr():
+        return False
+    a_lo, a_hi = _byte_span(a)
+    b_lo, b_hi = _byte_span(b)
+    return a_lo < b_hi and b_lo < a_hi
 
 
 def _require_causal(model) -> None:
@@ -703,6 +714,8 @@ class PIgGenPolicy(AntibodyPolicy):
         eval mode with every parameter's ``requires_grad`` off. Equal identity and scores at the moment of the call; later mutations to
         either policy leave the other untouched."""
         model = copy.deepcopy(self.model)
+        if bool(getattr(model.config, "tie_word_embeddings", False)):
+            model.tie_weights()
         model.eval()
         for parameter in model.parameters():
             parameter.requires_grad_(False)
