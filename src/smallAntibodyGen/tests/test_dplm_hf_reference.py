@@ -467,6 +467,27 @@ def test_cli_run_binds_the_harness_to_the_validated_snapshot_not_the_path(tmp_pa
     gc.collect()
 
 
+_PARITY_SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "dplm_parity.py"
+
+
+def _assert_recorded_launcher_is_runnable(tokens: list[str], cwd: Path) -> None:
+    """``tokens[:2]`` must be a launcher that really starts: the running interpreter plus this repository's absolute script path.
+
+    The argument round-trip parses ``tokens[2:]`` and so cannot see a launcher that does not exist (a bare ``dplm_parity.py`` is
+    not on ``PATH``); ``run --help`` is therefore executed through the recorded tokens from ``cwd``, which is not the repository root.
+    """
+    assert tokens[0] == sys.executable
+    assert Path(tokens[0]).is_file()
+    assert Path(tokens[1]).is_absolute(), "a relative script path only works from the directory it was recorded in"
+    assert Path(tokens[1]).is_file()
+    assert Path(tokens[1]).resolve() == _PARITY_SCRIPT.resolve()
+    assert tokens[2] == "run"
+    helped = subprocess.run([tokens[0], tokens[1], "run", "--help"], cwd=cwd, capture_output=True, text=True,
+                            check=False, timeout=300)
+    assert helped.returncode == 0, helped.stderr
+    assert "--prespec" in helped.stdout, "the recorded launcher must reach the `run` subparser"
+
+
 def test_cli_run_records_an_invocation_that_round_trips_through_the_parser(tmp_path, capsys):
     pytest.importorskip("transformers")
     cli = _load_cli()
@@ -475,14 +496,14 @@ def test_cli_run_records_an_invocation_that_round_trips_through_the_parser(tmp_p
     spec = _write_cli_spec(spec_path, fx.entry, seed=7)
     args = _parse_run(cli, fx, spec_path, output)
     assert cli.run_pinned_parity(args) == 0
-    capsys.readouterr()
+    first_summary = json.loads(capsys.readouterr().out)
     report = json.loads(output.read_text(encoding="utf-8"))
     assert report["prespecification_sha256"] == spec["sha256"]
     tokens = shlex.split(report["invocation"])
-    assert tokens[0] == "dplm_parity.py"
+    _assert_recorded_launcher_is_runnable(tokens, tmp_path)        # tokens[:2] is [python, script]; tokens[2] is "run"
     for flag in ("--device", "--dtype", "--token-layout"):
         assert flag not in tokens                                  # `run` does not accept them
-    parsed = cli.build_parser().parse_args(tokens[1:])             # raises SystemExit on any unknown or missing flag
+    parsed = cli.build_parser().parse_args(tokens[2:])             # raises SystemExit on any unknown or missing flag
     assert parsed.command == "run"
     assert parsed.prespec == str(spec_path)
     assert parsed.weights_dir == str(fx.directory)
@@ -491,10 +512,24 @@ def test_cli_run_records_an_invocation_that_round_trips_through_the_parser(tmp_p
     assert parsed.pins == str(fx.pins_path)
     assert parsed.constructs_json == str(fx.constructs_path)       # the path contains spaces
     assert vars(parsed) == vars(args)
+
+    # Run the recorded command itself, from a directory other than the repository root, changing only where the report goes.
+    rerun_output = fx.work / "rerun report.json"
+    rerun = list(tokens)
+    rerun[rerun.index("--output") + 1] = str(rerun_output)
+    done = subprocess.run(rerun, cwd=tmp_path, capture_output=True, text=True, check=False, timeout=600)
+    assert done.returncode == 0, done.stderr
+    rerun_summary = json.loads(done.stdout)
+    assert rerun_summary["status"] == first_summary["status"] == "passed"
+    assert rerun_summary["prespecification_sha256"] == first_summary["prespecification_sha256"] == spec["sha256"]
+    assert rerun_summary["native_weights_sha256"] == first_summary["native_weights_sha256"]
+    rerun_report = json.loads(rerun_output.read_text(encoding="utf-8"))
+    assert rerun_report["prespecification_sha256"] == spec["sha256"]
+    assert rerun_report["status"] == "passed"
     gc.collect()
 
 
-def test_cli_invocation_without_constructs_records_the_default_pins_and_no_constructs_flag():
+def test_cli_invocation_without_constructs_records_the_default_pins_and_no_constructs_flag(tmp_path):
     cli = _load_cli()
     args = cli.build_parser().parse_args([
         "run", "--prespec", "relative spec.json", "--weights-dir", "weights dir", "--variant", "dplm_650m",
@@ -502,9 +537,10 @@ def test_cli_invocation_without_constructs_records_the_default_pins_and_no_const
     ])
     assert args.constructs_json is None
     tokens = shlex.split(cli._run_invocation(args))
+    _assert_recorded_launcher_is_runnable(tokens, tmp_path)
     assert "--constructs-json" not in tokens
     assert "--pins" in tokens                                      # always explicit, so the command does not depend on the cwd
-    parsed = cli.build_parser().parse_args(tokens[1:])
+    parsed = cli.build_parser().parse_args(tokens[2:])
     assert vars(parsed) == vars(args)
     assert Path(parsed.pins).is_absolute()
 

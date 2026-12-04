@@ -174,12 +174,16 @@ def _verify_native_prespec_identity(spec_native: dict, entry: dict, variant: str
 
 
 def _run_invocation(args) -> str:
-    """The recorded command: the real ``run`` flags, shell-quoted so ``shlex.split(...)[1:]`` round-trips through ``build_parser()``.
+    """The recorded command: a real launcher plus the real ``run`` flags, shell-quoted with ``shlex.join``.
+
+    ``tokens = shlex.split(invocation)`` yields ``[python, script_path, "run", ...]``. ``tokens[:2]`` is a real executable
+    launcher (this process's interpreter and this script's absolute path, so it starts from any working directory and does
+    not need ``dplm_parity.py`` on ``PATH``), and ``tokens[2:]`` round-trips through ``build_parser()``.
 
     ``--pins`` is always written (its default is an absolute path) so the command does not depend on the working directory;
     ``--constructs-json`` appears only when one was supplied.
     """
-    argv = ["dplm_parity.py", "run",
+    argv = [sys.executable, str(Path(__file__).resolve()), "run",
             "--prespec", str(args.prespec),
             "--weights-dir", str(args.weights_dir),
             "--variant", args.variant,
