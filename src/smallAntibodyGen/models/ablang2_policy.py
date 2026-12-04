@@ -98,6 +98,21 @@ NATIVE_SOURCE_FILES = (
     "ablang2/models/ablang2/vocab.py",
 )
 
+def _invalidate_rotary_caches(model: torch.nn.Module) -> None:
+    """Zero every derived rotary cached-length counter (``cached_*seq_len``) so the next forward recomputes rotary
+    frequencies from live tensors instead of trusting a cache built before a weight restore or another forward."""
+    with torch.no_grad():
+        for module in model.modules():
+            for name in sorted(set(module._buffers) | set(vars(module))):
+                if not (name.startswith("cached_") and name.endswith("seq_len")):
+                    continue
+                value = getattr(module, name, None)
+                if isinstance(value, torch.Tensor):
+                    value.zero_()
+                elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                    setattr(module, name, type(value)(0))
+
+
 # ---------------------------------------------------------------------------
 # loading the pinned package without executing its __init__
 # ---------------------------------------------------------------------------
@@ -327,8 +342,18 @@ def load_pinned_ablang2(weights_root, *, package_root, device="cpu", expect_para
     # (the tie makes both names one tensor), so it can never see two conflicting SOURCE values. Only the incoming tensors can.
     require(isinstance(state, dict), "The release checkpoint is not a flat mapping of tensors")
     _require_dense_tensors(state, label="The release checkpoint")
-    _require_incoming_aliases(state, _tied_state_names(model.state_dict(), embedding.weight), label="The release checkpoint")
-    model.load_state_dict(state, strict=True)
+    current = model.state_dict()
+    _require_incoming_aliases(state, _tied_state_names(current, embedding.weight), label="The release checkpoint")
+    require(set(state) == set(current),
+            f"The release checkpoint's keys differ from the constructed model's: missing "
+            f"{sorted(set(current) - set(state))[:6]}, unexpected {sorted(set(state) - set(current))[:6]}")
+    for key, tensor in current.items():
+        require(tuple(state[key].shape) == tuple(tensor.shape),
+                f"Release tensor {key} has shape {tuple(state[key].shape)}, constructed model expects {tuple(tensor.shape)}")
+        require(state[key].dtype == tensor.dtype,
+                f"Release tensor {key} is {state[key].dtype} while the constructed model holds {tensor.dtype}; "
+                "loading under a mismatched default dtype would round pinned weights silently")
+    model.load_state_dict(dict(state), strict=True)
     require(bool(torch.equal(model.AbHead.weights, model.AbRep.aa_embed_layer.weight)),
             "After the strict load the tied output projection and the input embedding hold "
             "different values. state_dict() carries the shared tensor under two keys, so a "
@@ -496,9 +521,17 @@ class ConditionedAbLang2(torch.nn.Module):
         setattr(self._hooked_block, self._slot, value)
         self._injection = value
 
+    def conditioning_hook_attached(self) -> bool:
+        """Whether this wrapper's own condition-injection pre-hook is currently registered on the live first encoder block."""
+        return (
+            self._handle is not None
+            and self._handle.id in self._hooked_block._forward_pre_hooks
+        )
+
     def enable_conditioning(self):
-        if self._handle is not None:
+        if self.conditioning_hook_attached():
             return self._handle
+        self._handle = None
         self._set_injection(None)
         self._handle = self._hooked_block.register_forward_pre_hook(
             _ConditionInjection(self._slot), with_kwargs=True)
@@ -523,6 +556,7 @@ class ConditionedAbLang2(torch.nn.Module):
         so a new field cannot be silently omitted.
         """
         import copy as copy_lib
+        was_attached = self.conditioning_hook_attached()
         clone = object.__new__(type(self))
         memo[id(self)] = clone
         state = {key: value for key, value in self.__dict__.items()
@@ -533,11 +567,11 @@ class ConditionedAbLang2(torch.nn.Module):
         # Remove only our registration, preserving every third-party hook.
         if self._handle is not None:
             block = clone._hooked_block
-            block._forward_pre_hooks.pop(self._handle.id)
+            block._forward_pre_hooks.pop(self._handle.id, None)
             block._forward_pre_hooks_with_kwargs.pop(self._handle.id, None)
         clone._handle = None
         clone._set_injection(None)
-        if self._handle is not None:
+        if was_attached:
             clone.enable_conditioning()
         return clone
 
@@ -630,7 +664,9 @@ class ConditionedAbLang2(torch.nn.Module):
                 backups.append((tensor, tensor.detach().clone()))
         before = {name: parameter.dtype for name, parameter in self.named_parameters()}
         try:
-            self.load_state_dict(state, strict=True)
+            # Plain dict strips any PyTorch _metadata (such as assign_to_params_buffers=True) so weights are always
+            # copied in-place into existing parameter objects and tied aliases can never be rebound.
+            self.load_state_dict(dict(state), strict=True)
             require({name: parameter.dtype for name, parameter in self.named_parameters()} == before,
                     "Loading a checkpoint changed a parameter dtype; precision must survive a restore")
             if tie is not None:
@@ -640,6 +676,8 @@ class ConditionedAbLang2(torch.nn.Module):
                 for tensor, saved in backups:
                     tensor.copy_(saved)
             raise
+        finally:
+            _invalidate_rotary_caches(self)
         return {"format": self.FORMAT, "keys": len(state)}
 
     def frozen_reference(self, *, strict=True):
@@ -722,7 +760,7 @@ class ConditionedAbLang2(torch.nn.Module):
             pointer = self.pointer(torch.as_tensor(
                 pointer_indices, dtype=torch.long, device=tokens.device))
             injection = pointer if injection is None else injection + pointer
-        require(self._handle is not None or injection is None,
+        require(self.conditioning_hook_attached() or injection is None,
                 "Conditioning was requested but the injection hook is detached, so the condition "
                 "would be silently ignored and the run would report an unconditioned model as a "
                 "conditioned one.")

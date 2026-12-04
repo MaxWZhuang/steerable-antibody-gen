@@ -50,19 +50,30 @@ def _is_rotary(module: torch.nn.Module) -> bool:
     return "rotary" in type(module).__name__.lower() or hasattr(module, "cached_freqs")
 
 
-def _invalidate_rotary_caches(model: torch.nn.Module) -> None:
-    """Zero every cached-length counter (``cached_*seq_len``, a tensor buffer or a plain number), so the next forward recomputes its
-    frequencies instead of trusting whatever an earlier forward (or a different weight state) left behind."""
-    with torch.no_grad():
-        for module in model.modules():
-            for name in sorted(set(module._buffers) | set(vars(module))):
-                if not (name.startswith("cached_") and name.endswith("seq_len")):
-                    continue
-                value = getattr(module, name, None)
-                if isinstance(value, torch.Tensor):
-                    value.zero_()
-                elif isinstance(value, (int, float)) and not isinstance(value, bool):
-                    setattr(module, name, type(value)(0))
+_invalidate_rotary_caches = ab._invalidate_rotary_caches
+
+
+def _attr_value(value):
+    """JSON-safe scalar or flat scalar tuple for live module attributes, else None to skip."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return _scalar(value)
+    if isinstance(value, tuple) and all(v is None or isinstance(v, (bool, int, float, str)) for v in value):
+        return [_scalar(v) if isinstance(v, float) else v for v in value]
+    return None
+
+
+def _module_attrs(module: torch.nn.Module) -> dict:
+    """Public scalar/tuple attributes of a live module, excluding derived rotary caches and transient training state."""
+    attrs = {}
+    for key, value in sorted(vars(module).items()):
+        if key.startswith("_") or key == "training" or _is_derived_cache(key):
+            continue
+        encoded = _attr_value(value)
+        if encoded is not None or value is None:
+            attrs[key] = encoded
+    return attrs
 
 
 def _scalar(value):
@@ -124,15 +135,20 @@ def _executed_trunk(model: ab.ConditionedAbLang2) -> dict:
         layers.append({"head_dim": None if head_dim is None else int(head_dim),
                        "query_scale": None if scaling is None else float(scaling),
                        "score_divisor": None if head_dim is None else math.sqrt(int(head_dim))})
+    modules = {
+        name: {"type": f"{type(module).__module__}.{type(module).__qualname__}", "attrs": _module_attrs(module)}
+        for name, module in native.named_modules() if name
+    }
     return {"pad_ids": pad, "mask_ids": mask, "attention": layers,
             "layer_norm_eps": {name: float(module.eps) for name, module in native.named_modules()
                                if isinstance(module, torch.nn.LayerNorm)},
-            "activations": {name: type(module).__name__ for name, module in native.named_modules()
-                            if type(module).__module__ == "torch.nn.modules.activation"},
+            "activations": {name: f"{type(module).__module__}.{type(module).__qualname__}"
+                            for name, module in native.named_modules()
+                            if type(module).__module__ == "torch.nn.modules.activation"
+                            or name.endswith((".intermediate_layer.1", ".ff.1"))},
+            "modules": modules,
             "declared_activation": declared.get("a_fn"),
-            "rotary": {name: {key: _scalar(value) for key, value in sorted(vars(module).items())
-                              if not key.startswith("_") and key != "training" and not _is_derived_cache(key)
-                              and (value is None or isinstance(value, (bool, int, float, str)))}
+            "rotary": {name: _module_attrs(module)
                        for name, module in native.named_modules() if _is_rotary(module)}}
 
 
@@ -229,7 +245,7 @@ class AbLang2Policy(AntibodyPolicy):
             "residue_table": {"ids": dict(serial.ABLANG_RESIDUE_IDS), "canonical_order": list(CANONICAL)},
             "canonical_ids_live": [int(value) for value in model._canonical_ids.tolist()],
             "max_positions": self.max_positions,
-            "conditions": {"enabled": bool(model.use_conditions), "injection_hook_attached": model._handle is not None},
+            "conditions": {"enabled": bool(model.use_conditions), "injection_hook_attached": model.conditioning_hook_attached()},
             "pointer": {"positions": int(model._native_factory["pointer_positions"]), "enabled": bool(model.use_pointer)},
             "activation_checkpointing": bool(model.activation_checkpointing),
             "output_projection_tied": tie is not None,
@@ -255,6 +271,10 @@ class AbLang2Policy(AntibodyPolicy):
             return None
         if not self.model.use_conditions:
             raise UnsupportedCapability(f"{self.name} is unconditioned and cannot answer the request {seq.condition!r}")
+        if not self.model.conditioning_hook_attached():
+            raise ValueError(
+                f"{self.name} has a detached condition-injection hook and cannot answer the named request {seq.condition!r}"
+            )
         return self.model.condition_spec.encode(seq.condition)           # refuses an unenrolled assay
 
     # -- scoring ------------------------------------------------------------------------------------

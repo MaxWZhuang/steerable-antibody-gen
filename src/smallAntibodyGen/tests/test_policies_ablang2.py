@@ -1131,3 +1131,100 @@ def test_a_conditioned_policy_is_still_scored_with_no_request_by_the_real_audit(
     assert result["policy_conditioned"] is True and pol.seen == [[None, None, None]]
     rows = json.loads((tmp_path / "audit" / "frozen_0.json").read_text())["provenance"]["score_rows"]
     assert [row[1] for row in rows] == pytest.approx([hand_pll(pol.model, hand_views(O10_SEQS[key]), None) for key in "zba"], abs=1e-5)
+
+
+# =====================================================================================================================================
+# 7. Astra R1 regression checks (assign=True metadata, external hook removal, model-level rotary restore, module swap, release dtype)
+# =====================================================================================================================================
+
+def test_checkpoint_load_strips_assign_metadata_and_keeps_live_parameters_and_tie(tmp_path):
+    """A state dict tainted by ``load_state_dict(..., assign=True)`` metadata must NEVER rebind receiver parameter objects or break ties."""
+    source, other, receiver = policy(SPEC, seed=0), policy(SPEC, seed=3), policy(SPEC, seed=5)
+    state, meta = source.checkpoint_state()
+    other.model.load_state_dict(state, assign=True)             # attaches PyTorch assign_to_params_buffers metadata onto state
+    before_ids = {name: id(param) for name, param in receiver.model.named_parameters()}
+    receiver.load_checkpoint_state(state, meta)
+    assert {name: id(param) for name, param in receiver.model.named_parameters()} == before_ids
+    assert receiver.model.native.AbHead.weights is receiver.model.native.AbRep.aa_embed_layer.weight
+    assert receiver.state_sha256() == source.state_sha256()
+
+
+def test_removing_the_conditioning_hook_handle_moves_identity_and_refuses_mixed_batches_before_any_forward():
+    """Calling ``model.enable_conditioning().remove()`` must flip ``injection_hook_attached`` in identity and refuse ``[absent, named]``
+    in preflight with ZERO native forwards (both scoring and representation)."""
+    pol = policy(SPEC)
+    set_tables(pol.model)
+    id_before = pol.identity()
+    assert id_before["effective_config"]["conditions"]["injection_hook_attached"] is True
+    pol.model.enable_conditioning().remove()
+    assert pol.model.conditioning_hook_attached() is False
+    id_after = pol.identity()
+    assert id_after["effective_config"]["conditions"]["injection_hook_attached"] is False
+    assert id_after["effective_config_sha256"] != id_before["effective_config_sha256"]
+
+    calls = [0]
+    real_fwd = pol.model.native.forward
+
+    def counting_fwd(*args, **kwargs):
+        calls[0] += 1
+        return real_fwd(*args, **kwargs)
+
+    pol.model.native.forward = counting_fwd
+    mixed = [PAIRED, with_request(PAIRED, A)]
+    with pytest.raises(ValueError, match="detached"):
+        pol.score_sequences(mixed)
+    with pytest.raises(ValueError, match="detached"):
+        pol.representation(mixed)
+    assert calls[0] == 0
+
+
+def test_model_level_load_checkpoint_state_invalidates_stale_rotary_caches():
+    """Restoring modified rotary frequency tensors directly through ``ConditionedAbLang2.load_checkpoint_state`` must invalidate
+    cached rotary lengths so the very next forward uses the restored frequencies."""
+    model = make_model(None, seed=0)
+    tokens = torch.tensor([SHORT_ROW], dtype=torch.long)
+    with torch.no_grad():
+        model.eval()
+        _ = model.forward(tokens)                               # warms cached_freqs / cached_freqs_seq_len
+    state, meta = model.checkpoint_state()
+    scaled = {k: (v * 1.5 if k.endswith(".freqs") else v.clone()) for k, v in state.items()}
+    model.load_checkpoint_state(scaled, meta, for_inference=True)
+    with torch.no_grad():
+        after_restore = model.forward(tokens)
+    ab._invalidate_rotary_caches(model)
+    with torch.no_grad():
+        fresh = model.forward(tokens)
+    torch.testing.assert_close(after_restore, fresh, atol=0.0, rtol=0.0)
+
+
+def test_swapping_a_live_activation_module_changes_effective_config_and_identity():
+    """Replacing a live block activation with a parameter-free module (e.g. ``MaxPool1d`` or a custom module) must move
+    ``effective_config_sha256``."""
+    pol = policy(None)
+    before = pol.identity()
+    pol.model.native.AbRep.encoder_blocks[0].act = nn.MaxPool1d(2)
+    after = pol.identity()
+    assert after["effective_config_sha256"] != before["effective_config_sha256"]
+    assert after["effective_config"]["trunk"]["modules"]["AbRep.encoder_blocks.0.act"]["type"].endswith(".MaxPool1d")
+
+
+def test_load_pinned_ablang2_refuses_silent_dtype_rounding_under_float16_default(tmp_path, monkeypatch):
+    """If PyTorch's default dtype is ``float16``, loading a ``float32`` release must fail loudly rather than silently rounding weights."""
+    tiny_native = Native()
+    weights_dir = tmp_path / "weights"
+    weights_dir.mkdir()
+    (weights_dir / "hparams.json").write_text(json.dumps({
+        "vocab_size": VOCAB, "hidden_embed_size": HIDDEN, "n_attn_heads": HEADS, "n_encoder_blocks": BLOCKS,
+        "pad_tkn": PAD, "mask_tkn": MASK, "start_tkn": serial.ABLANG_START_ID, "end_tkn": serial.ABLANG_END_ID,
+        "sep_tkn": serial.ABLANG_SEP_ID, "layer_norm_eps": EPS, "a_fn": "gelu", "dropout": 0.0,
+    }), encoding="utf-8")
+    torch.save(tiny_native.state_dict(), weights_dir / "model.pt")
+    monkeypatch.setattr(ab, "load_native_modules", lambda _root: {"AbLang": lambda **_kw: Native()})
+    monkeypatch.setattr(ab, "native_source_digests", lambda _root: {"stub": "0" * 64})
+    prev_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float16)
+    try:
+        with pytest.raises(ValueError, match="mismatched default dtype"):
+            ab.load_pinned_ablang2(weights_dir, package_root=tmp_path, expect_parameters=False)
+    finally:
+        torch.set_default_dtype(prev_dtype)
