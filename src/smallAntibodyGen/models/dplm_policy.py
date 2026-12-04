@@ -65,6 +65,7 @@ import json
 import math
 import numbers
 import re
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -179,9 +180,9 @@ def ablang_to_dplm(tokens, *, table=None):
 #:   (``len(H) + len(L) + 4``), heavy-only ``<cls> VH <eos>`` (``len(H) + 2``).
 #: * ``legacy_double_eos`` -- what the PUBLIC AbLang-id boundary (:func:`ablang_to_dplm`) produces, because ``>`` and ``|`` both
 #:   become ``<eos>``: paired ``<cls> VH <eos> <eos> <cls> VL <eos>`` (``+ 5``), heavy-only ``<cls> VH <eos> <eos>`` (``+ 3``).
-#:   The training objective (``diffusion_loss``) enforces this row structure; the other public methods score or embed rows and
-#:   accept any row, so the recorded ``token_layout`` is a DECLARATION about the public boundary and that objective, not a proof
-#:   about every row a caller could back-propagate through.
+#:   The training objectives (``diffusion_loss`` on public ids, ``diffusion_loss_native_ids`` on native ids of the model's own layout)
+#:   enforce this row structure; the other public methods score or embed rows and accept any row, so the recorded ``token_layout`` is a
+#:   DECLARATION about the public boundary and those objectives, not a proof about every row a caller could back-propagate through.
 TOKEN_LAYOUTS = ("single_eos", "legacy_double_eos")
 LEGACY_TOKEN_LAYOUT = "legacy_double_eos"
 _EXTRA_EOS = {"single_eos": 0, "legacy_double_eos": 1}      # ``<eos>`` tokens beyond the one that closes the heavy block
@@ -1464,6 +1465,85 @@ def _require_legacy_public_rows(tokens):
                 "training on it would put a different layout under a checkpoint that says legacy")
 
 
+#: One symbol per native id class, so a row's STRUCTURE is one string a regular expression can fully match: ``<`` is ``<cls>``,
+#: ``>`` is ``<eos>``, ``p`` is ``<pad>``, ``R`` is one of the twenty canonical residues, and every other id (``<unk>``, ``X``, ``B``,
+#: ``U``, ``Z``, ``O``, ``.``, ``-``, ``<null_1>``, ``<mask>``, anything outside ``[0, 33)``) is ``x``, which no grammar contains.
+_NATIVE_ROW_SYMBOLS = {DPLM_CLS_ID: "<", DPLM_EOS_ID: ">", DPLM_PAD_ID: "p", **{native: "R" for native in DPLM_CANONICAL_IDS}}
+#: The complete CLEAN native row of each layout (a light block is optional, so paired and heavy-only rows share a batch; only a
+#: contiguous trailing ``<pad>`` suffix may be skipped). ``(description for the error message, compiled grammar)``.
+_NATIVE_ROW_GRAMMARS = {
+    "single_eos": ("<cls> R+ <eos> (<cls> R+ <eos>)? <pad>*", re.compile(r"<R+>(<R+>)?p*")),
+    "legacy_double_eos": ("<cls> R+ <eos> <eos> (<cls> R+ <eos>)? <pad>*", re.compile(r"<R+>>(<R+>)?p*")),
+}
+#: Integer torch dtypes the native boundary accepts (a name is skipped on a torch that lacks it). Not ``bool``, not a float.
+_NATIVE_INTEGER_DTYPES = tuple(getattr(torch, name) for name in ("uint8", "int8", "int16", "int32", "int64", "uint16", "uint32", "uint64")
+                               if hasattr(torch, name))
+
+
+def _is_integer_id(value):
+    """Whether ``value`` is an integer id: a Python or NumPy integer, and not a bool, ``np.bool_`` or NumPy time delta (which
+    NumPy registers as a signed integer). A float is never one, even when it is integral-valued (``0.0``)."""
+    return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_, np.timedelta64))
+
+
+def _native_rows_as_int_lists(native_tokens):
+    """``native_tokens`` as a rectangular ``list[list[int]]`` of Python ints, or a ``ValueError``.
+
+    The input TYPE is established first and nothing is cast to ``torch.long`` until it is known to hold integers: ``torch.as_tensor``
+    would turn ``True`` into ``1``, ``0.0`` into ``0`` and a time delta into a count, and each of those would then pass for a token id."""
+    if isinstance(native_tokens, torch.Tensor):
+        require(native_tokens.layout == torch.strided and not native_tokens.is_nested and not native_tokens.is_meta,
+                "Native token ids must be a materialized dense strided integer tensor")
+        require(native_tokens.dtype in _NATIVE_INTEGER_DTYPES,
+                f"Native token ids must be an integer tensor, got dtype {native_tokens.dtype} (a bool or float tensor is refused, "
+                "including integral-valued floats)")
+        shape = tuple(native_tokens.shape)
+    elif isinstance(native_tokens, np.ndarray):
+        require(native_tokens.dtype.kind in "iu",
+                f"Native token ids must be an integer array, got dtype {native_tokens.dtype} (a bool, float, time-delta or object "
+                "array is refused)")
+        shape = tuple(native_tokens.shape)
+    else:
+        require(isinstance(native_tokens, Sequence) and not isinstance(native_tokens, (str, bytes, bytearray)),
+                "Native token ids must be an integer torch.Tensor, an integer numpy array, or a rectangular sequence of integer ids, "
+                f"got {type(native_tokens).__name__}")
+        rows = list(native_tokens)
+        require(len(rows) > 0, "Native token ids must be a 2-D (B, L) batch with B > 0, got no rows")
+        require(all(isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray)) for row in rows),
+                "Native token ids must be a 2-D (B, L) batch: every row must itself be a sequence of ids")
+        width = len(rows[0])
+        require(width > 0, "Native token ids must be a 2-D (B, L) batch with L > 0, got an empty row")
+        require(all(len(row) == width for row in rows),
+                f"Native token rows are ragged ({sorted({len(row) for row in rows})} different lengths); pad the batch explicitly")
+        for index, row in enumerate(rows):
+            for position, value in enumerate(row):
+                require(_is_integer_id(value),
+                        f"Native token ids must be integers; row {index} position {position} is {value!r} ({type(value).__name__})")
+        return [[int(value) for value in row] for row in rows]
+    require(len(shape) == 2, f"Native token ids must be a 2-D (B, L) batch, got shape {shape}")
+    require(shape[0] > 0 and shape[1] > 0, f"Native token ids must be a 2-D (B, L) batch with B > 0 and L > 0, got shape {shape}")
+    return native_tokens.tolist()
+
+
+def _require_native_layout_rows(native_tokens, *, token_layout):
+    """Validated CLEAN native rows as a ``torch.long`` ``(B, L)`` tensor (CPU: the caller moves it), or a ``ValueError``.
+
+    The native training entry point's counterpart of :func:`_require_legacy_public_rows`. Here every row must fully match the declared
+    layout's grammar (see ``_NATIVE_ROW_GRAMMARS``): the residues are exactly the twenty canonical ids, so ``<mask>`` (the corruption
+    adds it; a clean row never holds it), ``<unk>``, ``X`` and the rest are refused, as are empty chains, a third chain, an all-pad row,
+    an interior ``<pad>``, a missing or extra delimiter and the OTHER layout's row. Nothing is translated, so the check is on the very
+    ids the loss will corrupt. Everything is validated before the caller draws from an RNG, indexes a lookup table or runs the trunk."""
+    layout = require_token_layout(token_layout)
+    rows = _native_rows_as_int_lists(native_tokens)
+    description, grammar = _NATIVE_ROW_GRAMMARS[layout]
+    for index, row in enumerate(rows):
+        shape = "".join(_NATIVE_ROW_SYMBOLS.get(token, "x") for token in row)
+        require(grammar.fullmatch(shape) is not None,
+                f"Row {index} is not a complete {layout!r} native row ({description}, where R is one of the twenty canonical residue ids), "
+                "so training on it would corrupt a row that does not have the layout this model is declared to use")
+    return torch.tensor(rows, dtype=torch.long)
+
+
 class ConditionedDPLM(nn.Module):
     """The trunk plus zero-initialised condition tables, optionally with LoRA.
 
@@ -1653,16 +1733,38 @@ class ConditionedDPLM(nn.Module):
         resumed run corrupts identically.
         """
         native = self._public(tokens)
-        _require_legacy_public_rows(tokens)
+        _require_legacy_public_rows(tokens)                  # on the ORIGINAL ids: ``>`` and ``|`` both translate to <eos>
         require(not bool(native.eq(DPLM_MASK_ID).any()),
                 "The diffusion loss corrupts an unmasked row; the input already holds <mask>")
+        return self._diffusion_loss_from_native(native, rng=rng, condition_indices=condition_indices)
+
+    def diffusion_loss_native_ids(self, native_tokens, *, rng, condition_indices=None):
+        """The same objective as :meth:`diffusion_loss`, on CLEAN NATIVE ids in this model's own ``token_layout``. ``(loss, diagnostics)``.
+
+        ``native_tokens`` is a rectangular integer ``torch.Tensor`` / numpy array / list of integer ids, ``(B, L)``, padded with ``<pad>``.
+        Every row must fully match the declared layout (:func:`_require_native_layout_rows`): ``single_eos`` is
+        ``<cls> R+ <eos> (<cls> R+ <eos>)? <pad>*`` and ``legacy_double_eos`` has a second ``<eos>`` after the heavy block, with ``R`` one of
+        the twenty canonical residues. A row that is anything else (another layout, a ``<mask>``, an ``X``, a third chain) is refused with a
+        ``ValueError`` naming the row and the layout, before ``rng`` is drawn from and before any forward. The public method keeps its own,
+        earlier guard on the original AbLang ids; both then run one shared implementation, so the two objectives cannot drift apart.
+        Corrupted rows are still accepted by :meth:`forward_native_ids` / :meth:`logits_native_ids`: only this training entry point is strict.
+        """
+        native = _require_native_layout_rows(native_tokens, token_layout=self.token_layout).to(self._device())
+        return self._diffusion_loss_from_native(native, rng=rng, condition_indices=condition_indices)
+
+    def _diffusion_loss_from_native(self, native, *, rng, condition_indices=None):
+        """The ONE implementation of the objective. ``native`` is a validated clean ``(B, L)`` ``torch.long`` tensor on the model device.
+
+        Operation order is part of the contract (a resumed run must corrupt identically): ``rng.integers`` once, then ``rng.random`` once
+        for the whole ``(B, L)`` grid (specials and padding included), then corruption, then ONE forward."""
         batch, length = native.shape
         settings = self.diffusion
         t = torch.as_tensor(rng.integers(1, int(settings.num_timesteps) + 1, size=batch),
                             dtype=torch.long, device=native.device)
         uniform = torch.as_tensor(rng.random((batch, length)), dtype=torch.float32,
                                   device=native.device)
-        corrupted = q_sample(native, t, non_special_mask(native), uniform,
+        eligible = non_special_mask(native)
+        corrupted = q_sample(native, t, eligible, uniform,
                              num_timesteps=settings.num_timesteps)
         logits = self.logits_native_ids(corrupted["x_t"], condition_indices=condition_indices)
         mask = corrupted["mask_mask"]
@@ -1678,7 +1780,7 @@ class ConditionedDPLM(nn.Module):
         else:
             loss = -(picked * weight * mask.to(picked.dtype)).sum() / float(active)
         return loss, {"active_targets": active, "corrupted_fraction": (
-            active / max(1, int(non_special_mask(native).sum()))),
+            active / max(1, int(eligible.sum()))),
             "mean_timestep": float(t.float().mean()), "num_timesteps": int(settings.num_timesteps),
             "weighting": settings.weighting,
             "objective": ("sum over corrupted positions of weight(t) x the negative log "

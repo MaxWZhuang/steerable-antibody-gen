@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -476,3 +477,532 @@ def test_a_v1_checkpoint_claiming_single_eos_is_not_migratable_even_with_valid_e
     assert verdict["status"] == "unsupported_for_named_requests" and "token_layout" in verdict["reason"]
     honest = dplm.qualify_legacy_checkpoint(state, {**meta, "format": dplm.FORMAT_FULL_V1}, evidence=evidence)
     assert honest["status"] == "migratable"                                              # the same file with NO layout claim does migrate
+
+
+# ======================================================================================================================================
+# O2: ``ConditionedDPLM.diffusion_loss_native_ids`` -- the diffusion objective on CLEAN NATIVE ids in the model's own layout
+#
+# Requirement: a ``single_eos`` (or ``legacy_double_eos``) model is trained on native rows that FULLY match its declared layout, with the
+# same uniform-corruption objective as the public ``diffusion_loss`` (sum over corrupted positions of weight(t) x -log p(true residue),
+# renormalised over the twenty canonical residues, divided by the batch's corrupted-position count). The five groups below are: (1) the
+# input boundary and the ORDER of refusals, (2) a hand-computed loss and the full logit gradient, (3) a real model with and without
+# activation checkpointing, (4) zero active targets, (5) bit-exact equivalence with the public path. Every expected number is worked by
+# hand in the comments. Nothing here says anything about the pretrained weights or about biology: these are objective MECHANICS on a
+# tiny random CPU trunk (dropout 0), the same standard as the rest of this suite.
+# ======================================================================================================================================
+
+CANONICAL_LETTERS = "ACDEFGHIKLMNPQRSTVWY"
+CANONICAL_COLUMNS = [dplm.DPLM_VOCAB.index(aa) for aa in CANONICAL_LETTERS]       # the twenty residues' logit columns, from the vocabulary order
+COND = torch.tensor([[0, 0, 0], [1, 2, 1]], dtype=torch.long)                    # two DISTINCT rows in every table (3 families, 4 bins, 3 assays)
+
+# Clean native rows, written token by token. ids: <cls> 0, <pad> 1, <eos> 2; residues A 5, C 23, D 13, W 22, Y 19.
+ROWS = {
+    SINGLE: {"paired": [0, 5, 23, 2, 0, 22, 2],                                   # <cls> A C <eos> <cls> W <eos>
+             "heavy_only": [0, 13, 19, 2, 1, 1, 1],                               # <cls> D Y <eos> <pad> <pad> <pad>
+             "heavy_only_unpadded": [0, 13, 19, 2]},                              # <cls> D Y <eos>
+    LEGACY: {"paired": [0, 5, 23, 2, 2, 0, 22, 2],                                # <cls> A C <eos> <eos> <cls> W <eos>
+             "heavy_only": [0, 13, 19, 2, 2, 1, 1, 1],                            # <cls> D Y <eos> <eos> <pad> <pad> <pad>
+             "heavy_only_unpadded": [0, 13, 19, 2, 2]},                           # <cls> D Y <eos> <eos>
+}
+FORMS = ("paired", "heavy_only", "heavy_only_unpadded")
+# A longer paired row to damage: <cls> A C D <eos> [<eos>] <cls> W Y <eos>; the index of one heavy (C) and one light (Y) residue in it.
+GOOD = {SINGLE: [0, 5, 23, 13, 2, 0, 22, 19, 2], LEGACY: [0, 5, 23, 13, 2, 2, 0, 22, 19, 2]}
+RESIDUE_AT = {SINGLE: {"heavy": 2, "light": 7}, LEGACY: {"heavy": 2, "light": 8}}
+# Every id that is not <cls>/<pad>/<eos>/one of the twenty residues, by the name the vocabulary gives it (33 and up, and negatives, are not ids).
+BAD_IDS = {"unk": 3, "X": 24, "B": 25, "U": 26, "Z": 27, "O": 28, "dot": 29, "dash": 30, "null_1": 31, "mask": 32,
+           "first_out_of_range": 33, "far_out_of_range": 1000, "negative": -1}
+# Structurally damaged versions of a paired row, hand-written for each layout. Each is invalid for its OWN layout's grammar.
+STRUCTURAL = {
+    SINGLE: {
+        "missing_leading_cls": [5, 23, 2, 0, 22, 2],
+        "missing_heavy_eos": [0, 5, 23, 0, 22, 2],
+        "missing_closing_eos": [0, 5, 23, 2, 0, 22],
+        "double_eos_between_chains": [0, 5, 23, 2, 2, 0, 22, 2],
+        "extra_trailing_eos": [0, 5, 23, 2, 0, 22, 2, 2],
+        "empty_heavy_chain": [0, 2, 0, 22, 2],
+        "empty_light_chain": [0, 5, 23, 2, 0, 2],
+        "light_cls_dropped": [0, 5, 23, 2, 22, 2],
+        "third_chain": [0, 5, 23, 2, 0, 22, 2, 0, 19, 2],
+        "all_pad": [1, 1, 1, 1, 1, 1, 1],
+        "pad_inside_heavy_chain": [0, 5, 1, 23, 2, 0, 22, 2],
+        "pad_between_chains": [0, 5, 23, 2, 1, 0, 22, 2],
+        "leading_pad": [1, 0, 5, 23, 2, 0, 22, 2],
+        "residue_after_trailing_pad": [0, 5, 23, 2, 0, 22, 2, 1, 5],
+        "cls_inside_chain": [0, 5, 0, 23, 2],
+        "eos_inside_chain": [0, 5, 2, 23, 2],
+        "heavy_only_without_eos": [0, 13, 19, 1, 1, 1],
+        "lone_cls": [0],
+        "no_delimiters": [5, 23, 13],
+    },
+    LEGACY: {
+        "missing_leading_cls": [5, 23, 2, 2, 0, 22, 2],
+        "single_eos_between_chains": [0, 5, 23, 2, 0, 22, 2],
+        "triple_eos_between_chains": [0, 5, 23, 2, 2, 2, 0, 22, 2],
+        "missing_closing_eos": [0, 5, 23, 2, 2, 0, 22],
+        "extra_trailing_eos": [0, 5, 23, 2, 2, 0, 22, 2, 2],
+        "empty_heavy_chain": [0, 2, 2, 0, 22, 2],
+        "empty_light_chain": [0, 5, 23, 2, 2, 0, 2],
+        "light_cls_dropped": [0, 5, 23, 2, 2, 22, 2],
+        "third_chain": [0, 5, 23, 2, 2, 0, 22, 2, 0, 19, 2],
+        "all_pad": [1, 1, 1, 1, 1, 1, 1, 1],
+        "pad_inside_heavy_chain": [0, 5, 1, 23, 2, 2, 0, 22, 2],
+        "pad_between_the_two_eos": [0, 5, 23, 2, 1, 2, 0, 22, 2],
+        "pad_between_chains": [0, 5, 23, 2, 2, 1, 0, 22, 2],
+        "leading_pad": [1, 0, 5, 23, 2, 2, 0, 22, 2],
+        "residue_after_trailing_pad": [0, 5, 23, 2, 2, 0, 22, 2, 1, 5],
+        "cls_inside_chain": [0, 5, 0, 23, 2, 2],
+        "heavy_only_with_one_eos": [0, 13, 19, 2, 1, 1, 1],
+        "lone_cls": [0],
+        "no_delimiters": [5, 23, 13],
+    },
+}
+
+
+def native_model(layout, *, lora=None, conditioned_model=False, checkpointing=False, weighting="constant", timesteps=4, seed=1):
+    """A tiny REAL model on CPU in fp32 with dropout 0. ``conditioned_model=False`` is a model that has no condition tables at all."""
+    native = dplm.NativeDPLM.random_init(tiny_config(), seed=seed, std=0.3)
+    torch.manual_seed(seed)
+    model = dplm.ConditionedDPLM(native, SPEC if conditioned_model else None, token_layout=layout, lora=lora,
+                                 activation_checkpointing=checkpointing,
+                                 diffusion={"num_timesteps": timesteps, "weighting": weighting, "decode_steps": 3})
+    assert model._device().type == "cpu"                                              # these tests state their device; none selects CUDA
+    return model
+
+
+def perturb_adapters(model, *, seed):
+    """Nonzero LoRA B. A fresh adapter is an exact no-op, and with B = 0 every A gradient is exactly zero (hiding a lost A gradient)."""
+    generator = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for module in model.native.lora_modules().values():
+            module.lora_B.copy_(torch.randn(module.lora_B.shape, generator=generator) * 0.2)
+
+
+def stacked(*rows):
+    """A rectangular batch: each row right-padded with ``<pad>`` (1) to the longest. Right padding cannot make an invalid row valid."""
+    width = max(len(row) for row in rows)
+    return [list(row) + [1] * (width - len(row)) for row in rows]
+
+
+def raw(tensor):
+    return tensor.detach().cpu().contiguous().numpy().tobytes()
+
+
+class UntouchedRng:
+    """A generator that fails the test the moment anything draws from it: a refusal must come BEFORE the generator is consumed."""
+
+    def integers(self, *args, **kwargs):
+        raise AssertionError("rng.integers was drawn from before the batch was validated")
+
+    def random(self, *args, **kwargs):
+        raise AssertionError("rng.random was drawn from before the batch was validated")
+
+
+class RecordingDraws:
+    """A numpy-``Generator`` double: replays fixed timesteps and uniforms and records the ORDER of its two draws (``FixedDraws`` compatible)."""
+
+    def __init__(self, timesteps, uniform, *, num_timesteps):
+        self.timesteps, self.uniform, self.num_timesteps, self.calls = np.array(timesteps), np.array(uniform, dtype=np.float64), num_timesteps, []
+
+    def integers(self, low, high, size):
+        assert (low, high, size) == (1, self.num_timesteps + 1, len(self.timesteps))
+        self.calls.append("integers")
+        return self.timesteps.copy()
+
+    def random(self, shape):
+        assert shape == self.uniform.shape
+        self.calls.append("random")
+        return self.uniform.copy()
+
+
+def forbid_forward(monkeypatch, model):
+    """Make any forward fail loudly, so a refusal that only happens AFTER the trunk ran cannot pass."""
+    def boom(*args, **kwargs):
+        raise AssertionError("the trunk ran on a batch that was never validated")
+    monkeypatch.setattr(model, "forward_native_ids", boom)
+    monkeypatch.setattr(model, "logits_native_ids", boom)
+
+
+def assert_second_row_refused(monkeypatch, layout, damaged):
+    """A valid row first and ``damaged`` second: a ``ValueError`` naming Row 1 and the declared layout, with rng and trunk untouched."""
+    dplm._require_native_layout_rows(stacked(GOOD[layout], GOOD[layout]), token_layout=layout)      # positive control: row 0 is fine
+    model = native_model(layout)
+    forbid_forward(monkeypatch, model)
+    with pytest.raises(ValueError) as caught:
+        model.diffusion_loss_native_ids(stacked(GOOD[layout], damaged), rng=UntouchedRng())
+    message = str(caught.value)
+    assert "Row 1 " in message and repr(layout) in message and "Row 0 " not in message
+
+
+# -- 1. boundary and refusal order -------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_the_native_boundary_accepts_paired_and_heavy_only_rows_of_the_matching_layout_unchanged(layout):
+    """Contract: a complete row of the declared layout passes and reaches the loss as the very ids given (nothing translated)."""
+    model = native_model(layout)
+    rows = ROWS[layout]
+    for batch in (stacked(rows["paired"], rows["heavy_only"]), [rows["paired"]], [rows["heavy_only"]], [rows["heavy_only_unpadded"]]):
+        checked = dplm._require_native_layout_rows(batch, token_layout=layout)
+        assert checked.dtype == torch.long and checked.tolist() == batch
+        loss, diagnostics = model.diffusion_loss_native_ids(batch, rng=np.random.default_rng(0))
+        assert loss.dim() == 0 and bool(torch.isfinite(loss)) and diagnostics["num_timesteps"] == 4          # SMOKE: the entry point ran
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+@pytest.mark.parametrize("convert", [
+    lambda rows: torch.tensor(rows, dtype=torch.int32), lambda rows: torch.tensor(rows, dtype=torch.uint8),
+    lambda rows: np.array(rows, dtype=np.int64), lambda rows: np.array(rows, dtype=np.uint8),
+    lambda rows: [[np.int64(v) for v in row] for row in rows], lambda rows: tuple(tuple(row) for row in rows), lambda rows: rows],
+    ids=["int32_tensor", "uint8_tensor", "int64_array", "uint8_array", "list_of_numpy_ints", "tuple_of_tuples", "list_of_lists"])
+def test_every_integer_container_is_accepted_and_returned_as_one_long_tensor(layout, convert):
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    checked = dplm._require_native_layout_rows(convert(want), token_layout=layout)
+    assert checked.dtype == torch.long and checked.tolist() == want
+
+
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_each_row_form_of_the_opposite_layout_is_refused(layout, form, monkeypatch):
+    """Cross-layout rows: single_eos and legacy_double_eos rows are never interchangeable, alone or as the second row of a batch."""
+    other = LEGACY if layout == SINGLE else SINGLE
+    assert_second_row_refused(monkeypatch, layout, ROWS[other][form])
+    model = native_model(layout)
+    forbid_forward(monkeypatch, model)
+    with pytest.raises(ValueError, match=f"Row 0 is not a complete '{layout}' native row"):
+        model.diffusion_loss_native_ids([ROWS[other][form]], rng=UntouchedRng())
+
+
+@pytest.mark.parametrize("chain", ["heavy", "light"])
+@pytest.mark.parametrize("name,bad", list(BAD_IDS.items()), ids=list(BAD_IDS))
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_a_non_canonical_id_in_the_second_row_is_refused_before_anything_runs(layout, name, bad, chain, monkeypatch):
+    """Only the twenty canonical residues (plus the three delimiters) may appear; <mask> in particular is added by the corruption, never given."""
+    damaged = list(GOOD[layout])
+    assert damaged[RESIDUE_AT[layout][chain]] in dplm.DPLM_CANONICAL_IDS                # the position really held a residue
+    damaged[RESIDUE_AT[layout][chain]] = bad
+    assert_second_row_refused(monkeypatch, layout, damaged)
+
+
+@pytest.mark.parametrize("layout,name", [pytest.param(layout, name, id=f"{layout}-{name}")
+                                          for layout in (SINGLE, LEGACY) for name in STRUCTURAL[layout]])
+def test_a_structurally_malformed_second_row_is_refused_before_anything_runs(layout, name, monkeypatch):
+    assert_second_row_refused(monkeypatch, layout, STRUCTURAL[layout][name])
+
+
+def container_faults(layout):
+    """``{name: (input, message pattern)}``. Several of these WOULD be a valid batch if cast to ``torch.long`` first (0/False/0.0 is <cls>)."""
+    good = stacked(GOOD[layout], GOOD[layout])
+    first = good[0]
+    return {
+        "rank_0_tensor": (torch.tensor(5), "2-D"),
+        "rank_1_tensor": (torch.tensor(first), "2-D"),
+        "rank_3_tensor": (torch.tensor(good)[None], "2-D"),
+        "rank_1_list": (list(first), "2-D"),
+        "rank_3_list": ([good], "must be integers"),
+        "rows_that_are_tensors": ([torch.tensor(first), torch.tensor(first)], "2-D"),
+        "zero_rows_tensor": (torch.zeros((0, len(first)), dtype=torch.long), "B > 0"),
+        "zero_columns_tensor": (torch.zeros((2, 0), dtype=torch.long), "B > 0"),
+        "zero_rows_array": (np.zeros((0, len(first)), dtype=np.int64), "B > 0"),
+        "empty_list": ([], "B > 0"),
+        "empty_rows_list": ([[], []], "L > 0"),
+        "bool_tensor": (torch.tensor(good, dtype=torch.bool), "integer tensor"),
+        "float32_tensor": (torch.tensor(good, dtype=torch.float32), "integer tensor"),
+        "float64_array": (np.array(good, dtype=np.float64), "integer array"),
+        "bool_array": (np.array(good, dtype=np.bool_), "integer array"),
+        "timedelta_array": (np.array(good, dtype="timedelta64[ns]"), "integer array"),
+        "object_array": (np.array(good, dtype=object), "integer array"),
+        "ragged_list": ([first, good[1][:-1]], "ragged"),
+        "bool_element": ([[False] + first[1:], good[1]], "must be integers"),
+        "integral_float_element": ([[0.0] + first[1:], good[1]], "must be integers"),
+        "numpy_bool_element": ([[np.bool_(False)] + first[1:], good[1]], "must be integers"),
+        "numpy_timedelta_element": ([[np.timedelta64(0, "ns")] + first[1:], good[1]], "must be integers"),
+        "string_element": ([["0"] + first[1:], good[1]], "must be integers"),
+        "none_element": ([[None] + first[1:], good[1]], "must be integers"),
+        "string_input": ("0,5,23", r"integer torch\.Tensor"),
+        "none_input": (None, r"integer torch\.Tensor"),
+        "dict_input": ({"tokens": good}, r"integer torch\.Tensor"),
+    }
+
+
+@pytest.mark.parametrize("fault", sorted(container_faults(SINGLE)))
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_a_wrongly_typed_shaped_or_empty_batch_is_refused_before_anything_runs(layout, fault, monkeypatch):
+    dplm._require_native_layout_rows(stacked(GOOD[layout], GOOD[layout]), token_layout=layout)      # positive control: the same ids are valid
+    batch, pattern = container_faults(layout)[fault]
+    model = native_model(layout)
+    forbid_forward(monkeypatch, model)
+    with pytest.raises(ValueError, match=pattern):
+        model.diffusion_loss_native_ids(batch, rng=UntouchedRng())
+
+
+def test_an_unknown_layout_is_refused_by_the_native_row_check():
+    with pytest.raises(ValueError, match="token_layout must be one of"):
+        dplm._require_native_layout_rows([ROWS[SINGLE]["paired"]], token_layout="double_eos")
+
+
+def test_a_public_pipe_replaced_by_the_closing_marker_is_refused_on_the_original_public_ids():
+    """``|`` and ``>`` both translate to <eos>, so the damaged public row becomes EXACTLY a valid legacy native row: only a check on the
+    original public ids can refuse it, and the native entry point (which cannot know) rightly accepts the translated row."""
+    model = native_model(LEGACY)
+    good = list(serial.ablang_token_ids(paired(), masked_sites=()))
+    alias = list(good)
+    alias[alias.index(serial.ABLANG_SEP_ID)] = serial.ABLANG_END_ID
+    assert alias != good
+    assert torch.equal(dplm.ablang_to_dplm(torch.tensor([alias])), dplm.ablang_to_dplm(torch.tensor([good])))      # identical translated ids
+    with pytest.raises(ValueError, match="legacy_double_eos public layout"):
+        model.diffusion_loss(torch.tensor([alias]), rng=UntouchedRng())
+    model.diffusion_loss(torch.tensor([good]), rng=np.random.default_rng(0))                                       # positive control
+    model.diffusion_loss_native_ids(dplm.ablang_to_dplm(torch.tensor([alias])), rng=np.random.default_rng(0))      # the native boundary accepts it
+
+
+def test_the_public_loss_keeps_its_refusal_order_layout_then_public_shape_then_mask():
+    """Order is part of the contract: the single_eos refusal precedes inspecting ids, and the public row shape precedes the <mask> refusal."""
+    with pytest.raises(ValueError, match="public AbLang-id methods"):
+        native_model(SINGLE).diffusion_loss(torch.tensor([[99, -3]]), rng=UntouchedRng())      # garbage ids: the layout refusal still wins
+    legacy = native_model(LEGACY)
+    good = list(serial.ablang_token_ids(paired(), masked_sites=()))
+    masked = list(good)
+    masked[3] = serial.ABLANG_MASK_ID
+    with pytest.raises(ValueError, match="already holds <mask>"):
+        legacy.diffusion_loss(torch.tensor([masked]), rng=UntouchedRng())
+    both = list(masked)
+    both[both.index(serial.ABLANG_SEP_ID)] = serial.ABLANG_END_ID                                # masked AND the wrong public shape
+    with pytest.raises(ValueError, match="legacy_double_eos public layout"):
+        legacy.diffusion_loss(torch.tensor([both]), rng=UntouchedRng())
+
+
+def test_only_the_training_entry_point_is_strict_corrupted_rows_still_reach_the_trunk():
+    """A corrupted row (it holds <mask>) is refused by the loss and still answered by the native forward methods."""
+    model = native_model(SINGLE)
+    corrupted = [[0, 5, 23, 2, 0, 32, 2], [0, 32, 32, 2, 1, 1, 1]]
+    with pytest.raises(ValueError, match="Row 0 is not a complete 'single_eos' native row"):
+        model.diffusion_loss_native_ids(corrupted, rng=UntouchedRng())
+    assert model.logits_native_ids(torch.tensor(corrupted)).shape == (2, 7, dplm.DPLM_VOCAB_SIZE)
+    assert model.forward_native_ids(torch.tensor(corrupted))["last_hidden_state"].shape == (2, 7, model.hidden_size)
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_the_encoders_existing_position_limit_applies_to_the_padded_width(layout):
+    """No new limit: the same row padded to the limit fits and one pad wider raises the encoder's own error (the row's content is unchanged)."""
+    limit = tiny_config().max_position_embeddings
+    unpadded = ROWS[layout]["heavy_only_unpadded"]
+    model = native_model(layout)
+    model.diffusion_loss_native_ids([unpadded + [1] * (limit - len(unpadded))], rng=np.random.default_rng(0))
+    with pytest.raises(ValueError, match=f"exceeds the model's {limit} positions"):
+        model.diffusion_loss_native_ids([unpadded + [1] * (limit + 1 - len(unpadded))], rng=np.random.default_rng(0))
+
+
+# -- 2. the hand-computed objective and the full logit gradient ------------------------------------------------------------------------------
+#
+# T = 4, timesteps t = (1, 3), so the corruption thresholds are t/T = 0.25 and 0.75. Rows (single_eos):
+#   row 0  <cls> A C <eos> <cls> W <eos>          uniforms 0, 0.25, 0.99, 0, 0, 0.125, 0   -> A: 0.25 < 0.25 is FALSE (strict), C: 0.99, W: 0.125 < 0.25 TRUE
+#   row 1  <cls> D Y <eos> <pad> <pad> <pad>      uniforms 0, 0.25, 0.5,  0, 0, 0,     0   -> D: 0.25 < 0.75, Y: 0.5 < 0.75 both TRUE
+# Specials and pads draw 0 (below both thresholds) and must still never be corrupted. So exactly W, D, Y are masked: 3 active of 5 eligible.
+# The logits give the true residue at W, D, Y the canonical probabilities 1/2, 1/4, 1/8 (the other 19 share the rest equally) and every
+# noncanonical column a huge logit, which must never enter the twenty-way normaliser.
+#   constant weighting, w = (1, 1, 1):    loss = -(ln 1/2 + ln 1/4 + ln 1/8) / 3 = (1 + 2 + 3) ln 2 / 3 = 2 ln 2
+#   linear weighting, w = (T-(t-1))/T = (1, 1/2, 1/2):  loss = (1 + 1/2 * 2 + 1/2 * 3) ln 2 / 3 = 3.5 ln 2 / 3 = 7 ln 2 / 6
+# A per-row mean, a divisor of 5 (eligible), a 2-row divisor, `<=` instead of `<`, one shared timestep, a t/T weight or an un-restricted
+# softmax each give a different number or a different forwarded tensor.
+
+ORACLE_CLEAN = [[0, 5, 23, 2, 0, 22, 2], [0, 13, 19, 2, 1, 1, 1]]
+ORACLE_FORWARDED = [[0, 5, 23, 2, 0, 32, 2], [0, 32, 32, 2, 1, 1, 1]]
+ORACLE_T = [1, 3]
+ORACLE_UNIFORM = [[0.0, 0.25, 0.99, 0.0, 0.0, 0.125, 0.0], [0.0, 0.25, 0.5, 0.0, 0.0, 0.0, 0.0]]
+# (row, position, true residue, the probability the logits give it, hand weight under constant / linear weighting)
+ORACLE_TARGETS = [(0, 5, "W", 1 / 2, {"constant": 1.0, "linear": 1.0}),
+                  (1, 1, "D", 1 / 4, {"constant": 1.0, "linear": 0.5}),
+                  (1, 2, "Y", 1 / 8, {"constant": 1.0, "linear": 0.5})]
+DIAGNOSTIC_KEYS = {"active_targets", "corrupted_fraction", "mean_timestep", "num_timesteps", "weighting", "objective"}
+
+
+def oracle_logits():
+    values = torch.full((2, 7, dplm.DPLM_VOCAB_SIZE), 100.0)                           # every noncanonical column is huge
+    values[..., CANONICAL_COLUMNS] = math.log(1 / 20)
+    for row, position, residue, probability, _ in ORACLE_TARGETS:
+        values[row, position, CANONICAL_COLUMNS] = math.log((1 - probability) / 19)
+        values[row, position, dplm.DPLM_VOCAB.index(residue)] = math.log(probability)
+    return values
+
+
+def oracle_gradient(weighting):
+    """d loss / d logit: at an active position with weight w, canonical column j gets w * (p_j - 1[j is true]) / 3; all else is exactly zero."""
+    expected = torch.zeros(2, 7, dplm.DPLM_VOCAB_SIZE)
+    for row, position, residue, probability, weights in ORACLE_TARGETS:
+        expected[row, position, CANONICAL_COLUMNS] = weights[weighting] * ((1 - probability) / 19) / 3
+        expected[row, position, dplm.DPLM_VOCAB.index(residue)] = weights[weighting] * (probability - 1) / 3
+    return expected
+
+
+@pytest.mark.parametrize("weighting,expected_loss", [("constant", 2 * math.log(2)), ("linear", 7 * math.log(2) / 6)])
+def test_the_native_objective_equals_the_hand_computed_loss_with_its_full_logit_gradient(monkeypatch, weighting, expected_loss):
+    model = native_model(SINGLE, weighting=weighting)
+    logits = oracle_logits().requires_grad_()
+    forwarded = []
+
+    def fixed_network(corrupted, *, condition_indices):
+        forwarded.append(corrupted.clone())
+        assert torch.equal(condition_indices, COND)                                    # the caller's conditions reach the forward unchanged
+        return logits
+
+    monkeypatch.setattr(model, "logits_native_ids", fixed_network)
+    rng = RecordingDraws(ORACLE_T, ORACLE_UNIFORM, num_timesteps=4)
+    loss, diagnostics = model.diffusion_loss_native_ids(ORACLE_CLEAN, rng=rng, condition_indices=COND)
+    assert rng.calls == ["integers", "random"]                                         # the timesteps first, then ONE (B, L) grid of uniforms
+    assert len(forwarded) == 1 and torch.equal(forwarded[0], torch.tensor(ORACLE_FORWARDED))      # exactly W, D, Y masked; A (equality) is not
+    assert loss.item() == pytest.approx(expected_loss, rel=1e-5)
+    assert set(diagnostics) == DIAGNOSTIC_KEYS                                         # the compatibility contract: these six, no token_layout
+    assert diagnostics["active_targets"] == 3 and diagnostics["corrupted_fraction"] == 3 / 5
+    assert diagnostics["mean_timestep"] == 2.0 and diagnostics["num_timesteps"] == 4 and diagnostics["weighting"] == weighting
+    assert diagnostics["objective"].startswith("sum over corrupted positions of weight(t)")
+    loss.backward()
+    expected = oracle_gradient(weighting)
+    torch.testing.assert_close(logits.grad, expected, rtol=1e-5, atol=1e-7)
+    assert int(torch.count_nonzero(logits.grad[expected == 0])) == 0                   # every other logit, including all noncanonical ones: exactly 0
+
+
+# -- 3. a real model, with and without activation checkpointing ------------------------------------------------------------------------------
+
+def count_layer_entries(model):
+    """Per-layer count of forward ENTRIES (a pre-hook, so a recompute that stops early still counts)."""
+    counts = [0] * model.config.num_hidden_layers
+    for index, layer in enumerate(model.native.esm.encoder.layer):
+        layer.register_forward_pre_hook(lambda module, args, index=index: counts.__setitem__(index, counts[index] + 1))
+    return counts
+
+
+def hand_formed_loss(model, condition_indices):
+    """The linear-weighted objective of the oracle rows, formed directly from three residue probabilities and hand weights (no loss helper)."""
+    logits = model.logits_native_ids(torch.tensor(ORACLE_FORWARDED), condition_indices=condition_indices)
+    probabilities = torch.softmax(logits[..., CANONICAL_COLUMNS].float(), dim=-1)
+    picks = [(0, 5, "W", 1.0), (1, 1, "D", 0.5), (1, 2, "Y", 0.5)]                     # weights (T - (t - 1)) / T at t = 1, 3 and T = 4
+    return -sum(weight * torch.log(probabilities[row, position, CANONICAL_LETTERS.index(residue)])
+                for row, position, residue, weight in picks) / 3
+
+
+@pytest.mark.parametrize("conditioned_model", [False, True], ids=["unconditioned", "conditioned"])
+@pytest.mark.parametrize("lora", [None, LORA], ids=["full_ft", "lora"])
+def test_the_checkpointed_native_loss_matches_an_uncheckpointed_reference_and_really_recomputes(lora, conditioned_model):
+    """The flag must change HOW the layers run (each re-entered in backward), not WHAT is computed (same loss, same named gradients)."""
+    reference = native_model(SINGLE, lora=lora, conditioned_model=conditioned_model, weighting="linear")
+    if conditioned_model:
+        randomise_tables(reference, std=0.4, seed=7)                                   # nonzero, distinct rows in all three tables
+    perturb_adapters(reference, seed=11)
+    checkpointed = native_model(SINGLE, lora=lora, conditioned_model=conditioned_model, checkpointing=True, weighting="linear")
+    checkpointed.load_state_dict(reference.state_dict())
+    reference.train()
+    checkpointed.train()
+    condition_indices = COND if conditioned_model else None
+    layers = reference.config.num_hidden_layers
+    reference_entries, checkpointed_entries = count_layer_entries(reference), count_layer_entries(checkpointed)
+
+    reference_loss = hand_formed_loss(reference, condition_indices)
+    reference_loss.backward()
+    assert reference_entries == [1] * layers                                           # the control: nothing is recomputed without the flag
+
+    rng = RecordingDraws(ORACLE_T, ORACLE_UNIFORM, num_timesteps=4)
+    loss, diagnostics = checkpointed.diffusion_loss_native_ids(ORACLE_CLEAN, rng=rng, condition_indices=condition_indices)
+    assert checkpointed_entries == [1] * layers and diagnostics["active_targets"] == 3     # one forward through every layer
+    loss.backward()
+    assert checkpointed_entries == [2] * layers                                        # backward re-ran every checkpointed layer exactly once
+    assert rng.calls == ["integers", "random"]                                         # ...and never the corruption: the draws were not repeated
+    torch.testing.assert_close(loss.detach(), reference_loss.detach(), rtol=1e-5, atol=1e-6)
+
+    reference_grads = {name: p.grad for name, p in reference.named_parameters()}
+    checkpointed_grads = {name: p.grad for name, p in checkpointed.named_parameters()}
+    assert reference_grads.keys() == checkpointed_grads.keys()
+    for name, expected_grad in reference_grads.items():
+        assert (expected_grad is None) == (checkpointed_grads[name] is None), name
+        if expected_grad is not None:
+            torch.testing.assert_close(checkpointed_grads[name], expected_grad, rtol=1e-4, atol=1e-6, msg=name)
+    if lora is None:
+        assert all(p.requires_grad for p in checkpointed.parameters())
+        assert float(checkpointed_grads["native.esm.encoder.layer.0.intermediate.dense.weight"].abs().sum()) > 0.0
+    else:
+        adapters = {name: g for name, g in checkpointed_grads.items() if ".lora_A" in name or ".lora_B" in name}
+        assert len(adapters) == 2 * len(dplm.LORA_TARGETS) * layers and all(g is not None for g in adapters.values())
+        assert any(float(g.abs().sum()) > 0.0 for name, g in adapters.items() if ".lora_A" in name)       # observable only because B is nonzero
+        assert any(float(g.abs().sum()) > 0.0 for name, g in adapters.items() if ".lora_B" in name)
+        frozen = [name for name, p in checkpointed.named_parameters() if not p.requires_grad]
+        assert frozen and all(checkpointed_grads[name] is None for name in frozen)      # the frozen base gets no gradient
+    if conditioned_model:
+        for table, selected in (("condition_family", [0, 1]), ("condition_bin", [0, 2]), ("condition_assay", [0, 1])):
+            grad = checkpointed_grads[f"{table}.weight"]
+            unselected = [row for row in range(grad.shape[0]) if row not in selected]
+            assert unselected and all(float(grad[row].abs().sum()) > 0.0 for row in selected), table
+            assert all(float(grad[row].abs().sum()) == 0.0 for row in unselected), table
+    else:
+        assert all(checkpointed_grads[f"condition_{kind}.weight"] is None for kind in ("family", "bin", "assay"))
+
+
+# -- 4. zero active targets -----------------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("lora", [None, LORA], ids=["full_ft", "lora"])
+def test_zero_active_targets_is_an_attached_exact_zero_with_an_allocated_zero_logit_gradient(lora, monkeypatch):
+    """t = (1, 2) < T = 4 gives thresholds 0.25 and 0.5; every eligible uniform is 0.99, above them. Specials and pads draw 0 (below both)
+    and must stay unmasked. A detached ``torch.zeros(())`` would raise on backward; the zero must stay attached to the executed forward."""
+    model = native_model(SINGLE, lora=lora, conditioned_model=True)
+    randomise_tables(model, std=0.4, seed=7)
+    perturb_adapters(model, seed=11)
+    model.train()
+    forwarded, logits_seen = [], []
+    real = model.logits_native_ids
+
+    def spy(tokens, **kwargs):
+        forwarded.append(tokens.clone())
+        out = real(tokens, **kwargs)
+        out.retain_grad()
+        logits_seen.append(out)
+        return out
+
+    monkeypatch.setattr(model, "logits_native_ids", spy)
+    uniform = [[0.0, 0.99, 0.99, 0.0, 0.0, 0.99, 0.0], [0.0, 0.99, 0.99, 0.0, 0.0, 0.0, 0.0]]
+    rng = RecordingDraws([1, 2], uniform, num_timesteps=4)
+    loss, diagnostics = model.diffusion_loss_native_ids(ORACLE_CLEAN, rng=rng, condition_indices=COND)
+    assert rng.calls == ["integers", "random"]                                         # the draws are consumed even when nothing is corrupted
+    assert len(forwarded) == 1 and torch.equal(forwarded[0], torch.tensor(ORACLE_CLEAN))      # nothing was masked
+    assert diagnostics["active_targets"] == 0 and diagnostics["corrupted_fraction"] == 0.0 and diagnostics["mean_timestep"] == 1.5
+    assert loss.shape == () and loss.requires_grad and loss.item() == 0.0
+    loss.backward()
+    grad = logits_seen[0].grad
+    assert grad is not None and grad.shape == (2, 7, dplm.DPLM_VOCAB_SIZE) and int(torch.count_nonzero(grad)) == 0
+    parameter_grads = [p.grad for p in model.parameters() if p.grad is not None]
+    assert parameter_grads and all(int(torch.count_nonzero(g)) == 0 for g in parameter_grads)
+
+
+# -- 5. bit-exact equivalence with the public path -------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("weighting", ["constant", "linear"])
+@pytest.mark.parametrize("lora", [None, LORA], ids=["full_ft", "lora"])
+def test_the_native_loss_is_bit_identical_to_the_public_loss_on_the_translated_batch(lora, weighting):
+    """Same weights, same generator state, same batch: the two entry points must agree byte for byte in the loss, the diagnostics, the
+    generator's end state and every parameter gradient. (Test 2 supplies the independent oracle for an error both paths would share.)"""
+    public_model = native_model(LEGACY, lora=lora, conditioned_model=True, weighting=weighting, timesteps=6)
+    randomise_tables(public_model, std=0.4, seed=7)
+    perturb_adapters(public_model, seed=11)
+    native_twin = native_model(LEGACY, lora=lora, conditioned_model=True, weighting=weighting, timesteps=6)
+    native_twin.load_state_dict(public_model.state_dict())
+    public_model.train()
+    native_twin.train()
+    long_row = list(serial.ablang_token_ids(paired(), masked_sites=()))                # <VH>|<VL>, 25 tokens
+    short_row = list(serial.ablang_token_ids(heavy_only(), masked_sites=()))           # <VH>|, 16 tokens, then 9 pads
+    public = torch.tensor([long_row, short_row + [serial.ABLANG_PAD_ID] * (len(long_row) - len(short_row))])
+    native = dplm.ablang_to_dplm(public)
+    initial = np.random.default_rng(123).bit_generator.state
+    rng_public, rng_native = np.random.default_rng(123), np.random.default_rng(123)
+    assert rng_public.bit_generator.state == rng_native.bit_generator.state == initial
+
+    loss_public, diagnostics_public = public_model.diffusion_loss(public, rng=rng_public, condition_indices=COND)
+    loss_native, diagnostics_native = native_twin.diffusion_loss_native_ids(native, rng=rng_native, condition_indices=COND)
+    assert loss_public.dtype == loss_native.dtype == torch.float32 and raw(loss_public) == raw(loss_native)
+    assert diagnostics_public == diagnostics_native and diagnostics_public["active_targets"] > 0       # non-vacuous: something was corrupted
+    assert rng_public.bit_generator.state == rng_native.bit_generator.state and rng_public.bit_generator.state != initial
+    loss_public.backward()
+    loss_native.backward()
+    grads_public = {name: p.grad for name, p in public_model.named_parameters()}
+    grads_native = {name: p.grad for name, p in native_twin.named_parameters()}
+    assert grads_public.keys() == grads_native.keys()
+    assert any(g is not None and int(torch.count_nonzero(g)) > 0 for g in grads_public.values())
+    for name, grad in grads_public.items():
+        assert (grad is None) == (grads_native[name] is None), name
+        if grad is not None:
+            assert grad.dtype == grads_native[name].dtype and raw(grad) == raw(grads_native[name]), name
