@@ -1328,6 +1328,47 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
     dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
     assert bulk_events == [17] and bulk_seeds == [10, 20] and torch.equal(torch.random.get_rng_state(), before_cpu)
 
+    # Case 2c: Backend with manual_seed_all + indexed get_rng_state(dev=None) + current-device-only set_rng_state(st) (NO 2-arg setter)
+    # MUST NOT select manual_seed_all (which would fail on set_rng_state(st, dev) in finally); it uses backend.device(...) when complete
+    # and fails closed before seeding when backend.device(...) is absent.
+    mixed_cur = [0]
+    mixed_seeds = [101, 251]
+    mixed_events = []
+
+    @contextlib.contextmanager
+    def switch_mixed(target):
+        prev = mixed_cur[0]
+        mixed_cur[0] = target.index
+        try:
+            yield
+        finally:
+            mixed_cur[0] = prev
+
+    fake_mixed_ctx = types.SimpleNamespace(
+        device=switch_mixed,
+        device_count=lambda: 2,
+        get_rng_state=lambda dev=None: mixed_seeds[mixed_cur[0] if dev is None else dev],
+        set_rng_state=lambda st: mixed_seeds.__setitem__(mixed_cur[0], st),
+        manual_seed=lambda s: (mixed_events.append((mixed_cur[0], s)), mixed_seeds.__setitem__(mixed_cur[0], s)),
+        manual_seed_all=lambda s: (_ for _ in ()).throw(AssertionError("must not call manual_seed_all without 2-arg set_rng_state")),
+    )
+    monkeypatch.setattr(torch, "_fake_mixed_ctx", fake_mixed_ctx, raising=False)
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_mixed_ctx", 1) if a == (0,) and not kw else real_empty(*a, **kw))
+    dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+    assert mixed_events == [(1, 17)] and mixed_seeds == [101, 251] and torch.equal(torch.random.get_rng_state(), before_cpu)
+
+    fake_mixed_noctx = types.SimpleNamespace(
+        device_count=lambda: 2,
+        get_rng_state=lambda dev: mixed_seeds[dev],
+        set_rng_state=lambda st: mixed_seeds.__setitem__(0, st),
+        manual_seed_all=lambda s: (_ for _ in ()).throw(AssertionError("must fail closed before calling manual_seed_all")),
+    )
+    monkeypatch.setattr(torch, "_fake_mixed_noctx", fake_mixed_noctx, raising=False)
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_mixed_noctx", 1) if a == (0,) and not kw else real_empty(*a, **kw))
+    with pytest.raises(RuntimeError, match="cannot reproducibly seed and restore"):
+        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+    assert mixed_seeds == [101, 251] and torch.equal(torch.random.get_rng_state(), before_cpu)
+
     # Case 3: backend with manual_seed/get/set but NO device_count and NO backend.device MUST fail closed (never assume 1 device!)
     ambig_seeds = [101, 251]
     fake_ambig = types.SimpleNamespace(

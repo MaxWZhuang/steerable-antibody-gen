@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import inspect
 import json
 import math
 import numbers
@@ -970,12 +971,35 @@ class NativeDPLM:
             else:
                 index = None
             default_gens = getattr(backend, "default_generators", None)
-            has_single = all(hasattr(backend, attr) for attr in ("get_rng_state", "set_rng_state", "manual_seed"))
-            has_documented_all = all(
-                hasattr(backend, attr) for attr in ("get_rng_state", "set_rng_state", "manual_seed_all", "device_count")
+
+            def _accepts_args(fn, n_args):
+                try:
+                    sig = inspect.signature(fn)
+                except (TypeError, ValueError):
+                    return True
+                try:
+                    sig.bind(*([None] * n_args))
+                    return True
+                except TypeError:
+                    return False
+
+            has_single = (
+                all(hasattr(backend, attr) for attr in ("get_rng_state", "set_rng_state", "manual_seed"))
+                and _accepts_args(backend.get_rng_state, 0)
+                and _accepts_args(backend.set_rng_state, 1)
+                and _accepts_args(backend.manual_seed, 1)
             )
-            has_all_bulk = all(
-                hasattr(backend, attr) for attr in ("get_rng_state_all", "set_rng_state_all", "manual_seed_all")
+            has_documented_all = (
+                all(hasattr(backend, attr) for attr in ("get_rng_state", "set_rng_state", "manual_seed_all", "device_count"))
+                and _accepts_args(backend.get_rng_state, 1)
+                and _accepts_args(backend.set_rng_state, 2)
+                and _accepts_args(backend.manual_seed_all, 1)
+            )
+            has_all_bulk = (
+                all(hasattr(backend, attr) for attr in ("get_rng_state_all", "set_rng_state_all", "manual_seed_all"))
+                and _accepts_args(backend.get_rng_state_all, 0)
+                and _accepts_args(backend.set_rng_state_all, 1)
+                and _accepts_args(backend.manual_seed_all, 1)
             )
             if default_gens is not None and index is not None and 0 <= index < len(default_gens):
                 dev_gen = default_gens[index]
