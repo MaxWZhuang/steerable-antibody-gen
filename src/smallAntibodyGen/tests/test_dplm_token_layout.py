@@ -1238,13 +1238,54 @@ def test_ctypes_integer_rows_and_2d_array_train_like_dense_and_refuse_non_intege
 
 @pytest.mark.parametrize("layout", [SINGLE, LEGACY])
 def test_huge_out_of_range_python_int_reports_row_and_layout_without_str_digit_limit_crash(layout, monkeypatch):
-    """A 5001-digit integer (10**5000) in Row 1 must reach grammar validation naming Row 1 and layout, never tripping int-to-str digit limits."""
+    """A 5001-digit integer (10**5000) or non-integer carrying one (Fraction(10**5000, 3), [10**5000]) must name Row 1 and layout."""
+    from fractions import Fraction
+
     want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    damaged = [list(want[0]), [want[1][0], 10**5000] + list(want[1][2:])]
     model = native_model(layout)
     forbid_forward(monkeypatch, model)
+    damaged_int = [list(want[0]), [want[1][0], 10**5000] + list(want[1][2:])]
     with pytest.raises(ValueError, match=f"Row 1 is not a complete '{layout}' native row"):
-        model.diffusion_loss_native_ids(damaged, rng=UntouchedRng())
+        model.diffusion_loss_native_ids(damaged_int, rng=UntouchedRng())
+    for bad_token, expected_type in ((Fraction(10**5000, 3), "Fraction"), ([10**5000], "list")):
+        damaged_non_int = [list(want[0]), [want[1][0], bad_token] + list(want[1][2:])]
+        with pytest.raises(ValueError, match=f"Row 1 position 1.*{layout}.*{expected_type}"):
+            model.diffusion_loss_native_ids(damaged_non_int, rng=UntouchedRng())
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_numpy_datetime_timedelta_scalars_refused_and_pandas_index_and_sync_array_accepted(layout, monkeypatch):
+    """0-D np.datetime64/np.timedelta64 scalars whose raw 8 bytes spell a valid padded row must be refused;
+    integer pandas.Index and multiprocessing.Array (SynchronizedArray) rows must train identically to dense."""
+    import multiprocessing
+    import pandas as pd
+
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    width = len(want[0])
+    # 1. Valid pandas.Index and SynchronizedArray rows match dense loss & diagnostics
+    assert_reads_and_trains_like_dense(layout, [want[0], pd.Index(want[1])], want)
+    assert_reads_and_trains_like_dense(layout, [want[0], multiprocessing.Array("i", want[1])], want)
+    assert_reads_and_trains_like_dense(layout, [want[0], multiprocessing.Array("B", want[1])], want)
+    # 2. 0-D np.datetime64 / np.timedelta64 whose 8 raw bytes literally spell a valid 8-byte padded row!
+    padded8 = list(ROWS[layout]["heavy_only_unpadded"]) + [1] * (8 - len(ROWS[layout]["heavy_only_unpadded"]))
+    assert len(padded8) == 8
+    raw_i64 = int.from_bytes(bytes(padded8), byteorder="little", signed=True)
+    dt_scalar = np.datetime64(raw_i64, "ns")
+    td_scalar = np.timedelta64(raw_i64, "ns")
+    assert list(memoryview(dt_scalar)) == padded8 and list(memoryview(td_scalar)) == padded8
+    model = native_model(layout)
+    forbid_forward(monkeypatch, model)
+    for scalar in (dt_scalar, td_scalar):
+        with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
+            model.diffusion_loss_native_ids([padded8, scalar], rng=UntouchedRng())
+    # 3. Non-integer SynchronizedArray (float / c_void_p) and non-integer pandas.Index refused with Row 1 and layout
+    for bad_row in (
+        multiprocessing.Array("f", [float(v) for v in want[1]]),
+        multiprocessing.Array(ctypes.c_void_p, [1 if v == 0 else v for v in want[1]]),
+        pd.Index([float(v) for v in want[1]]),
+    ):
+        with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
+            model.diffusion_loss_native_ids([want[0], bad_row], rng=UntouchedRng())
 
 
 def test_native_model_fixture_scopes_seeding_to_cpu_without_touching_cuda_seed(monkeypatch):

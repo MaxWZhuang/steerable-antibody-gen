@@ -60,6 +60,7 @@ dtypes; :meth:`ConditionedDPLM.load_checkpoint_state` asserts they are unchanged
 from __future__ import annotations
 
 import copy
+import ctypes
 import hashlib
 import inspect
 import json
@@ -67,7 +68,7 @@ import math
 import numbers
 import re
 import struct
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence, Set
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2003,7 +2004,17 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
                 f"Native token ids must be an integer memoryview, got format {mv_format!r} (a bool, float or character "
                 "buffer is refused)")
     else:
-        if not isinstance(native_tokens, Sequence):
+        def _is_duck_sequence(obj, *, allow_bytes):
+            if isinstance(obj, (str, torch.Tensor, np.ndarray, np.generic, Mapping, Set)):
+                return False
+            if not allow_bytes and isinstance(obj, (bytes, bytearray)):
+                return False
+            if isinstance(obj, Sequence):
+                return True
+            obj_type = type(obj)
+            return callable(getattr(obj_type, "__len__", None)) and callable(getattr(obj_type, "__getitem__", None))
+
+        if not isinstance(native_tokens, (Sequence, np.generic)):
             try:
                 top_view = memoryview(native_tokens)
             except TypeError:
@@ -2013,10 +2024,10 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
                     return _native_rows_as_int_lists(top_view, layout=layout, max_positions=max_positions)
                 finally:
                     top_view.release()
-        require(isinstance(native_tokens, Sequence) and not isinstance(native_tokens, (str, bytes, bytearray)),
+        require(_is_duck_sequence(native_tokens, allow_bytes=False),
                 "Native token ids must be an integer torch.Tensor, an integer numpy array, a 2-D integer memoryview, or a rectangular "
                 f"sequence of integer ids, got {type(native_tokens).__name__}")
-        raw_rows = list(native_tokens)
+        raw_rows = [native_tokens[i] for i in range(len(native_tokens))]
         require(len(raw_rows) > 0, "Native token ids must be a 2-D (B, L) batch with B > 0, got no rows")
         rows = []
         owned_views = []
@@ -2031,15 +2042,24 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
                             f"with non-integer dtype {row.dtype} (a bool, float, time-delta or object array is refused)")
                     rows.append(row)
                     continue
-                if not isinstance(row, (Sequence, torch.Tensor)):
-                    try:
-                        row_view = memoryview(row)
-                    except TypeError:
-                        row_view = None
-                    if row_view is not None:
-                        owned_views.append(row_view)
-                        row = row_view
-                require(isinstance(row, Sequence) and not isinstance(row, str),
+                if not isinstance(row, (Sequence, torch.Tensor, np.generic)):
+                    get_obj = getattr(row, "get_obj", None)
+                    if callable(get_obj) and callable(getattr(row, "get_lock", None)):
+                        inner_obj = get_obj()
+                        if isinstance(inner_obj, ctypes.Array):
+                            with row.get_lock():
+                                row = bytes(inner_obj) if inner_obj._type_ is ctypes.c_ubyte else ctypes.Array.__new__(type(inner_obj))
+                                if isinstance(row, ctypes.Array):
+                                    ctypes.memmove(ctypes.addressof(row), ctypes.addressof(inner_obj), ctypes.sizeof(inner_obj))
+                    if not isinstance(row, Sequence):
+                        try:
+                            row_view = memoryview(row)
+                        except TypeError:
+                            row_view = None
+                        if row_view is not None:
+                            owned_views.append(row_view)
+                            row = row_view
+                require(_is_duck_sequence(row, allow_bytes=True),
                         "Native token ids must be a 2-D (B, L) batch: every row must itself be a sequence of ids, "
                         f"but Row {index} of the {layout!r} batch is a {type(row).__name__}")
                 if isinstance(row, memoryview):
@@ -2073,11 +2093,12 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
                     decoded.append(_memoryview_as_int_lists(row, row_index=index, layout=layout))
                 else:
                     values = []
-                    for position, value in enumerate(row):
+                    for position in range(width):
+                        value = row[position]
                         if not _is_integer_id(value):
                             raise ValueError(
-                                f"Native token ids must be integers; Row {index} position {position} (declared layout {layout!r}) is "
-                                f"{value!r} ({type(value).__name__})"
+                                f"Native token ids must be integers; Row {index} position {position} (declared layout {layout!r}) "
+                                f"has non-integer type {type(value).__name__}"
                             )
                         values.append(int(value))
                     decoded.append(values)
