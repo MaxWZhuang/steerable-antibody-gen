@@ -1068,6 +1068,48 @@ def test_compressed_sparse_valid_and_invalid_csr_never_call_to_dense(layout, mon
     with pytest.raises(ValueError, match=f"{layout}.*Row 1"):
         model.diffusion_loss_native_ids(bad_terminal_csr, rng=UntouchedRng())
 
+    # Malformed CSR/CSC value buffer shapes (scalar and (nnz, 1)) must raise ValueError (never TypeError).
+    with torch.sparse.check_sparse_tensor_invariants(False):
+        csr_scalar_vals = torch.sparse_csr_tensor(
+            torch.tensor([0, len(r0_c), len(r0_c) + len(r1_c)], dtype=torch.int64),
+            torch.tensor(r0_c + r1_c, dtype=torch.int64),
+            torch.tensor(5, dtype=torch.int64),
+            size=(batch, width),
+        )
+        csr_2d_vals = torch.sparse_csr_tensor(
+            torch.tensor([0, len(r0_c), len(r0_c) + len(r1_c)], dtype=torch.int64),
+            torch.tensor(r0_c + r1_c, dtype=torch.int64),
+            torch.tensor(r0_v + r1_v, dtype=torch.int64).unsqueeze(-1),
+            size=(batch, width),
+        )
+        csc_base = dense.to_sparse_csc()
+        csc_scalar_vals = torch.sparse_csc_tensor(
+            csc_base.ccol_indices(), csc_base.row_indices(), torch.tensor(5, dtype=torch.int64), size=(batch, width),
+        )
+        csc_2d_vals = torch.sparse_csc_tensor(
+            csc_base.ccol_indices(), csc_base.row_indices(), csc_base.values().unsqueeze(-1), size=(batch, width),
+        )
+    for bad_vals in (csr_scalar_vals, csr_2d_vals, csc_scalar_vals, csc_2d_vals):
+        with pytest.raises(ValueError, match=f"{layout}.*values must have shape"):
+            model.diffusion_loss_native_ids(bad_vals, rng=UntouchedRng())
+
+    # Reversed coordinates marked is_coalesced=True in both 2-sparse and hybrid 1-sparse COO must be refused before RNG/forward.
+    rev_entries = list(reversed(nonzero_entries(want)))
+    rev_coo = coo_of("int64", rev_entries, (batch, width), coalesced=True)
+    with pytest.raises(ValueError, match=f"{layout}.*coalesced"):
+        model.diffusion_loss_native_ids(rev_coo, rng=UntouchedRng())
+    rev_hybrid = hybrid_coo_of("int64", [(1, want[1]), (0, want[0])], (batch, width), coalesced=True)
+    with pytest.raises(ValueError, match=f"{layout}.*coalesced"):
+        model.diffusion_loss_native_ids(rev_hybrid, rng=UntouchedRng())
+    dup_0sparse = torch.sparse_coo_tensor(
+        torch.zeros((0, 2), dtype=torch.int64),
+        torch.tensor([[[v // 2 for v in row] for row in want], [[v - v // 2 for v in row] for row in want]], dtype=torch.int64),
+        (batch, width),
+    )
+    dup_0sparse._coalesced_(True)
+    with pytest.raises(ValueError, match=f"{layout}.*coalesced"):
+        model.diffusion_loss_native_ids(dup_0sparse, rng=UntouchedRng())
+
 
 @pytest.mark.parametrize("layout", [SINGLE, LEGACY])
 def test_dense_mkldnn_uint8_tensor_trains_like_dense(layout):

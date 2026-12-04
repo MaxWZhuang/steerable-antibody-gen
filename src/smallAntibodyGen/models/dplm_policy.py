@@ -1779,38 +1779,49 @@ def _sparse_as_int_lists(tensor, shape, *, layout):
     batch, width = shape
     rows = [[0] * width for _ in range(batch)]
     if tensor.layout == torch.sparse_coo and tensor.sparse_dim() in (0, 1, 2):
+        sdim = tensor.sparse_dim()
         raw_indices = tensor._indices()
-        require(raw_indices.dtype in (torch.int32, torch.int64) and raw_indices.ndim == 2,
-                f"Native token ids (declared layout {layout!r}): COO indices must be a 2-D int32/int64 tensor, got {raw_indices.dtype} {tuple(raw_indices.shape)}")
-        values = tensor._values().tolist()                                                # raw storage: valid whether or not coalesced
-        if tensor.sparse_dim() == 0:
+        raw_values = tensor._values()
+        require(raw_indices.dtype in (torch.int32, torch.int64) and raw_indices.ndim == 2 and raw_indices.shape[0] == sdim,
+                f"Native token ids (declared layout {layout!r}): COO indices must be a ({sdim}, nnz) int32/int64 tensor, got {raw_indices.dtype} {tuple(raw_indices.shape)}")
+        nnz = int(raw_indices.shape[1])
+        expected_val_shape = (nnz,) if sdim == 2 else ((nnz, width) if sdim == 1 else (nnz, batch, width))
+        require(tuple(raw_values.shape) == expected_val_shape,
+                f"Native token ids (declared layout {layout!r}): COO values must have shape {expected_val_shape}, got {tuple(raw_values.shape)}")
+        coalesced = bool(tensor.is_coalesced())
+        values = raw_values.tolist()                                                      # raw storage: valid whether or not coalesced
+        if sdim == 0:
+            if coalesced:
+                require(nnz <= 1,
+                        f"Native token ids (declared layout {layout!r}): 0-sparse COO tensor marked coalesced has {nnz} entries (at most 1 allowed)")
             for matrix in values:
-                require(isinstance(matrix, list) and len(matrix) == batch,
-                        f"Native token ids (declared layout {layout!r}): a 0-sparse COO entry has "
-                        f"{len(matrix) if isinstance(matrix, list) else type(matrix).__name__} rows, expected {batch}")
                 for row_index, row_values in enumerate(matrix):
-                    require(isinstance(row_values, list) and len(row_values) == width,
-                            f"Native token ids (declared layout {layout!r}): Row {row_index} of a 0-sparse COO entry has width "
-                            f"{len(row_values) if isinstance(row_values, list) else type(row_values).__name__}, expected {width}")
                     target = rows[row_index]
                     for column, value in enumerate(row_values):
                         target[column] += value
-        elif tensor.sparse_dim() == 1:
+        elif sdim == 1:
             indices = raw_indices.tolist()
+            prev_row = -1
             for row, row_values in zip(indices[0], values):
                 require(0 <= row < batch,
                         f"Native token ids (declared layout {layout!r}): Row {row} of a hybrid COO tensor is outside batch size {batch}")
-                require(isinstance(row_values, list) and len(row_values) == width,
-                        f"Native token ids (declared layout {layout!r}): Row {row} of a hybrid COO tensor has width "
-                        f"{len(row_values) if isinstance(row_values, list) else type(row_values).__name__}, expected {width}")
+                if coalesced:
+                    require(row > prev_row,
+                            f"Native token ids (declared layout {layout!r}): Row {row} breaks coalesced hybrid COO ordering after Row {prev_row}")
+                    prev_row = row
                 target = rows[row]
                 for column, value in enumerate(row_values):
                     target[column] += value
         else:
             indices = raw_indices.tolist()
+            prev_coord = (-1, -1)
             for row, column, value in zip(indices[0], indices[1], values):
                 require(0 <= row < batch and 0 <= column < width,
                         f"Native token ids (declared layout {layout!r}): Row {row} has a sparse entry at ({row}, {column}) outside shape {shape}")
+                if coalesced:
+                    require((row, column) > prev_coord,
+                            f"Native token ids (declared layout {layout!r}): Row {row} coordinate ({row}, {column}) breaks coalesced COO ordering after {prev_coord}")
+                    prev_coord = (row, column)
                 rows[row][column] += value
         return rows
 
@@ -1825,10 +1836,13 @@ def _sparse_as_int_lists(tensor, shape, *, layout):
 
     if tensor.layout == torch.sparse_csr:
         crow, col = _require_compressed_index_buffers(tensor.crow_indices(), tensor.col_indices(), "CSR")
-        vals = tensor.values().tolist()
         nnz = len(col)
-        require(len(crow) == batch + 1 and len(vals) == nnz,
-                f"Native token ids (declared layout {layout!r}): malformed CSR offsets/values lengths for shape {shape}")
+        vals_t = tensor.values()
+        require(vals_t.ndim == 1 and vals_t.shape[0] == nnz,
+                f"Native token ids (declared layout {layout!r}): CSR values must have shape ({nnz},), got {tuple(vals_t.shape)}")
+        vals = vals_t.tolist()
+        require(len(crow) == batch + 1,
+                f"Native token ids (declared layout {layout!r}): malformed CSR offsets length {len(crow)} for shape {shape}")
         require(crow[0] == 0, f"Native token ids (declared layout {layout!r}): Row 0 CSR start offset must be 0, got {crow[0]}")
         for row in range(batch):
             start, end = crow[row], crow[row + 1]
@@ -1848,10 +1862,13 @@ def _sparse_as_int_lists(tensor, shape, *, layout):
         return rows
     if tensor.layout == torch.sparse_csc:
         ccol, row_idx = _require_compressed_index_buffers(tensor.ccol_indices(), tensor.row_indices(), "CSC")
-        vals = tensor.values().tolist()
         nnz = len(row_idx)
-        require(len(ccol) == width + 1 and len(vals) == nnz,
-                f"Native token ids (declared layout {layout!r}): malformed CSC offsets/values lengths for shape {shape}")
+        vals_t = tensor.values()
+        require(vals_t.ndim == 1 and vals_t.shape[0] == nnz,
+                f"Native token ids (declared layout {layout!r}): CSC values must have shape ({nnz},), got {tuple(vals_t.shape)}")
+        vals = vals_t.tolist()
+        require(len(ccol) == width + 1,
+                f"Native token ids (declared layout {layout!r}): malformed CSC offsets length {len(ccol)} for shape {shape}")
         require(ccol[0] == 0, f"Native token ids (declared layout {layout!r}): column 0 CSC start offset must be 0, got {ccol[0]}")
         for column in range(width):
             start, end = ccol[column], ccol[column + 1]
