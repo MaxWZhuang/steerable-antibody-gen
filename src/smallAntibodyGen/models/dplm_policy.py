@@ -1734,9 +1734,10 @@ _EXPLICIT_BYTE_ORDER_PREFIXES = ("=", "<", ">", "!")
 
 
 def _is_integer_id(value):
-    """Whether ``value`` is an integer id: a Python or NumPy integer, and not a bool, ``np.bool_`` or NumPy time delta (which
-    NumPy registers as a signed integer). A float is never one, even when it is integral-valued (``0.0``)."""
-    return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_, np.timedelta64))
+    """Whether ``value`` is an integer id: any ``numbers.Integral`` (Python int, NumPy integer, ``sympy.Integer``, ...),
+    and not a bool, ``np.bool_`` or NumPy time delta (which NumPy registers as a signed integer). A float is never one,
+    even when it is integral-valued (``0.0``)."""
+    return isinstance(value, numbers.Integral) and not isinstance(value, (bool, np.bool_, np.timedelta64))
 
 
 def _memoryview_as_int_lists(view, *, row_index=None, layout=None):
@@ -1769,15 +1770,15 @@ def _memoryview_as_int_lists(view, *, row_index=None, layout=None):
 def _sparse_as_int_lists(tensor, shape, *, layout):
     """A sparse integer tensor whose ``shape`` is already a valid ``(B, L)`` as nested Python ints, or a ``ValueError``.
 
-    All three 2-D COO forms -- ``sparse_dim() == 2`` (scalar entries), hybrid ``sparse_dim() == 1`` (whole-row entries), and
-    ``sparse_dim() == 0`` (whole-matrix entries), coalesced or not -- are summed from raw ``_indices()`` / ``_values()`` in exact
-    Python ints: ``to_dense`` and ``coalesce`` have no CPU kernel for ``uint16``/``uint32``/``uint64``, and where they do exist they
-    add duplicate coordinates in the dtype's own modular arithmetic, so entries summing to ``2**64 + 5`` would read as the id ``5``.
-    Here that sum is just not an id. Any other layout is densified (CSR, CSC, ...), after re-expressing it as COO if the dtype has
-    no dense kernel for it."""
+    All 2-D sparse layouts (COO with ``sparse_dim`` in 0/1/2, plus compressed CSR/CSC/BSR/BSC) are validated and read directly
+    from their raw index/offset/value buffers in exact Python ints without calling ``to_dense()``:
+    * ``to_dense`` and ``coalesce`` lack CPU kernels for ``uint16``/``uint32``/``uint64`` and add duplicate COO entries in
+      modular arithmetic (so ``2**64 + 5`` would read as ``5``).
+    * Reading compressed CSR/CSC/BSR/BSC directly validates offsets, bounds, and block dimensions before any expansion and
+      reports row-and-layout diagnostics independently of PyTorch's backend invariant checks."""
+    batch, width = shape
+    rows = [[0] * width for _ in range(batch)]
     if tensor.layout == torch.sparse_coo and tensor.sparse_dim() in (0, 1, 2):
-        batch, width = shape
-        rows = [[0] * width for _ in range(batch)]
         values = tensor._values().tolist()                                                # raw storage: valid whether or not coalesced
         if tensor.sparse_dim() == 0:
             for matrix in values:
@@ -1809,18 +1810,111 @@ def _sparse_as_int_lists(tensor, shape, *, layout):
                         f"Native token ids (declared layout {layout!r}): Row {row} has a sparse entry at ({row}, {column}) outside shape {shape}")
                 rows[row][column] += value
         return rows
-    try:
-        return tensor.to_dense().tolist()
-    except (NotImplementedError, RuntimeError) as error:
-        failure = error
-    if tensor.layout != torch.sparse_coo:                                                 # CSR/CSC/BSR/BSC -> COO, then the exact reader
-        try:
-            return _sparse_as_int_lists(tensor.to_sparse_coo(), shape, layout=layout)
-        except (NotImplementedError, RuntimeError, AttributeError) as error:
-            failure = error
+    if tensor.layout == torch.sparse_csr:
+        crow = tensor.crow_indices().tolist()
+        col = tensor.col_indices().tolist()
+        vals = tensor.values().tolist()
+        nnz = len(col)
+        require(len(crow) == batch + 1 and len(vals) == nnz and crow[0] == 0 and crow[-1] == nnz,
+                f"Native token ids (declared layout {layout!r}): malformed CSR offsets/values for shape {shape}")
+        for row in range(batch):
+            start, end = crow[row], crow[row + 1]
+            require(0 <= start <= end <= nnz,
+                    f"Native token ids (declared layout {layout!r}): Row {row} has invalid CSR offset range [{start}, {end}) for nnz={nnz}")
+            seen = set()
+            for idx in range(start, end):
+                column = col[idx]
+                require(0 <= column < width,
+                        f"Native token ids (declared layout {layout!r}): Row {row} has a CSR entry at ({row}, {column}) outside shape {shape}")
+                require(column not in seen,
+                        f"Native token ids (declared layout {layout!r}): Row {row} has a duplicate CSR column index {column}")
+                seen.add(column)
+                rows[row][column] = vals[idx]
+        return rows
+    if tensor.layout == torch.sparse_csc:
+        ccol = tensor.ccol_indices().tolist()
+        row_idx = tensor.row_indices().tolist()
+        vals = tensor.values().tolist()
+        nnz = len(row_idx)
+        require(len(ccol) == width + 1 and len(vals) == nnz and ccol[0] == 0 and ccol[-1] == nnz,
+                f"Native token ids (declared layout {layout!r}): malformed CSC offsets/values for shape {shape}")
+        for column in range(width):
+            start, end = ccol[column], ccol[column + 1]
+            require(0 <= start <= end <= nnz,
+                    f"Native token ids (declared layout {layout!r}): column {column} has invalid CSC offset range [{start}, {end}) for nnz={nnz}")
+            seen = set()
+            for idx in range(start, end):
+                row = row_idx[idx]
+                require(0 <= row < batch,
+                        f"Native token ids (declared layout {layout!r}): Row {row} has a CSC entry at ({row}, {column}) outside shape {shape}")
+                require(row not in seen,
+                        f"Native token ids (declared layout {layout!r}): Row {row} has a duplicate CSC entry at column {column}")
+                seen.add(row)
+                rows[row][column] = vals[idx]
+        return rows
+    if tensor.layout == getattr(torch, "sparse_bsr", None):
+        crow = tensor.crow_indices().tolist()
+        col = tensor.col_indices().tolist()
+        vals_t = tensor.values()
+        require(vals_t.ndim == 3 and vals_t.shape[0] == len(col) and vals_t.shape[1] > 0 and vals_t.shape[2] > 0,
+                f"Native token ids (declared layout {layout!r}): malformed BSR values shape {tuple(vals_t.shape)} for shape {shape}")
+        br, bc = int(vals_t.shape[1]), int(vals_t.shape[2])
+        require(batch % br == 0 and width % bc == 0,
+                f"Native token ids (declared layout {layout!r}): BSR block ({br}, {bc}) does not divide shape {shape}")
+        nb_rows, nb_cols, nnz = batch // br, width // bc, len(col)
+        require(len(crow) == nb_rows + 1 and crow[0] == 0 and crow[-1] == nnz,
+                f"Native token ids (declared layout {layout!r}): malformed BSR offsets for shape {shape}")
+        vals = vals_t.tolist()
+        for brow in range(nb_rows):
+            start, end = crow[brow], crow[brow + 1]
+            require(0 <= start <= end <= nnz,
+                    f"Native token ids (declared layout {layout!r}): Row {brow * br} has invalid BSR offset range [{start}, {end})")
+            seen = set()
+            for idx in range(start, end):
+                bcol = col[idx]
+                require(0 <= bcol < nb_cols,
+                        f"Native token ids (declared layout {layout!r}): Row {brow * br} has BSR block ({brow}, {bcol}) outside ({nb_rows}, {nb_cols})")
+                require(bcol not in seen,
+                        f"Native token ids (declared layout {layout!r}): Row {brow * br} has duplicate BSR block column {bcol}")
+                seen.add(bcol)
+                block = vals[idx]
+                for dr in range(br):
+                    for dc in range(bc):
+                        rows[brow * br + dr][bcol * bc + dc] = block[dr][dc]
+        return rows
+    if tensor.layout == getattr(torch, "sparse_bsc", None):
+        ccol = tensor.ccol_indices().tolist()
+        row_idx = tensor.row_indices().tolist()
+        vals_t = tensor.values()
+        require(vals_t.ndim == 3 and vals_t.shape[0] == len(row_idx) and vals_t.shape[1] > 0 and vals_t.shape[2] > 0,
+                f"Native token ids (declared layout {layout!r}): malformed BSC values shape {tuple(vals_t.shape)} for shape {shape}")
+        br, bc = int(vals_t.shape[1]), int(vals_t.shape[2])
+        require(batch % br == 0 and width % bc == 0,
+                f"Native token ids (declared layout {layout!r}): BSC block ({br}, {bc}) does not divide shape {shape}")
+        nb_rows, nb_cols, nnz = batch // br, width // bc, len(row_idx)
+        require(len(ccol) == nb_cols + 1 and ccol[0] == 0 and ccol[-1] == nnz,
+                f"Native token ids (declared layout {layout!r}): malformed BSC offsets for shape {shape}")
+        vals = vals_t.tolist()
+        for bcol in range(nb_cols):
+            start, end = ccol[bcol], ccol[bcol + 1]
+            require(0 <= start <= end <= nnz,
+                    f"Native token ids (declared layout {layout!r}): block column {bcol} has invalid BSC offset range [{start}, {end})")
+            seen = set()
+            for idx in range(start, end):
+                brow = row_idx[idx]
+                require(0 <= brow < nb_rows,
+                        f"Native token ids (declared layout {layout!r}): Row {brow * br} has BSC block ({brow}, {bcol}) outside ({nb_rows}, {nb_cols})")
+                require(brow not in seen,
+                        f"Native token ids (declared layout {layout!r}): Row {brow * br} has duplicate BSC block at block column {bcol}")
+                seen.add(brow)
+                block = vals[idx]
+                for dr in range(br):
+                    for dc in range(bc):
+                        rows[brow * br + dr][bcol * bc + dc] = block[dr][dc]
+        return rows
     raise ValueError(
-        f"Native token ids (declared layout {layout!r}): a {tensor.layout} integer tensor of dtype {tensor.dtype} cannot be read on this torch: {failure}"
-    ) from failure
+        f"Native token ids (declared layout {layout!r}): unsupported sparse layout {tensor.layout} of dtype {tensor.dtype}"
+    )
 
 
 def _require_width_within_limit(width, *, max_positions, layout):

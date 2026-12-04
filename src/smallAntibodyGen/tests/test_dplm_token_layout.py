@@ -976,6 +976,93 @@ def test_out_of_bounds_sparse_coo_coordinate_names_row_and_declared_layout(layou
     assert f"(1, {width})" in str(caught.value) and f"({batch}, {width})" in str(caught.value)
 
 
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_compressed_sparse_valid_and_invalid_csr_never_call_to_dense(layout, monkeypatch):
+    """CSR/CSC/BSR/BSC batches validate raw indices directly without calling to_dense(), and malformed CSR Row 1 names Row 1 and layout."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    batch, width = len(want), len(want[0])
+    dense = torch.tensor(want, dtype=torch.int64)
+    # Build valid CSR/CSC/BSR/BSC BEFORE monkeypatching Tensor.to_dense
+    valid_compressed = [dense.to_sparse_csr(), dense.to_sparse_csc(), dense.to_sparse_bsr((1, 1)), dense.to_sparse_bsc((1, 1))]
+    # Build malformed CSR with out-of-bounds column == width in Row 1
+    row0_cols = [c for c, v in enumerate(want[0]) if v != 0]
+    row0_vals = [v for v in want[0] if v != 0]
+    row1_cols = [c for c, v in enumerate(want[1]) if v != 0] + [width]
+    row1_vals = [v for v in want[1] if v != 0] + [5]
+    with torch.sparse.check_sparse_tensor_invariants(False):
+        bad_csr = torch.sparse_csr_tensor(
+            torch.tensor([0, len(row0_cols), len(row0_cols) + len(row1_cols)], dtype=torch.int64),
+            torch.tensor(row0_cols + row1_cols, dtype=torch.int64),
+            torch.tensor(row0_vals + row1_vals, dtype=torch.int64),
+            size=(batch, width),
+        )
+    monkeypatch.setattr(
+        torch.Tensor,
+        "to_dense",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("to_dense() must not be called on compressed sparse batches")),
+    )
+    for sparse in valid_compressed:
+        assert_reads_and_trains_like_dense(layout, sparse, want)
+    model = native_model(layout)
+    forbid_forward(monkeypatch, model)
+    with pytest.raises(ValueError, match=f"{layout}.*Row 1") as caught:
+        model.diffusion_loss_native_ids(bad_csr, rng=UntouchedRng())
+    assert f"(1, {width})" in str(caught.value) and f"({batch}, {width})" in str(caught.value)
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_numbers_integral_values_such_as_sympy_integer_train_like_dense(layout):
+    """Valid numbers.Integral values (e.g. sympy.Integer or custom Integral subclasses) must be accepted at the native boundary."""
+    import numbers as _numbers
+
+    class _CustomIntegral(_numbers.Integral):
+        def __init__(self, v): self._v = int(v)
+        def __int__(self): return self._v
+        def __abs__(self): return abs(self._v)
+        def __add__(self, o): return self._v + int(o)
+        def __radd__(self, o): return int(o) + self._v
+        def __and__(self, o): return self._v & int(o)
+        def __rand__(self, o): return int(o) & self._v
+        def __ceil__(self): return self._v
+        def __eq__(self, o): return self._v == o
+        def __floor__(self): return self._v
+        def __floordiv__(self, o): return self._v // int(o)
+        def __rfloordiv__(self, o): return int(o) // self._v
+        def __invert__(self): return ~self._v
+        def __le__(self, o): return self._v <= o
+        def __lshift__(self, o): return self._v << int(o)
+        def __rlshift__(self, o): return int(o) << self._v
+        def __lt__(self, o): return self._v < o
+        def __mod__(self, o): return self._v % int(o)
+        def __rmod__(self, o): return int(o) % self._v
+        def __mul__(self, o): return self._v * int(o)
+        def __rmul__(self, o): return int(o) * self._v
+        def __neg__(self): return -self._v
+        def __or__(self, o): return self._v | int(o)
+        def __ror__(self, o): return int(o) | self._v
+        def __pos__(self): return +self._v
+        def __pow__(self, o, m=None): return pow(self._v, int(o), m)
+        def __rpow__(self, o): return pow(int(o), self._v)
+        def __round__(self, n=None): return round(self._v, n)
+        def __rshift__(self, o): return self._v >> int(o)
+        def __rrshift__(self, o): return int(o) >> self._v
+        def __truediv__(self, o): return self._v / int(o)
+        def __rtruediv__(self, o): return int(o) / self._v
+        def __trunc__(self): return self._v
+        def __xor__(self, o): return self._v ^ int(o)
+        def __rxor__(self, o): return int(o) ^ self._v
+
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    custom_batch = [[_CustomIntegral(v) for v in row] for row in want]
+    assert_reads_and_trains_like_dense(layout, custom_batch, want)
+    try:
+        import sympy
+    except ImportError:
+        return
+    sympy_batch = [[sympy.Integer(v) for v in row] for row in want]
+    assert_reads_and_trains_like_dense(layout, sympy_batch, want)
+
+
 def test_native_model_fixture_scopes_seeding_to_cpu_without_touching_cuda_seed(monkeypatch):
     """Building native_model / random_init must not call torch.manual_seed (which overwrites pending CUDA seeds) and must restore CPU RNG."""
     before_cpu = torch.random.get_rng_state()
