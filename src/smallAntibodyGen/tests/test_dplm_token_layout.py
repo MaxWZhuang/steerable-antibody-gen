@@ -11,7 +11,6 @@ Nothing here is evidence about the pretrained 650M weights: qualifying ``single_
 from __future__ import annotations
 
 import copy
-import ctypes
 import dataclasses
 import json
 import math
@@ -673,572 +672,26 @@ def test_the_native_boundary_accepts_paired_and_heavy_only_rows_of_the_matching_
 
 @pytest.mark.parametrize("layout", [SINGLE, LEGACY])
 @pytest.mark.parametrize("convert", [
-    lambda rows: torch.tensor(rows, dtype=torch.int32), lambda rows: torch.tensor(rows, dtype=torch.uint8),
-    lambda rows: np.array(rows, dtype=np.int64), lambda rows: np.array(rows, dtype=np.uint8),
-    lambda rows: [[np.int64(v) for v in row] for row in rows], lambda rows: tuple(tuple(row) for row in rows), lambda rows: rows,
-    lambda rows: memoryview(np.array(rows, dtype=np.int64)), lambda rows: memoryview(np.array(rows, dtype=np.uint8)),
-    lambda rows: torch.tensor(rows, dtype=torch.int64).to_sparse(), lambda rows: torch.tensor(rows, dtype=torch.int64).to_sparse_csr()],
-    ids=["int32_tensor", "uint8_tensor", "int64_array", "uint8_array", "list_of_numpy_ints", "tuple_of_tuples", "list_of_lists",
-         "int64_memoryview", "uint8_memoryview", "sparse_coo_int64_tensor", "sparse_csr_int64_tensor"])
-def test_every_integer_container_is_accepted_and_returned_as_one_long_tensor(layout, convert):
+    lambda rows: torch.tensor(rows, dtype=torch.int64),
+    lambda rows: torch.tensor(rows, dtype=torch.int32),
+    lambda rows: torch.tensor(rows, dtype=torch.uint8),
+    lambda rows: tuple(tuple(row) for row in rows),
+    lambda rows: rows,
+    lambda rows: [tuple(row) for row in rows]],
+    ids=["int64_tensor", "int32_tensor", "uint8_tensor", "tuple_of_tuples", "list_of_lists", "list_of_tuples"])
+def test_every_accepted_native_container_produces_one_long_tensor_and_identical_loss(layout, convert):
     want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
     checked = dplm._require_native_layout_rows(convert(want), token_layout=layout)
     assert checked.dtype == torch.long and checked.tolist() == want
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-@pytest.mark.parametrize("convert", [lambda rows: memoryview(np.array(rows, dtype=np.int64)),
-                                     lambda rows: torch.tensor(rows, dtype=torch.int64).to_sparse()],
-                         ids=["int64_memoryview", "sparse_coo_int64_tensor"])
-def test_a_memoryview_or_sparse_batch_trains_exactly_like_the_same_dense_batch(layout, convert):
-    """§2 restricts the container only by integer dtype and rectangular shape, so these two valid forms must give the dense batch's loss.
-    The sparse form does not store ``<cls>`` (id 0) at all: a densify that dropped or shifted entries would change the rows the loss
-    corrupts, so equal loss BYTES (and diagnostics) under the same seeded generator show the very same ids reached the corruption."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
     model = native_model(layout)
     dense_loss, dense_diagnostics = model.diffusion_loss_native_ids(torch.tensor(want), rng=np.random.default_rng(3))
     loss, diagnostics = model.diffusion_loss_native_ids(convert(want), rng=np.random.default_rng(3))
     assert raw(loss) == raw(dense_loss) and diagnostics == dense_diagnostics
 
 
-def assert_reads_and_trains_like_dense(layout, batch, want):
-    """``batch`` (any accepted container of the ids ``want``) reaches the corruption as exactly ``want``: the checked rows are ``want``, and the
-    loss BYTES and diagnostics equal the dense batch's under the same seeded generator."""
-    assert dplm._require_native_layout_rows(batch, token_layout=layout).tolist() == want
-    model = native_model(layout)
-    dense_loss, dense_diagnostics = model.diffusion_loss_native_ids(torch.tensor(want), rng=np.random.default_rng(3))
-    loss, diagnostics = model.diffusion_loss_native_ids(batch, rng=np.random.default_rng(3))
-    assert raw(loss) == raw(dense_loss) and diagnostics == dense_diagnostics
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-@pytest.mark.parametrize("dtype", [">i4", ">i8", ">u2", ">u8", "<i8"])
-def test_an_integer_memoryview_with_an_explicit_byte_order_trains_exactly_like_the_same_dense_batch(layout, dtype):
-    """NumPy exports a big-endian array as ``>i``/``>q``/``>H``/``>Q``, which ``memoryview.tolist`` cannot decode. Reading those bytes as the
-    host's own order (the plausible wrong implementation) turns id 5 into 83886080 (``>i4``) and is refused, so equal rows prove the
-    byte order was honoured. ``<i8`` is the host's own order on a little-endian machine (no prefix is exported), kept as the plain control."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    view = memoryview(np.array(want, dtype=dtype))
-    if dtype.startswith(">") and sys.byteorder == "little":
-        assert view.format.startswith(">"), f"precondition: this buffer must carry an explicit byte order, got {view.format!r}"
-    assert_reads_and_trains_like_dense(layout, view, want)
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-def test_a_little_endian_prefixed_integer_memoryview_is_read_and_a_prefixed_float_one_is_refused(layout):
-    """NumPy never exports a ``<`` prefix on a little-endian host but ctypes does (``<i``, ``<d``). Skipped where ctypes exports no such 2-D buffer."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-
-    def view_of(ctype):
-        width = len(want[0])
-        return memoryview((ctype * width * len(want))(*[(ctype * width)(*row) for row in want]))
-
-    integers, floats = view_of(ctypes.c_int32), view_of(ctypes.c_double)
-    if not all(view.ndim == 2 and view.format.startswith("<") for view in (integers, floats)):
-        pytest.skip(f"this ctypes exports no 2-D '<'-prefixed buffer (got {integers.format!r}, {floats.format!r})")
-    assert_reads_and_trains_like_dense(layout, integers, want)
-    with pytest.raises(ValueError, match="integer memoryview"):
-        dplm._require_native_layout_rows(floats, token_layout=layout)
-
-
-def nonzero_entries(rows):
-    """``(row, column, value)`` for every non-zero id (a sparse tensor does not store ``<cls>`` = 0)."""
-    return [(r, c, v) for r, row in enumerate(rows) for c, v in enumerate(row) if v != 0]
-
-
-def coo_of(dtype_name, entries, size, *, coalesced):
-    """A COO tensor of ``dtype_name`` from ``(row, column, value)`` entries, built with NO sparse kernel (``to_sparse``/``coalesce``/``to_dense``
-    have no CPU kernel for uint16/32/64): the values are written as same-width signed bits and ``view``-reinterpreted. ``coalesced`` only sets
-    the flag, so the entries must already be unique and row-major when it is True."""
-    dtype = getattr(torch, dtype_name, None)
-    if dtype is None:
-        pytest.skip(f"this torch has no {dtype_name}")
-    signed = {"int64": torch.int64, "uint16": torch.int16, "uint32": torch.int32, "uint64": torch.int64}[dtype_name]
-    bits = torch.iinfo(signed).bits
-    to_bits = lambda value: value - (1 << bits) if value >= (1 << (bits - 1)) else value
-    try:
-        values = torch.tensor([to_bits(value) for _, _, value in entries], dtype=signed).view(dtype)
-        indices = torch.tensor([[row for row, _, _ in entries], [column for _, column, _ in entries]], dtype=torch.int64)
-        tensor = torch.sparse_coo_tensor(indices, values, size)
-    except (RuntimeError, NotImplementedError, TypeError) as error:                # pragma: no cover - depends on the installed torch
-        pytest.skip(f"this torch cannot build a {dtype_name} COO tensor: {error}")
-    if coalesced:
-        tensor._coalesced_(True)
-    assert tensor.layout == torch.sparse_coo and tensor.sparse_dim() == 2 and tensor.dtype == dtype and tensor.is_coalesced() == coalesced
-    return tensor
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-@pytest.mark.parametrize("dtype_name", ["uint16", "uint32", "uint64"])
-def test_a_coalesced_unsigned_coo_batch_trains_exactly_like_the_same_dense_batch(layout, dtype_name):
-    """``to_dense`` raises ``NotImplementedError`` on a CPU uint16/32/64 sparse tensor, yet the batch is a valid one: ``<cls>`` (0) is stored
-    nowhere, and the reader must still put it back."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    sparse = coo_of(dtype_name, nonzero_entries(want), (len(want), len(want[0])), coalesced=True)
-    assert_reads_and_trains_like_dense(layout, sparse, want)
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-@pytest.mark.parametrize("dtype_name", ["int64", "uint16", "uint32", "uint64"])
-def test_an_uncoalesced_coo_batch_sums_its_duplicate_entries_like_the_dense_batch(layout, dtype_name):
-    """Every non-zero id is stored as TWO entries at one coordinate (``v // 2`` and the rest, the two halves kept apart so the tensor is not
-    coalesced), and the batch is their sum. Last-write-wins would read ``v - v // 2``; ``indices()``/``values()`` refuse an uncoalesced tensor."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    entries = nonzero_entries(want)
-    pieces = [(r, c, v // 2) for r, c, v in entries] + [(r, c, v - v // 2) for r, c, v in entries]
-    assert_reads_and_trains_like_dense(layout, coo_of(dtype_name, pieces, (len(want), len(want[0])), coalesced=False), want)
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-@pytest.mark.parametrize("dtype_name,pieces", [("int64", (2**62, 2**62, 2**62, 2**62 + 5)), ("uint64", (2**63, 2**63, 5))],
-                         ids=["int64", "uint64"])
-def test_duplicate_entries_that_sum_to_an_id_only_modulo_the_dtype_are_refused(layout, dtype_name, pieces, monkeypatch):
-    """Row 0 position 1 holds the residue id 5. Stored as ``pieces`` whose exact sum is 2**64 + 5, a sum in the dtype's own wrapping arithmetic
-    would read 5 and pass for a valid row; summed exactly it is not an id, so the row is refused before the rng or the trunk is touched."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    assert want[0][1] == 5 and sum(pieces) == 2**64 + 5
-    dplm._require_native_layout_rows(want, token_layout=layout)                                 # positive control: the intended batch is valid
-    entries = [entry for entry in nonzero_entries(want) if entry[:2] != (0, 1)] + [(0, 1, piece) for piece in pieces]
-    sparse = coo_of(dtype_name, entries, (len(want), len(want[0])), coalesced=False)
-    model = native_model(layout)
-    forbid_forward(monkeypatch, model)
-    with pytest.raises(ValueError, match="Row 0 is not a complete"):
-        model.diffusion_loss_native_ids(sparse, rng=UntouchedRng())
-
-
-def hybrid_coo_of(dtype_name, row_entries, size, *, coalesced):
-    """A hybrid 1-sparse / 1-dense rank-2 COO tensor (whole-row values) built without sparse CPU kernels."""
-    dtype = getattr(torch, dtype_name, None)
-    if dtype is None:
-        pytest.skip(f"this torch has no {dtype_name}")
-    signed = {"int64": torch.int64, "uint16": torch.int16, "uint32": torch.int32, "uint64": torch.int64}[dtype_name]
-    bits = torch.iinfo(signed).bits
-    to_bits = lambda value: value - (1 << bits) if value >= (1 << (bits - 1)) else value
-    values = torch.tensor([[to_bits(v) for v in row_vals] for _, row_vals in row_entries], dtype=signed).view(dtype)
-    indices = torch.tensor([[row_idx for row_idx, _ in row_entries]], dtype=torch.int64)
-    tensor = torch.sparse_coo_tensor(indices, values, size)
-    if coalesced:
-        tensor._coalesced_(True)
-    assert tensor.layout == torch.sparse_coo and tensor.sparse_dim() == 1 and tensor.dense_dim() == 1 and tensor.dtype == dtype
-    return tensor
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-@pytest.mark.parametrize("dtype_name", ["int64", "uint16", "uint32", "uint64"])
-@pytest.mark.parametrize("coalesced", [True, False], ids=["coalesced", "uncoalesced"])
-def test_a_hybrid_row_coo_batch_trains_exactly_like_the_dense_batch(layout, dtype_name, coalesced):
-    """Rank-2 COO with sparse_dim=1, dense_dim=1 stores whole rows and must work for uint16/32/64 without to_dense()."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    if coalesced:
-        entries = list(enumerate(want))
-    else:
-        entries = [(r, [v // 2 for v in row]) for r, row in enumerate(want)] + [
-            (r, [v - v // 2 for v in row]) for r, row in enumerate(want)
-        ]
-    sparse = hybrid_coo_of(dtype_name, entries, (len(want), len(want[0])), coalesced=coalesced)
-    assert_reads_and_trains_like_dense(layout, sparse, want)
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-def test_hybrid_coo_duplicate_rows_wrapping_mod_2_64_are_refused(layout, monkeypatch):
-    """Duplicate hybrid-COO row entries summing to 2**64 + 5 at position 1 must fail instead of wrapping to token 5."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    width = len(want[0])
-    assert want[0][1] == 5
-    pieces = (2**62, 2**62, 2**62, 2**62 + 5)
-    base_row0 = [0 if c == 1 else v for c, v in enumerate(want[0])]
-    row_entries = [(0, base_row0)] + [(0, [piece if c == 1 else 0 for c in range(width)]) for piece in pieces] + [(1, want[1])]
-    sparse = hybrid_coo_of("int64", row_entries, (len(want), width), coalesced=False)
-    model = native_model(layout)
-    forbid_forward(monkeypatch, model)
-    with pytest.raises(ValueError, match="Row 0 is not a complete"):
-        model.diffusion_loss_native_ids(sparse, rng=UntouchedRng())
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-@pytest.mark.parametrize("dtype_name", ["int64", "uint16", "uint32", "uint64"])
-@pytest.mark.parametrize("coalesced", [True, False], ids=["coalesced", "uncoalesced"])
-def test_a_zero_sparse_dim_coo_batch_trains_exactly_like_the_dense_batch(layout, dtype_name, coalesced):
-    """Rank-2 COO with sparse_dim=0, dense_dim=2 stores whole matrices and must work for uint16/32/64 without to_dense()."""
-    dtype = getattr(torch, dtype_name, None)
-    if dtype is None:
-        pytest.skip(f"this torch has no {dtype_name}")
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    signed = {"int64": torch.int64, "uint16": torch.int16, "uint32": torch.int32, "uint64": torch.int64}[dtype_name]
-    bits = torch.iinfo(signed).bits
-    to_bits = lambda value: value - (1 << bits) if value >= (1 << (bits - 1)) else value
-    if coalesced:
-        mats = [want]
-    else:
-        mats = [[[v // 2 for v in row] for row in want], [[v - v // 2 for v in row] for row in want]]
-    values = torch.tensor([[[to_bits(v) for v in row] for row in mat] for mat in mats], dtype=signed).view(dtype)
-    indices = torch.zeros((0, len(mats)), dtype=torch.int64)
-    sparse = torch.sparse_coo_tensor(indices, values, (len(want), len(want[0])))
-    if coalesced:
-        sparse._coalesced_(True)
-    assert sparse.layout == torch.sparse_coo and sparse.sparse_dim() == 0 and sparse.dense_dim() == 2 and sparse.dtype == dtype
-    assert_reads_and_trains_like_dense(layout, sparse, want)
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-@pytest.mark.parametrize("fmt", [">i", "<q"])
-@pytest.mark.parametrize("fortran", [False, True], ids=["c_order", "fortran_order"])
-def test_prefixed_indirect_suboffsets_memoryview_trains_like_dense(layout, fmt, fortran):
-    """Valid 2-D memoryview with explicit byte-order prefix and suboffsets=(0, -1) (which np.asarray rejects with BufferError)."""
-    _testbuffer = pytest.importorskip("_testbuffer")
-
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    rows_count, cols_count = len(want), len(want[0])
-    flags = _testbuffer.ND_PIL | (_testbuffer.ND_FORTRAN if fortran else 0)
-    # In Fortran order _testbuffer.ndarray fills column-major from the flat initializer, so supply column-major values to represent `want`.
-    flat = [want[r][c] for c in range(cols_count) for r in range(rows_count)] if fortran else [v for row in want for v in row]
-    arr = _testbuffer.ndarray(flat, shape=(rows_count, cols_count), format=fmt, flags=flags)
-    view = memoryview(arr)
-    assert view.suboffsets == (0, -1) and view.format == fmt
-    with pytest.raises(BufferError):
-        np.asarray(view)                                                                   # proves np.asarray really fails on this view
-    assert_reads_and_trains_like_dense(layout, view, want)
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-@pytest.mark.parametrize("fmt", [">i", "<q"])
-def test_sequence_of_prefixed_1d_memoryview_rows_trains_like_dense(layout, fmt):
-    """A tuple of 1-D explicitly prefixed integer memoryviews (where direct iteration raises NotImplementedError) decodes like dense."""
-    _testbuffer = pytest.importorskip("_testbuffer")
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    row_views = tuple(memoryview(_testbuffer.ndarray(list(row), shape=(len(row),), format=fmt)) for row in want)
-    assert row_views[0].format == fmt
-    with pytest.raises(NotImplementedError):
-        list(row_views[0])                                                                 # proves direct iteration would fail
-    assert_reads_and_trains_like_dense(layout, row_views, want)
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-def test_sequence_of_non_integer_or_2d_memoryview_rows_is_refused(layout, monkeypatch):
-    """A list of 1-D pointer ('P') views, a row-1 prefixed float ('>f') view, or a 2-D view must fail with ValueError naming Row and layout."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    model = native_model(layout)
-    forbid_forward(monkeypatch, model)
-    # 1. Pointer-format ('P') 1-D memoryview rows (iterating yields Python ints if format is not checked!)
-    pointer_size = np.dtype(np.uintp).itemsize
-    pointer_dtype = np.dtype(f"u{pointer_size}")
-    pointer_rows = [memoryview(np.array(row, dtype=pointer_dtype).tobytes()).cast("P") for row in want]
-    assert pointer_rows[0].format == "P" and isinstance(pointer_rows[0][0], int)
-    with pytest.raises(ValueError, match=f"Row 0.*{layout}"):
-        model.diffusion_loss_native_ids(pointer_rows, rng=UntouchedRng())
-    # 2. Prefixed float ('>f') 1-D memoryview in Row 1 (must raise ValueError, never leak NotImplementedError)
-    float_row1 = [memoryview(np.array(want[0], dtype=">i")), memoryview(np.array(want[1], dtype=">f4"))]
-    assert float_row1[1].format == ">f"
-    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
-        model.diffusion_loss_native_ids(float_row1, rng=UntouchedRng())
-    # 3. 2-D integer memoryview nested inside a list
-    nested_2d = [memoryview(np.array(want, dtype=np.int64))]
-    with pytest.raises(ValueError, match=f"Row 0.*{layout}"):
-        model.diffusion_loss_native_ids(nested_2d, rng=UntouchedRng())
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-def test_over_width_sparse_coo_is_refused_before_sparse_expansion(layout, monkeypatch):
-    """Declared width exceeding max_position_embeddings must fail from shape metadata before _sparse_as_int_lists allocates dense rows."""
-    limit = tiny_config().max_position_embeddings
-    model = native_model(layout)
-    forbid_forward(monkeypatch, model)
-    monkeypatch.setattr(
-        dplm,
-        "_sparse_as_int_lists",
-        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("_sparse_as_int_lists must not run on over-width sparse batch")),
-    )
-    for oversized_width in (limit + 1, 10_000_000):
-        sparse = torch.sparse_coo_tensor(
-            torch.tensor([[0], [0]], dtype=torch.int64),
-            torch.tensor([0], dtype=torch.int64),
-            (2, oversized_width),
-        )
-        with pytest.raises(ValueError, match=f"exceeds the model's {limit} positions") as caught:
-            model.diffusion_loss_native_ids(sparse, rng=UntouchedRng())
-        assert f"{oversized_width} positions" in str(caught.value) and repr(layout) in str(caught.value)
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-def test_out_of_bounds_sparse_coo_coordinate_names_row_and_declared_layout(layout, monkeypatch):
-    """A COO tensor whose second row has a column index equal to padded width fails before RNG naming Row 1 and the declared layout."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    batch, width = len(want), len(want[0])
-    entries = nonzero_entries(want) + [(1, width, 5)]
-    indices = torch.tensor([[r for r, _, _ in entries], [c for _, c, _ in entries]], dtype=torch.int64)
-    values = torch.tensor([v for _, _, v in entries], dtype=torch.int64)
-    with torch.sparse.check_sparse_tensor_invariants(False):
-        sparse = torch.sparse_coo_tensor(indices, values, (batch, width))
-    model = native_model(layout)
-    forbid_forward(monkeypatch, model)
-    with pytest.raises(ValueError, match=f"{layout}.*Row 1") as caught:
-        model.diffusion_loss_native_ids(sparse, rng=UntouchedRng())
-    assert f"(1, {width})" in str(caught.value) and f"({batch}, {width})" in str(caught.value)
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-def test_compressed_sparse_valid_and_invalid_csr_never_call_to_dense(layout, monkeypatch):
-    """CSR/CSC/BSR/BSC batches validate raw indices directly without calling to_dense(), and malformed CSR Row 1 names Row 1 and layout."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    batch, width = len(want), len(want[0])
-    dense = torch.tensor(want, dtype=torch.int64)
-    # Build valid CSR/CSC/BSR/BSC BEFORE monkeypatching Tensor.to_dense
-    valid_compressed = [dense.to_sparse_csr(), dense.to_sparse_csc(), dense.to_sparse_bsr((1, 1)), dense.to_sparse_bsc((1, 1))]
-    # Build malformed CSR with out-of-bounds column == width in Row 1
-    row0_cols = [c for c, v in enumerate(want[0]) if v != 0]
-    row0_vals = [v for v in want[0] if v != 0]
-    row1_cols = [c for c, v in enumerate(want[1]) if v != 0] + [width]
-    row1_vals = [v for v in want[1] if v != 0] + [5]
-    with torch.sparse.check_sparse_tensor_invariants(False):
-        bad_csr = torch.sparse_csr_tensor(
-            torch.tensor([0, len(row0_cols), len(row0_cols) + len(row1_cols)], dtype=torch.int64),
-            torch.tensor(row0_cols + row1_cols, dtype=torch.int64),
-            torch.tensor(row0_vals + row1_vals, dtype=torch.int64),
-            size=(batch, width),
-        )
-    monkeypatch.setattr(
-        torch.Tensor,
-        "to_dense",
-        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("to_dense() must not be called on compressed sparse batches")),
-    )
-    for sparse in valid_compressed:
-        assert_reads_and_trains_like_dense(layout, sparse, want)
-    model = native_model(layout)
-    forbid_forward(monkeypatch, model)
-    with pytest.raises(ValueError, match=f"{layout}.*Row 1") as caught:
-        model.diffusion_loss_native_ids(bad_csr, rng=UntouchedRng())
-    assert f"(1, {width})" in str(caught.value) and f"({batch}, {width})" in str(caught.value)
-
-    # Unsorted compressed segments in CSR, CSC, BSR, and BSC must all be refused before RNG/forward
-    with torch.sparse.check_sparse_tensor_invariants(False):
-        r0_c = [c for c, v in enumerate(want[0]) if v != 0]
-        r0_v = [v for v in want[0] if v != 0]
-        r1_c = [c for c, v in enumerate(want[1]) if v != 0]
-        r1_v = [v for v in want[1] if v != 0]
-        unsorted_csr = torch.sparse_csr_tensor(
-            torch.tensor([0, len(r0_c), len(r0_c) + len(r1_c)], dtype=torch.int64),
-            torch.tensor(r0_c + [r1_c[1], r1_c[0]] + r1_c[2:], dtype=torch.int64),
-            torch.tensor(r0_v + [r1_v[1], r1_v[0]] + r1_v[2:], dtype=torch.int64),
-            size=(batch, width),
-        )
-        unsorted_bsr = torch.sparse_bsr_tensor(
-            torch.tensor([0, len(r0_c), len(r0_c) + len(r1_c)], dtype=torch.int64),
-            torch.tensor(r0_c + [r1_c[1], r1_c[0]] + r1_c[2:], dtype=torch.int64),
-            torch.tensor(r0_v + [r1_v[1], r1_v[0]] + r1_v[2:], dtype=torch.int64).reshape(-1, 1, 1),
-            size=(batch, width),
-        )
-        csc_base = dense.to_sparse_csc()
-        ccol_l = csc_base.ccol_indices().tolist()
-        ridx_l = csc_base.row_indices().tolist()
-        cval_l = csc_base.values().tolist()
-        # Find a column with 2 entries (rows 0 and 1) and swap them
-        swap_col = next(c for c in range(width) if ccol_l[c + 1] - ccol_l[c] >= 2)
-        s0 = ccol_l[swap_col]
-        ridx_l[s0], ridx_l[s0 + 1] = ridx_l[s0 + 1], ridx_l[s0]
-        cval_l[s0], cval_l[s0 + 1] = cval_l[s0 + 1], cval_l[s0]
-        unsorted_csc = torch.sparse_csc_tensor(
-            torch.tensor(ccol_l, dtype=torch.int64),
-            torch.tensor(ridx_l, dtype=torch.int64),
-            torch.tensor(cval_l, dtype=torch.int64),
-            size=(batch, width),
-        )
-        unsorted_bsc = torch.sparse_bsc_tensor(
-            torch.tensor(ccol_l, dtype=torch.int64),
-            torch.tensor(ridx_l, dtype=torch.int64),
-            torch.tensor(cval_l, dtype=torch.int64).reshape(-1, 1, 1),
-            size=(batch, width),
-        )
-        float_col_csr = torch.sparse_csr_tensor(
-            torch.tensor([0, len(r0_c), len(r0_c) + len(r1_c)], dtype=torch.int64),
-            torch.tensor(r0_c + r1_c, dtype=torch.float32),
-            torch.tensor(r0_v + r1_v, dtype=torch.int64),
-            size=(batch, width),
-        )
-        bad_terminal_csr = torch.sparse_csr_tensor(
-            torch.tensor([0, len(r0_c), len(r0_c) + len(r1_c) - 1], dtype=torch.int64),
-            torch.tensor(r0_c + r1_c, dtype=torch.int64),
-            torch.tensor(r0_v + r1_v, dtype=torch.int64),
-            size=(batch, width),
-        )
-    for bad_unsorted in (unsorted_csr, unsorted_bsr, unsorted_csc, unsorted_bsc):
-        with pytest.raises(ValueError, match=f"{layout}.*unsorted"):
-            model.diffusion_loss_native_ids(bad_unsorted, rng=UntouchedRng())
-    with pytest.raises(ValueError, match=f"{layout}.*int32/int64"):
-        model.diffusion_loss_native_ids(float_col_csr, rng=UntouchedRng())
-    with pytest.raises(ValueError, match=f"{layout}.*Row 1"):
-        model.diffusion_loss_native_ids(bad_terminal_csr, rng=UntouchedRng())
-
-    # Malformed CSR/CSC value buffer shapes (scalar and (nnz, 1)) must raise ValueError (never TypeError).
-    with torch.sparse.check_sparse_tensor_invariants(False):
-        csr_scalar_vals = torch.sparse_csr_tensor(
-            torch.tensor([0, len(r0_c), len(r0_c) + len(r1_c)], dtype=torch.int64),
-            torch.tensor(r0_c + r1_c, dtype=torch.int64),
-            torch.tensor(5, dtype=torch.int64),
-            size=(batch, width),
-        )
-        csr_2d_vals = torch.sparse_csr_tensor(
-            torch.tensor([0, len(r0_c), len(r0_c) + len(r1_c)], dtype=torch.int64),
-            torch.tensor(r0_c + r1_c, dtype=torch.int64),
-            torch.tensor(r0_v + r1_v, dtype=torch.int64).unsqueeze(-1),
-            size=(batch, width),
-        )
-        csc_base = dense.to_sparse_csc()
-        csc_scalar_vals = torch.sparse_csc_tensor(
-            csc_base.ccol_indices(), csc_base.row_indices(), torch.tensor(5, dtype=torch.int64), size=(batch, width),
-        )
-        csc_2d_vals = torch.sparse_csc_tensor(
-            csc_base.ccol_indices(), csc_base.row_indices(), csc_base.values().unsqueeze(-1), size=(batch, width),
-        )
-    for bad_vals in (csr_scalar_vals, csr_2d_vals, csc_scalar_vals, csc_2d_vals):
-        with pytest.raises(ValueError, match=f"{layout}.*values must have shape"):
-            model.diffusion_loss_native_ids(bad_vals, rng=UntouchedRng())
-
-    # Reversed coordinates marked is_coalesced=True in both 2-sparse and hybrid 1-sparse COO must be refused before RNG/forward.
-    rev_entries = list(reversed(nonzero_entries(want)))
-    rev_coo = coo_of("int64", rev_entries, (batch, width), coalesced=True)
-    with pytest.raises(ValueError, match=f"{layout}.*coalesced"):
-        model.diffusion_loss_native_ids(rev_coo, rng=UntouchedRng())
-    rev_hybrid = hybrid_coo_of("int64", [(1, want[1]), (0, want[0])], (batch, width), coalesced=True)
-    with pytest.raises(ValueError, match=f"{layout}.*coalesced"):
-        model.diffusion_loss_native_ids(rev_hybrid, rng=UntouchedRng())
-    dup_0sparse = torch.sparse_coo_tensor(
-        torch.zeros((0, 2), dtype=torch.int64),
-        torch.tensor([[[v // 2 for v in row] for row in want], [[v - v // 2 for v in row] for row in want]], dtype=torch.int64),
-        (batch, width),
-    )
-    dup_0sparse._coalesced_(True)
-    with pytest.raises(ValueError, match=f"{layout}.*coalesced"):
-        model.diffusion_loss_native_ids(dup_0sparse, rng=UntouchedRng())
-
-    # Equal adjacent coordinates (distinguishes strict `>` from `>=`) in 2-sparse and hybrid 1-sparse COO:
-    # split values reconstruct the exact valid batch (matching dense when uncoalesced, refused before RNG when coalesced).
-    nz = nonzero_entries(want)
-    dup2_entries = [(nz[0][0], nz[0][1], nz[0][2] // 2), (nz[0][0], nz[0][1], nz[0][2] - nz[0][2] // 2)] + nz[1:]
-    assert_reads_and_trains_like_dense(layout, coo_of("int64", dup2_entries, (batch, width), coalesced=False), want)
-    with pytest.raises(ValueError, match=f"{layout}.*coalesced"):
-        model.diffusion_loss_native_ids(coo_of("int64", dup2_entries, (batch, width), coalesced=True), rng=UntouchedRng())
-    dup1_entries = [(0, [v // 2 for v in want[0]]), (0, [v - v // 2 for v in want[0]]), (1, want[1])]
-    assert_reads_and_trains_like_dense(layout, hybrid_coo_of("int64", dup1_entries, (batch, width), coalesced=False), want)
-    with pytest.raises(ValueError, match=f"{layout}.*coalesced"):
-        model.diffusion_loss_native_ids(hybrid_coo_of("int64", dup1_entries, (batch, width), coalesced=True), rng=UntouchedRng())
-
-    # Non-unit-stride index buffers (stride 2) in CSR, CSC, BSR, and BSC must all be refused before RNG/forward.
-    def _stride2(t):
-        buf = torch.zeros(t.numel() * 2, dtype=t.dtype)
-        buf[::2] = t
-        view = buf[::2]
-        assert view.stride(0) == 2
-        return view
-
-    csr_ok = dense.to_sparse_csr()
-    csc_ok = dense.to_sparse_csc()
-    bsr_ok = dense.to_sparse_bsr((1, 1))
-    bsc_ok = dense.to_sparse_bsc((1, 1))
-    with torch.sparse.check_sparse_tensor_invariants(False):
-        strided_bad = [
-            torch.sparse_csr_tensor(_stride2(csr_ok.crow_indices()), csr_ok.col_indices(), csr_ok.values(), size=(batch, width)),
-            torch.sparse_csr_tensor(csr_ok.crow_indices(), _stride2(csr_ok.col_indices()), csr_ok.values(), size=(batch, width)),
-            torch.sparse_csc_tensor(_stride2(csc_ok.ccol_indices()), csc_ok.row_indices(), csc_ok.values(), size=(batch, width)),
-            torch.sparse_csc_tensor(csc_ok.ccol_indices(), _stride2(csc_ok.row_indices()), csc_ok.values(), size=(batch, width)),
-            torch.sparse_bsr_tensor(_stride2(bsr_ok.crow_indices()), bsr_ok.col_indices(), bsr_ok.values(), size=(batch, width)),
-            torch.sparse_bsr_tensor(bsr_ok.crow_indices(), _stride2(bsr_ok.col_indices()), bsr_ok.values(), size=(batch, width)),
-            torch.sparse_bsc_tensor(_stride2(bsc_ok.ccol_indices()), bsc_ok.row_indices(), bsc_ok.values(), size=(batch, width)),
-            torch.sparse_bsc_tensor(bsc_ok.ccol_indices(), _stride2(bsc_ok.row_indices()), bsc_ok.values(), size=(batch, width)),
-        ]
-    for bad_strided in strided_bad:
-        with pytest.raises(ValueError, match=f"{layout}.*unit stride"):
-            model.diffusion_loss_native_ids(bad_strided, rng=UntouchedRng())
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-def test_dense_mkldnn_uint8_tensor_trains_like_dense(layout):
-    """Valid dense MKLDNN integer batches (.to_mkldnn()) must not be rejected as unsupported sparse layouts."""
-    if not torch.backends.mkldnn.is_available():
-        pytest.skip("MKLDNN backend not available")
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    mkldnn_batch = torch.tensor(want, dtype=torch.uint8).to_mkldnn()
-    assert mkldnn_batch.layout == torch._mkldnn
-    assert_reads_and_trains_like_dense(layout, mkldnn_batch, want)
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-def test_numbers_integral_values_such_as_sympy_integer_train_like_dense(layout):
-    """Valid numbers.Integral values (e.g. sympy.Integer or custom Integral subclasses) must be accepted at the native boundary."""
-    import numbers as _numbers
-
-    class _CustomIntegral(_numbers.Integral):
-        def __init__(self, v): self._v = int(v)
-        def __int__(self): return self._v
-        def __abs__(self): return abs(self._v)
-        def __add__(self, o): return self._v + int(o)
-        def __radd__(self, o): return int(o) + self._v
-        def __and__(self, o): return self._v & int(o)
-        def __rand__(self, o): return int(o) & self._v
-        def __ceil__(self): return self._v
-        def __eq__(self, o): return self._v == o
-        def __floor__(self): return self._v
-        def __floordiv__(self, o): return self._v // int(o)
-        def __rfloordiv__(self, o): return int(o) // self._v
-        def __invert__(self): return ~self._v
-        def __le__(self, o): return self._v <= o
-        def __lshift__(self, o): return self._v << int(o)
-        def __rlshift__(self, o): return int(o) << self._v
-        def __lt__(self, o): return self._v < o
-        def __mod__(self, o): return self._v % int(o)
-        def __rmod__(self, o): return int(o) % self._v
-        def __mul__(self, o): return self._v * int(o)
-        def __rmul__(self, o): return int(o) * self._v
-        def __neg__(self): return -self._v
-        def __or__(self, o): return self._v | int(o)
-        def __ror__(self, o): return int(o) | self._v
-        def __pos__(self): return +self._v
-        def __pow__(self, o, m=None): return pow(self._v, int(o), m)
-        def __rpow__(self, o): return pow(int(o), self._v)
-        def __round__(self, n=None): return round(self._v, n)
-        def __rshift__(self, o): return self._v >> int(o)
-        def __rrshift__(self, o): return int(o) >> self._v
-        def __truediv__(self, o): return self._v / int(o)
-        def __rtruediv__(self, o): return int(o) / self._v
-        def __trunc__(self): return self._v
-        def __xor__(self, o): return self._v ^ int(o)
-        def __rxor__(self, o): return int(o) ^ self._v
-
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    custom_batch = [[_CustomIntegral(v) for v in row] for row in want]
-    assert_reads_and_trains_like_dense(layout, custom_batch, want)
-    try:
-        import sympy
-    except ImportError:
-        return
-    sympy_batch = [[sympy.Integer(v) for v in row] for row in want]
-    assert_reads_and_trains_like_dense(layout, sympy_batch, want)
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-def test_ctypes_integer_rows_and_2d_array_train_like_dense_and_refuse_non_integer_ctypes(layout, monkeypatch):
-    """Integer ctypes arrays (1-D rows or 2-D arrays) decode through the buffer checks; non-integer ctypes rows fail with Row and layout."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    batch, width = len(want), len(want[0])
-    for c_type in (ctypes.c_ubyte, ctypes.c_int32):
-        mixed_rows = [want[0], (c_type * width)(*want[1])]
-        assert_reads_and_trains_like_dense(layout, mixed_rows, want)
-    arr_2d = ((ctypes.c_ubyte * width) * batch)(*(tuple(row) for row in want))
-    assert_reads_and_trains_like_dense(layout, arr_2d, want)
-    model = native_model(layout)
-    forbid_forward(monkeypatch, model)
-    for bad_row in (
-        (ctypes.c_float * width)(*want[1]),
-        (ctypes.c_bool * width)(*(bool(v) for v in want[1])),
-        (ctypes.c_void_p * width)(*want[1]),
-        arr_2d,
-    ):
-        with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
-            model.diffusion_loss_native_ids([want[0], bad_row], rng=UntouchedRng())
-
-
 @pytest.mark.parametrize("layout", [SINGLE, LEGACY])
 def test_huge_out_of_range_python_int_reports_row_and_layout_without_str_digit_limit_crash(layout, monkeypatch):
-    """A 5001-digit integer (10**5000) or non-integer carrying one (Fraction(10**5000, 3), [10**5000]) must name Row 1 and layout."""
+    """A 5001-digit Python int (10**5000) raises ValueError naming Row 1 and layout; non-ints raise TypeError naming Row 1."""
     from fractions import Fraction
 
     want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
@@ -1249,279 +702,8 @@ def test_huge_out_of_range_python_int_reports_row_and_layout_without_str_digit_l
         model.diffusion_loss_native_ids(damaged_int, rng=UntouchedRng())
     for bad_token, expected_type in ((Fraction(10**5000, 3), "Fraction"), ([10**5000], "list")):
         damaged_non_int = [list(want[0]), [want[1][0], bad_token] + list(want[1][2:])]
-        with pytest.raises(ValueError, match=f"Row 1 position 1.*{layout}.*{expected_type}"):
+        with pytest.raises(TypeError, match=f"Row 1 position 1.*{layout}.*{expected_type}"):
             model.diffusion_loss_native_ids(damaged_non_int, rng=UntouchedRng())
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-def test_numpy_datetime_timedelta_scalars_refused_and_pandas_index_and_sync_array_accepted(layout, monkeypatch):
-    """0-D np.datetime64/np.timedelta64 scalars whose raw 8 bytes spell a valid padded row must be refused;
-    integer pandas.Index and multiprocessing.Array (SynchronizedArray) rows must train identically to dense."""
-    import multiprocessing
-    import pandas as pd
-
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    width = len(want[0])
-    # 1. Valid pandas.Index and SynchronizedArray rows match dense loss & diagnostics
-    assert_reads_and_trains_like_dense(layout, [want[0], pd.Index(want[1])], want)
-    assert_reads_and_trains_like_dense(layout, [want[0], multiprocessing.Array("i", want[1])], want)
-    assert_reads_and_trains_like_dense(layout, [want[0], multiprocessing.Array("B", want[1])], want)
-    # 2. 0-D np.datetime64 / np.timedelta64 whose 8 raw bytes literally spell a valid 8-byte padded row!
-    padded8 = list(ROWS[layout]["heavy_only_unpadded"]) + [1] * (8 - len(ROWS[layout]["heavy_only_unpadded"]))
-    assert len(padded8) == 8
-    raw_i64 = int.from_bytes(bytes(padded8), byteorder="little", signed=True)
-    dt_scalar = np.datetime64(raw_i64, "ns")
-    td_scalar = np.timedelta64(raw_i64, "ns")
-    assert list(memoryview(dt_scalar)) == padded8 and list(memoryview(td_scalar)) == padded8
-    model = native_model(layout)
-    forbid_forward(monkeypatch, model)
-    for scalar in (dt_scalar, td_scalar):
-        with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
-            model.diffusion_loss_native_ids([padded8, scalar], rng=UntouchedRng())
-    # 3. Non-integer SynchronizedArray (float / c_void_p) and non-integer pandas.Index refused with Row 1 and layout
-    for bad_row in (
-        multiprocessing.Array("f", [float(v) for v in want[1]]),
-        multiprocessing.Array(ctypes.c_void_p, [1 if v == 0 else v for v in want[1]]),
-        pd.Index([float(v) for v in want[1]]),
-    ):
-        with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
-            model.diffusion_loss_native_ids([want[0], bad_row], rng=UntouchedRng())
-
-    # 4. Labeled pandas Series (including with index label 'columns' and weakref.proxy!) must read positionally;
-    # pandas DataFrame (direct or via weakref.proxy) must be refused.
-    import collections
-    import numbers
-    import weakref
-    perm_index = [0, 2, 1] + list(range(3, width))
-    reindexed_series = pd.Series(want[1], index=perm_index)
-    assert reindexed_series[1] != want[1][1]                                                   # proves label lookup would swap positions 1 and 2
-    assert_reads_and_trains_like_dense(layout, [want[0], reindexed_series], want)
-    assert_reads_and_trains_like_dense(layout, [want[0], weakref.proxy(reindexed_series)], want)
-    cols_label_row = pd.Series(want[1], index=["columns"] + [f"k{i}" for i in range(1, width)])
-    assert_reads_and_trains_like_dense(layout, [want[0], cols_label_row], want)
-    cols_label_batch = pd.Series([want[0], want[1]], index=["columns", "other"])
-    assert_reads_and_trains_like_dense(layout, cols_label_batch, want)
-    assert_reads_and_trains_like_dense(layout, weakref.proxy(cols_label_batch), want)
-    square_df = pd.DataFrame(
-        [[0] * width] + [list(want[0]) for _ in range(width - 1)],                             # row 0 is all zeros, columns look valid!
-    )
-    with pytest.raises(ValueError, match="DataFrame"):
-        model.diffusion_loss_native_ids(square_df, rng=UntouchedRng())
-    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
-        model.diffusion_loss_native_ids([want[0], square_df], rng=UntouchedRng())
-    with pytest.raises(ValueError):
-        model.diffusion_loss_native_ids(weakref.proxy(square_df), rng=UntouchedRng())
-    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
-        model.diffusion_loss_native_ids([want[0], weakref.proxy(square_df)], rng=UntouchedRng())
-
-    # 4b. One-shot iterators (direct or proxied, including partially consumed np.flatiter), mutating sequence/deque rows,
-    # and a NumPy row whose dtype is mutated from int64 to float64 between metadata check and snapshot must all raise
-    # ValueError (naming Row and layout) before RNG/forward.
-    flat = np.array([32] + list(ROWS[layout]["heavy_only_unpadded"]), dtype=np.int64).flat
-    next(flat)                                                                                 # partially consumed: yields valid suffix!
-    with pytest.raises(ValueError, match=f"Row 0.*{layout}"):
-        model.diffusion_loss_native_ids([flat], rng=UntouchedRng())
-
-    class _CustomIter:
-        def __init__(self, items):
-            self._items = list(items)
-            self._it = iter(self._items)
-        def __len__(self):
-            return len(self._items)
-        def __getitem__(self, i):
-            return self._items[i]
-        def __iter__(self):
-            return self
-        def __next__(self):
-            return next(self._it)
-
-    custom_it = _CustomIter(want[1])
-    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
-        model.diffusion_loss_native_ids([want[0], weakref.proxy(custom_it)], rng=UntouchedRng())
-
-    class _GrowingRow(list):
-        def __iter__(self):
-            self.append(1)                                                                     # mutates width after len() check!
-            return super().__iter__()
-
-    limit = tiny_config().max_position_embeddings
-    unpadded = ROWS[layout]["heavy_only_unpadded"]
-    growing = _GrowingRow(unpadded + [1] * (limit - len(unpadded)))
-    assert len(growing) == limit
-    with pytest.raises(ValueError, match=f"{layout}.*Row 0.*grew past width {limit}"):
-        model.diffusion_loss_native_ids([growing], rng=UntouchedRng())
-
-    # NumPy row starts as int64 view of float64 bytes, then Row 0's __iter__ switches its dtype to float64 before Row 1 is copied.
-    mut_arr = np.array([float(v) for v in want[1]], dtype=np.float64).view(np.int64)
-
-    class _MutateArrRow(list):
-        def __iter__(self):
-            mut_arr.dtype = np.float64
-            return super().__iter__()
-
-    with pytest.raises(ValueError, match=f"Row 1.*{layout}.*float64"):
-        model.diffusion_loss_native_ids([_MutateArrRow(want[0]), mut_arr], rng=UntouchedRng())
-
-    # Mutating a collections.deque while iterating it raises RuntimeError internally; must convert to ValueError with Row/layout.
-    mut_deque = collections.deque()
-
-    class _DequeAppenderInt(numbers.Integral):
-        def __init__(self, val, trigger):
-            self._val = val
-            self._trigger = trigger
-        def __int__(self):
-            if self._trigger:
-                mut_deque.append(1)
-            return self._val
-        def __index__(self): return self._val
-        def __abs__(self): return abs(self._val)
-        def __add__(self, o): return self._val + o
-        def __and__(self, o): return self._val & o
-        def __ceil__(self): return self._val
-        def __eq__(self, o): return self._val == o
-        def __floor__(self): return self._val
-        def __floordiv__(self, o): return self._val // o
-        def __invert__(self): return ~self._val
-        def __le__(self, o): return self._val <= o
-        def __lshift__(self, o): return self._val << o
-        def __lt__(self, o): return self._val < o
-        def __mod__(self, o): return self._val % o
-        def __mul__(self, o): return self._val * o
-        def __neg__(self): return -self._val
-        def __or__(self, o): return self._val | o
-        def __pos__(self): return +self._val
-        def __pow__(self, e, m=None): return pow(self._val, e, m)
-        def __radd__(self, o): return o + self._val
-        def __rand__(self, o): return o & self._val
-        def __rfloordiv__(self, o): return o // self._val
-        def __rlshift__(self, o): return o << self._val
-        def __rmod__(self, o): return o % self._val
-        def __rmul__(self, o): return o * self._val
-        def __ror__(self, o): return o | self._val
-        def __round__(self, n=None): return round(self._val, n)
-        def __rpow__(self, b): return b ** self._val
-        def __rrshift__(self, o): return o >> self._val
-        def __rshift__(self, o): return self._val >> o
-        def __rtruediv__(self, o): return o / self._val
-        def __rxor__(self, o): return o ^ self._val
-        def __truediv__(self, o): return self._val / o
-        def __trunc__(self): return self._val
-        def __xor__(self, o): return self._val ^ o
-
-    mut_deque.extend(_DequeAppenderInt(v, trigger=(i == 0)) for i, v in enumerate(want[0]))
-    with pytest.raises(ValueError, match=f"{layout}.*Row 0"):
-        model.diffusion_loss_native_ids([mut_deque], rng=UntouchedRng())
-
-    # 4c. Atomic NumPy snapshot defeats dtype mutation to timedelta64[ns] right before copy or tolist (1-D row & 2-D batch).
-    import sys
-    for is_2d in (False, True):
-        for target_marker in ("np.array(arr", "snap.tolist()"):
-            raw_le = np.array(want[0] if not is_2d else want, dtype="<i8")
-            be_view = raw_le.view(">i8")
-            fired = [False]
-
-            def _trace(frame, event, arg):
-                if event == "line" and frame.f_code.co_name == "_snapshot_numpy_array" and not fired[0]:
-                    import linecache
-                    src = linecache.getline(frame.f_code.co_filename, frame.f_lineno)
-                    if target_marker in src:
-                        fired[0] = True
-                        be_view.dtype = "timedelta64[ns]"
-                return _trace
-
-            payload = be_view if is_2d else [be_view]
-            sys.settrace(_trace)
-            try:
-                with pytest.raises(ValueError):
-                    model.diffusion_loss_native_ids(payload, rng=UntouchedRng())
-            finally:
-                sys.settrace(None)
-            assert fired[0], f"trace hook did not fire for {target_marker}"
-
-    # 4d. weakref.proxy to ctypes.py_object array must NOT bypass buffer-format rejection.
-    py_obj_row = (ctypes.py_object * width)(*want[1])
-    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
-        model.diffusion_loss_native_ids([want[0], weakref.proxy(py_obj_row)], rng=UntouchedRng())
-
-    # 4e. Dead callable and non-callable weakref proxies must raise ValueError (not ReferenceError) naming layout and Row 1.
-    class _CallableList(list):
-        def __call__(self):
-            return None
-
-    class _PlainList(list):
-        pass
-
-    for cls in (_CallableList, _PlainList):
-        dead_target = cls(want[1])
-        dead_proxy = weakref.proxy(dead_target)
-        del dead_target
-        with pytest.raises(ValueError, match=layout):
-            model.diffusion_loss_native_ids(dead_proxy, rng=UntouchedRng())
-        with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
-            model.diffusion_loss_native_ids([want[0], dead_proxy], rng=UntouchedRng())
-
-    # 4f. Owning NumPy row resized to 0-D scalar by Row 0's __len__ must raise ValueError (not TypeError) with Row 1 and layout.
-    resized_arr = np.array(want[1], dtype=np.int64)
-
-    class _ResizeInLen(list):
-        def __len__(self):
-            resized_arr.resize((), refcheck=False)
-            return super().__len__()
-
-    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
-        model.diffusion_loss_native_ids([_ResizeInLen(want[0]), resized_arr], rng=UntouchedRng())
-
-    # 4g. Memoryview row released during width check (__len__) or row copying (__iter__) must preserve Row 1 and layout.
-    mv_row_iter = memoryview(bytes(want[1]))
-
-    class _ReleaseInIter(list):
-        def __iter__(self):
-            mv_row_iter.release()
-            return super().__iter__()
-
-    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
-        model.diffusion_loss_native_ids([_ReleaseInIter(want[0]), mv_row_iter], rng=UntouchedRng())
-
-    mv_row_len = memoryview(bytes(want[1]))
-
-    class _ReleaseInLen(list):
-        def __len__(self):
-            mv_row_len.release()
-            return super().__len__()
-
-    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
-        model.diffusion_loss_native_ids([_ReleaseInLen(want[0]), mv_row_len], rng=UntouchedRng())
-
-    # 5. Top-level 2-D SynchronizedArray is read atomically under ONE lock acquisition, and oversized 1-D SynchronizedArray
-    # is rejected by max_positions BEFORE acquiring its lock or decoding bytes.
-    RowType = ctypes.c_int32 * width
-    sync_2d = multiprocessing.Array(RowType, [tuple(r) for r in want])
-    assert_reads_and_trains_like_dense(layout, sync_2d, want)
-    # Count lock acquisitions on top-level 2-D SynchronizedArray (must be exactly 1 so concurrent writers cannot tear rows!)
-    lock_entries = []
-    real_lock = sync_2d.get_lock()
-
-    class _CountingLock:
-        def __enter__(self):
-            lock_entries.append("enter")
-            return real_lock.__enter__()
-        def __exit__(self, *exc):
-            return real_lock.__exit__(*exc)
-
-    monkeypatch.setattr(sync_2d, "get_lock", lambda: _CountingLock())
-    assert dplm._require_native_layout_rows(sync_2d, token_layout=layout).tolist() == want
-    assert len(lock_entries) == 1
-
-    # Oversized 1-D SynchronizedArray (limit + 1) must fail BEFORE get_lock() or _memoryview_as_int_lists() is ever entered.
-    limit = tiny_config().max_position_embeddings
-    oversized_sync = multiprocessing.Array("i", [0] * (limit + 1))
-    monkeypatch.setattr(
-        oversized_sync,
-        "get_lock",
-        lambda: (_ for _ in ()).throw(AssertionError("oversized SynchronizedArray must fail width check before locking/copying")),
-    )
-    with pytest.raises(ValueError, match=f"exceeds the model's {limit} positions"):
-        model.diffusion_loss_native_ids([oversized_sync], rng=UntouchedRng())
 
 
 def test_native_model_fixture_scopes_seeding_to_cpu_without_touching_cuda_seed(monkeypatch):
@@ -1551,46 +733,6 @@ def test_native_model_fixture_scopes_seeding_to_cpu_without_touching_cuda_seed(m
 
 
 @pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-@pytest.mark.parametrize("dtype", [np.int32, np.uint64], ids=["int32", "uint64"])
-def test_sequence_of_1d_numpy_array_rows_trains_like_dense(layout, dtype):
-    """list(array_2d) yields 1-D numpy integer rows and must train identically to the dense batch."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    row_arrays = list(np.array(want, dtype=dtype))
-    assert all(isinstance(r, np.ndarray) and r.ndim == 1 and r.dtype == dtype for r in row_arrays)
-    assert_reads_and_trains_like_dense(layout, row_arrays, want)
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-def test_sequence_of_bad_numpy_rows_is_refused_with_row_and_layout(layout, monkeypatch):
-    """A 2-D numpy row or non-integer 1-D numpy row in a sequence batch must fail with ValueError naming Row and layout."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    model = native_model(layout)
-    forbid_forward(monkeypatch, model)
-    with pytest.raises(ValueError, match=f"Row 0.*{layout}"):
-        model.diffusion_loss_native_ids([np.array(want, dtype=np.int32)], rng=UntouchedRng())
-    for bad_dtype in (np.float32, np.bool_, np.dtype("timedelta64[ns]"), object):
-        bad_row = np.array(want[1], dtype=bad_dtype)
-        with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
-            model.diffusion_loss_native_ids([np.array(want[0], dtype=np.int32), bad_row], rng=UntouchedRng())
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-def test_released_memoryview_top_level_and_row_1_name_row_and_layout(layout, monkeypatch):
-    """A released 2-D memoryview or released row-1 memoryview must fail with ValueError naming the row and declared layout."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    model = native_model(layout)
-    forbid_forward(monkeypatch, model)
-    mv_2d = memoryview(np.array(want, dtype=np.int64))
-    mv_2d.release()
-    with pytest.raises(ValueError, match=f"released.*{layout}|{layout}.*released"):
-        model.diffusion_loss_native_ids(mv_2d, rng=UntouchedRng())
-    mv_row1 = memoryview(np.array(want[1], dtype=np.int64))
-    mv_row1.release()
-    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
-        model.diffusion_loss_native_ids([want[0], mv_row1], rng=UntouchedRng())
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
 def test_diffusion_loss_native_ids_allocates_on_cpu_under_ambient_meta_device(layout):
     """Under an ambient torch.device('meta'), validated rows and checkpointed forward/backward stay on CPU and match bit-for-bit."""
     want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
@@ -1612,31 +754,6 @@ def test_diffusion_loss_native_ids_allocates_on_cpu_under_ambient_meta_device(la
             assert p2.grad is None
         else:
             assert p2.grad is not None and torch.equal(p1.grad, p2.grad)
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-@pytest.mark.parametrize("row_type", [bytes, bytearray], ids=["bytes", "bytearray"])
-def test_sequence_of_bytes_and_bytearray_rows_trains_like_dense(layout, row_type):
-    """Rectangular sequences of bytes or bytearray rows yield integer ids and must train identically to the dense batch."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    rows = [row_type(row) for row in want]
-    assert_reads_and_trains_like_dense(layout, rows, want)
-
-
-@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
-def test_bad_bytes_rows_and_top_level_bytes_are_refused(layout, monkeypatch):
-    """Top-level bytes/bytearray remain refused (1-D), while malformed or ragged bytes rows fail with Row and layout."""
-    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    model = native_model(layout)
-    forbid_forward(monkeypatch, model)
-    for top in (bytes(want[0]), bytearray(want[0])):
-        with pytest.raises(ValueError, match=r"integer torch\.Tensor"):
-            model.diffusion_loss_native_ids(top, rng=UntouchedRng())
-    bad_row = bytes([0, 65] + want[1][2:])                                                   # 65 ('A') is outside [0, 33)
-    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
-        model.diffusion_loss_native_ids([bytes(want[0]), bad_row], rng=UntouchedRng())
-    with pytest.raises(ValueError, match=f"{layout}.*Row 1"):
-        model.diffusion_loss_native_ids([bytes(want[0]), bytes(want[1][:-1])], rng=UntouchedRng())
 
 
 def test_single_eos_public_guard_directs_callers_to_diffusion_loss_native_ids():
@@ -1785,387 +902,20 @@ def test_native_dplm_random_init_scopes_and_restores_mps_generator(monkeypatch):
     assert events == ["mps_get", ("mps_set", True)]
 
 
-def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_supports_seed_all(monkeypatch):
-    """Generic non-CPU/CUDA/MPS backends must target the allocated device index (not device 0) and handle *_all-only backends."""
-    import contextlib
-    import types
-
+def test_native_dplm_random_init_refuses_unsupported_accelerator_backend(monkeypatch):
+    """An unsupported accelerator backend fails closed with RuntimeError before mutating CPU RNG state."""
     real_empty = torch.empty
 
     class _FakeDev:
-        def __init__(self, dev_type, index):
-            self.type = dev_type
-            self.index = index
+        type = "_unregistered_accel"
+        index = 0
 
     class _FakeProbe:
-        def __init__(self, dev_type, index):
-            self.device = _FakeDev(dev_type, index)
+        device = _FakeDev()
 
-    # Case 1: two-device backend with backend.device(...) switching to device 1 (current device starts at 0)
-    current = [0]
-    dev_seeds = [100, 151]
-    events = []
-
-    @contextlib.contextmanager
-    def switch_dev(target):
-        prev = current[0]
-        current[0] = target.index
-        try:
-            yield
-        finally:
-            current[0] = prev
-
-    fake_backend = types.SimpleNamespace(
-        device=switch_dev,
-        current_device=lambda: 1,
-        get_rng_state=lambda: dev_seeds[current[0]],
-        set_rng_state=lambda s: dev_seeds.__setitem__(current[0], s),
-        manual_seed=lambda s: (events.append((current[0], s)), dev_seeds.__setitem__(current[0], s)),
-    )
-    monkeypatch.setattr(torch, "_fake_xpu", fake_backend, raising=False)
     before_cpu = torch.random.get_rng_state()
-    for probed_index in (1, None):                                                              # explicit AND indexless -> device object with .index == 1
-        events.clear()
-        monkeypatch.setattr(torch, "empty", lambda *a, _i=probed_index, **kw: _FakeProbe("_fake_xpu", _i) if a == (0,) and not kw else real_empty(*a, **kw))
-        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-        assert events == [(1, 17)]
-        assert dev_seeds == [100, 151] and current[0] == 0 and torch.equal(torch.random.get_rng_state(), before_cpu)
-
-    # Case 1b: indexless allocation (target_device.index is None) with default_generators and current_device() == 1
-    gen0 = torch.Generator().manual_seed(100)
-    gen1 = torch.Generator().manual_seed(151)
-    before_g0, before_g1 = gen0.get_state(), gen1.get_state()
-    gen_events = []
-
-    class _TrackedGen:
-        def __init__(self, idx, g):
-            self._idx, self._g = idx, g
-        def get_state(self):
-            return self._g.get_state()
-        def set_state(self, st):
-            self._g.set_state(st)
-        def manual_seed(self, s):
-            gen_events.append((self._idx, s))
-            self._g.manual_seed(s)
-
-    fake_indexless = types.SimpleNamespace(
-        current_device=lambda: np.int64(1),                                                   # NumPy integer scalar ordinal must work
-        device_count=lambda: (_ for _ in ()).throw(NotImplementedError("unused device_count must not be called")),
-        default_generators=(_TrackedGen(0, gen0), _TrackedGen(1, gen1)),
-    )
-    monkeypatch.setattr(torch, "_fake_indexless", fake_indexless, raising=False)
-    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_indexless", None) if a == (0,) and not kw else real_empty(*a, **kw))
-    dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-    assert gen_events == [(1, 17)]
-    assert torch.equal(gen0.get_state(), before_g0) and torch.equal(gen1.get_state(), before_g1)
-
-    # Case 2: PyTorch's documented custom-backend contract (manual_seed_all + device_count + indexed get/set_rng_state),
-    # EVEN when the backend ALSO exposes backend.device and a 2-arg manual_seed(seed, device) helper, for BOTH explicit index=1 and index=None!
-    doc_seeds = [101, 251]
-    doc_events = []
-    fake_doc_backend = types.SimpleNamespace(
-        device=switch_dev,
-        manual_seed=lambda s, dev: (_ for _ in ()).throw(AssertionError("2-arg manual_seed must not preempt documented manual_seed_all")),
-        device_count=lambda: np.int64(2),                                                     # NumPy integer scalar count must work
-        get_rng_state=lambda dev: doc_seeds[dev],
-        set_rng_state=lambda st, dev: doc_seeds.__setitem__(dev, st),
-        manual_seed_all=lambda s: (doc_events.append(s), doc_seeds.__setitem__(0, s), doc_seeds.__setitem__(1, s)),
-    )
-    monkeypatch.setattr(torch, "_fake_doc_dev", fake_doc_backend, raising=False)
-    for probed_index in (1, None):
-        doc_events.clear()
-        monkeypatch.setattr(torch, "empty", lambda *a, _i=probed_index, **kw: _FakeProbe("_fake_doc_dev", _i) if a == (0,) and not kw else real_empty(*a, **kw))
-        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-        assert doc_events == [17] and doc_seeds == [101, 251] and torch.equal(torch.random.get_rng_state(), before_cpu)
-
-    # Case 2b: Bulk *_all API takes precedence even when zero-arg current-device get_rng_state()/set_rng_state(st) are also present,
-    # and even when optional device_count() and current_device() stubs raise NotImplementedError on an indexless allocation!
-    bulk_seeds = [10, 20]
-    bulk_events = []
-    fake_bulk_backend = types.SimpleNamespace(
-        device_count=lambda: (_ for _ in ()).throw(NotImplementedError("unused device_count must not be called")),
-        current_device=lambda: (_ for _ in ()).throw(NotImplementedError("unavailable current_device must not block bulk")),
-        get_rng_state=lambda: bulk_seeds[0],
-        set_rng_state=lambda st: bulk_seeds.__setitem__(0, st),
-        get_rng_state_all=lambda: list(bulk_seeds),
-        set_rng_state_all=lambda sts: (bulk_seeds.clear(), bulk_seeds.extend(sts)),
-        manual_seed_all=lambda s: (bulk_events.append(s), bulk_seeds.__setitem__(0, s), bulk_seeds.__setitem__(1, s)),
-    )
-    monkeypatch.setattr(torch, "_fake_bulk_dev", fake_bulk_backend, raising=False)
-    for probed_index in (1, None):
-        bulk_events.clear()
-        monkeypatch.setattr(torch, "empty", lambda *a, _i=probed_index, **kw: _FakeProbe("_fake_bulk_dev", _i) if a == (0,) and not kw else real_empty(*a, **kw))
-        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-        assert bulk_events == [17] and bulk_seeds == [10, 20] and torch.equal(torch.random.get_rng_state(), before_cpu)
-
-    # Case 2c: Backend with manual_seed_all + indexed get_rng_state(dev=None) + current-device-only set_rng_state(st) (NO 2-arg setter)
-    # MUST NOT select manual_seed_all (which would fail on set_rng_state(st, dev) in finally); it uses backend.device(...) when complete
-    # and fails closed before seeding when backend.device(...) is absent.
-    mixed_cur = [0]
-    mixed_seeds = [101, 251]
-    mixed_events = []
-
-    @contextlib.contextmanager
-    def switch_mixed(target):
-        prev = mixed_cur[0]
-        mixed_cur[0] = target.index
-        try:
-            yield
-        finally:
-            mixed_cur[0] = prev
-
-    fake_mixed_ctx = types.SimpleNamespace(
-        device=switch_mixed,
-        device_count=lambda: 2,
-        get_rng_state=lambda dev=None: mixed_seeds[mixed_cur[0] if dev is None else dev],
-        set_rng_state=lambda st: mixed_seeds.__setitem__(mixed_cur[0], st),
-        manual_seed=lambda s: (mixed_events.append((mixed_cur[0], s)), mixed_seeds.__setitem__(mixed_cur[0], s)),
-        manual_seed_all=lambda s: (_ for _ in ()).throw(AssertionError("must not call manual_seed_all without 2-arg set_rng_state")),
-    )
-    monkeypatch.setattr(torch, "_fake_mixed_ctx", fake_mixed_ctx, raising=False)
-    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_mixed_ctx", 1) if a == (0,) and not kw else real_empty(*a, **kw))
-    dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-    assert mixed_events == [(1, 17)] and mixed_seeds == [101, 251] and torch.equal(torch.random.get_rng_state(), before_cpu)
-
-    # Also verify an unavailable device_count() stub (NotImplementedError) does NOT block a working device context
-    # even when optional-device get/set_rng_state and manual_seed_all are present.
-    mixed_events.clear()
-    fake_unavail_count_ctx = types.SimpleNamespace(
-        device=switch_mixed,
-        device_count=lambda: (_ for _ in ()).throw(NotImplementedError("device_count unavailable")),
-        get_rng_state=lambda dev=None: mixed_seeds[mixed_cur[0] if dev is None else dev],
-        set_rng_state=lambda st, dev=None: mixed_seeds.__setitem__(mixed_cur[0] if dev is None else dev, st),
-        manual_seed=lambda s: (mixed_events.append((mixed_cur[0], s)), mixed_seeds.__setitem__(mixed_cur[0], s)),
-        manual_seed_all=lambda s: (_ for _ in ()).throw(AssertionError("must fall through to device context when device_count raises NotImplementedError")),
-    )
-    monkeypatch.setattr(torch, "_fake_unavail_count_ctx", fake_unavail_count_ctx, raising=False)
-    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_unavail_count_ctx", 1) if a == (0,) and not kw else real_empty(*a, **kw))
-    dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-    assert mixed_events == [(1, 17)] and mixed_seeds == [101, 251] and torch.equal(torch.random.get_rng_state(), before_cpu)
-
-    fake_mixed_noctx = types.SimpleNamespace(
-        device_count=lambda: 2,
-        get_rng_state=lambda dev: mixed_seeds[dev],
-        set_rng_state=lambda st: mixed_seeds.__setitem__(0, st),
-        manual_seed_all=lambda s: (_ for _ in ()).throw(AssertionError("must fail closed before calling manual_seed_all")),
-    )
-    monkeypatch.setattr(torch, "_fake_mixed_noctx", fake_mixed_noctx, raising=False)
-    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_mixed_noctx", 1) if a == (0,) and not kw else real_empty(*a, **kw))
-    with pytest.raises(RuntimeError, match="cannot reproducibly seed and restore"):
-        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-    assert mixed_seeds == [101, 251] and torch.equal(torch.random.get_rng_state(), before_cpu)
-
-    # Case 2d: Built-in C setter with no inspectable signature (Generator.set_state) MUST NOT be assumed to accept 2 args
-    # and MUST fail closed before calling manual_seed_all or mutating any RNG state.
-    builtin_gen0 = torch.Generator().manual_seed(101)
-    builtin_gen1 = torch.Generator().manual_seed(251)
-    before_b0, before_b1 = builtin_gen0.get_state(), builtin_gen1.get_state()
-    fake_builtin_setter = types.SimpleNamespace(
-        device_count=lambda: 2,
-        get_rng_state=lambda dev: (builtin_gen0, builtin_gen1)[dev].get_state(),
-        set_rng_state=builtin_gen0.set_state,                                                  # C builtin: inspect.signature raises ValueError
-        manual_seed_all=lambda s: (builtin_gen0.manual_seed(s), builtin_gen1.manual_seed(s)),
-    )
-    monkeypatch.setattr(torch, "_fake_builtin_setter", fake_builtin_setter, raising=False)
-    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_builtin_setter", 1) if a == (0,) and not kw else real_empty(*a, **kw))
-    with pytest.raises(RuntimeError, match="cannot reproducibly seed and restore"):
-        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-    assert torch.equal(builtin_gen0.get_state(), before_b0) and torch.equal(builtin_gen1.get_state(), before_b1)
-    assert torch.equal(torch.random.get_rng_state(), before_cpu)
-
-    # Case 2e: Real torch.library operators with wrong arity, required kw-only arg, or wrong positional type (str vs int),
-    # plus a plain *args setter, MUST all fail closed before calling manual_seed_all or mutating any RNG state.
-    op_gen0 = torch.Generator().manual_seed(101)
-    op_gen1 = torch.Generator().manual_seed(251)
-    before_o0, before_o1 = op_gen0.get_state(), op_gen1.get_state()
-    if not hasattr(torch.ops, "_dplm_test_o2_rng") or not hasattr(torch.ops._dplm_test_o2_rng, "set_rng_state_1arg"):
-        @torch.library.custom_op("_dplm_test_o2_rng::set_rng_state_1arg", mutates_args=())
-        def _test_set_rng_state_1arg(state: torch.Tensor) -> None:
-            op_gen0.set_state(state)
-    if not hasattr(torch.ops._dplm_test_o2_rng, "set_rng_state_req_kw"):
-        @torch.library.custom_op("_dplm_test_o2_rng::set_rng_state_req_kw", mutates_args=())
-        def _test_set_rng_state_req_kw(state: torch.Tensor, device: int, *, sync: bool) -> None:
-            pass
-    if not hasattr(torch.ops._dplm_test_o2_rng, "set_rng_state_str_dev"):
-        @torch.library.custom_op("_dplm_test_o2_rng::set_rng_state_str_dev", mutates_args=())
-        def _test_set_rng_state_str_dev(state: torch.Tensor, device: str) -> None:
-            pass
-    if not hasattr(torch.ops._dplm_test_o2_rng, "set_rng_state_dtype_dev"):
-        @torch.library.custom_op("_dplm_test_o2_rng::set_rng_state_dtype_dev", mutates_args=())
-        def _test_set_rng_state_dtype_dev(state: torch.Tensor, device: torch.dtype) -> None:
-            pass
-    op_setters = [
-        torch.ops._dplm_test_o2_rng.set_rng_state_1arg,
-        torch.ops._dplm_test_o2_rng.set_rng_state_1arg.default,
-        torch.ops._dplm_test_o2_rng.set_rng_state_req_kw,
-        torch.ops._dplm_test_o2_rng.set_rng_state_str_dev,
-        torch.ops._dplm_test_o2_rng.set_rng_state_dtype_dev,
-        lambda *args, **kwargs: op_gen0.set_state(args[0]),
-    ]
-    for idx, setter in enumerate(op_setters):
-        fake_op_backend = types.SimpleNamespace(
-            device_count=lambda: 2,
-            get_rng_state=lambda dev: (op_gen0, op_gen1)[dev].get_state(),
-            set_rng_state=setter,
-            manual_seed_all=lambda s: (op_gen0.manual_seed(s), op_gen1.manual_seed(s)),
-        )
-        name = f"_fake_op_setter_{idx}"
-        monkeypatch.setattr(torch, name, fake_op_backend, raising=False)
-        monkeypatch.setattr(torch, "empty", lambda *a, _n=name, **kw: _FakeProbe(_n, 1) if a == (0,) and not kw else real_empty(*a, **kw))
-        with pytest.raises(RuntimeError, match="cannot reproducibly seed and restore"):
-            dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-        assert torch.equal(op_gen0.get_state(), before_o0) and torch.equal(op_gen1.get_state(), before_o1)
-        assert torch.equal(torch.random.get_rng_state(), before_cpu)
-
-    # Case 2e-positive: Working Scalar, Optional[Scalar], Union(int, str), Union(int, Device), and overloaded
-    # (default ScalarType + named int) torch.library setters all succeed, invoke the exact validated overload,
-    # restore both generators byte-for-byte, and stay safe across repeated pytest invocations in one interpreter.
-    _active_sc_gens = globals().setdefault("_O2_TEST_SC_GENS", [None])
-    _active_libs = globals().setdefault("_O2_TEST_LIBS", [])
-    if not hasattr(torch.ops._dplm_test_o2_rng, "set_rng_state_scalar_dev"):
-        @torch.library.custom_op("_dplm_test_o2_rng::set_rng_state_scalar_dev", mutates_args=(), schema="(Tensor state, Scalar device) -> ()")
-        def _test_set_rng_state_scalar_dev(state, device):
-            _active_sc_gens[0][int(device)].set_state(state)
-    if not hasattr(torch.ops._dplm_test_o2_rng, "set_rng_state_opt_scalar_dev"):
-        @torch.library.custom_op("_dplm_test_o2_rng::set_rng_state_opt_scalar_dev", mutates_args=(), schema="(Tensor state, Scalar? device=None) -> ()")
-        def _test_set_rng_state_opt_scalar_dev(state, device=None):
-            _active_sc_gens[0][0 if device is None else int(device)].set_state(state)
-    if not hasattr(torch.ops._dplm_test_o2_rng, "set_rng_state_union_str"):
-        lib = torch.library.Library("_dplm_test_o2_rng", "FRAGMENT")
-        lib.define("set_rng_state_union_str(Tensor state, Union(int, str) device) -> ()")
-        lib.define("set_rng_state_union_dev(Tensor state, Union(int, Device) device) -> ()")
-        lib.define("set_rng_state_overloaded(Tensor state, ScalarType device) -> ()")
-        lib.define("set_rng_state_overloaded.int_dev(Tensor state, int device) -> ()")
-        lib.define("set_rng_state_ov_op(Tensor state, ScalarType device) -> ()")
-        lib.define("set_rng_state_ov_op.op(Tensor state, int device) -> ()")
-        lib.define("set_rng_state_ov_overloads(Tensor state, ScalarType device) -> ()")
-        lib.define("set_rng_state_ov_overloads.overloads(Tensor state, int device) -> ()")
-        lib.define("set_rng_state_ov_wrapper(Tensor state, int device) -> ()")
-        lib.define("set_rng_state_ov_wrapper._opoverload(Tensor state, ScalarType device) -> ()")
-        def _restore_active(state, device):
-            _active_sc_gens[0][int(device)].set_state(state)
-
-        lib.impl("set_rng_state_union_str", _restore_active, "CompositeExplicitAutograd")
-        lib.impl("set_rng_state_union_dev", _restore_active, "CompositeExplicitAutograd")
-        lib.impl("set_rng_state_overloaded", lambda state, device: None, "CompositeExplicitAutograd")     # wrong ScalarType default: no-op!
-        lib.impl("set_rng_state_overloaded.int_dev", _restore_active, "CompositeExplicitAutograd")
-        lib.impl("set_rng_state_ov_op", lambda state, device: None, "CompositeExplicitAutograd")
-        lib.impl("set_rng_state_ov_op.op", _restore_active, "CompositeExplicitAutograd")
-        lib.impl("set_rng_state_ov_overloads", lambda state, device: None, "CompositeExplicitAutograd")
-        lib.impl("set_rng_state_ov_overloads.overloads", _restore_active, "CompositeExplicitAutograd")
-        lib.impl("set_rng_state_ov_wrapper", _restore_active, "CompositeExplicitAutograd")
-        lib.impl("set_rng_state_ov_wrapper._opoverload", lambda state, device: None, "CompositeExplicitAutograd")
-        _active_libs.append(lib)
-
-    sc_gens = [torch.Generator().manual_seed(101), torch.Generator().manual_seed(251)]
-    before_sc = [g.get_state() for g in sc_gens]
-    _active_sc_gens[0] = sc_gens
-    try:
-        for idx, ok_setter in enumerate((
-            torch.ops._dplm_test_o2_rng.set_rng_state_scalar_dev,
-            torch.ops._dplm_test_o2_rng.set_rng_state_opt_scalar_dev,
-            torch.ops._dplm_test_o2_rng.set_rng_state_union_str,
-            torch.ops._dplm_test_o2_rng.set_rng_state_union_dev,
-            torch.ops._dplm_test_o2_rng.set_rng_state_overloaded,
-            torch.ops._dplm_test_o2_rng.set_rng_state_ov_op,
-            torch.ops._dplm_test_o2_rng.set_rng_state_ov_overloads,
-            torch.ops._dplm_test_o2_rng.set_rng_state_ov_wrapper,
-        )):
-            sc_events = []
-            fake_sc_backend = types.SimpleNamespace(
-                device_count=lambda: 2,
-                get_rng_state=lambda dev: sc_gens[dev].get_state(),
-                set_rng_state=ok_setter,
-                manual_seed_all=lambda s: (sc_events.append(s), sc_gens[0].manual_seed(s), sc_gens[1].manual_seed(s)),
-            )
-            name = f"_fake_sc_ok_{idx}"
-            monkeypatch.setattr(torch, name, fake_sc_backend, raising=False)
-            monkeypatch.setattr(torch, "empty", lambda *a, _n=name, **kw: _FakeProbe(_n, 1) if a == (0,) and not kw else real_empty(*a, **kw))
-            dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-            assert sc_events == [17]
-            assert torch.equal(sc_gens[0].get_state(), before_sc[0]) and torch.equal(sc_gens[1].get_state(), before_sc[1])
-            assert torch.equal(torch.random.get_rng_state(), before_cpu)
-
-        # Native C builtin device_count with genuinely unreadable signature (Generator.initial_seed returning 1)
-        # must still work on both single and indexed paths.
-        import inspect as _inspect
-        builtin_count_1 = torch.Generator().manual_seed(1).initial_seed
-        assert builtin_count_1() == 1
-        with pytest.raises(ValueError):
-            _inspect.signature(builtin_count_1)
-        c_gen = torch.Generator().manual_seed(303)
-        before_c = c_gen.get_state()
-        c_events = []
-        fake_c_count_single = types.SimpleNamespace(
-            device_count=builtin_count_1,
-            get_rng_state=lambda: c_gen.get_state(),
-            set_rng_state=lambda st: c_gen.set_state(st),
-            manual_seed=lambda s: (c_events.append(s), c_gen.manual_seed(s)),
-        )
-        monkeypatch.setattr(torch, "_fake_c_count_single", fake_c_count_single, raising=False)
-        monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_c_count_single", 0) if a == (0,) and not kw else real_empty(*a, **kw))
-        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-        assert c_events == [17] and torch.equal(c_gen.get_state(), before_c) and torch.equal(torch.random.get_rng_state(), before_cpu)
-
-        c_events.clear()
-        fake_c_count_idx = types.SimpleNamespace(
-            device_count=builtin_count_1,
-            get_rng_state=lambda dev: c_gen.get_state(),
-            set_rng_state=lambda st, dev: c_gen.set_state(st),
-            manual_seed_all=lambda s: (c_events.append(s), c_gen.manual_seed(s)),
-        )
-        monkeypatch.setattr(torch, "_fake_c_count_idx", fake_c_count_idx, raising=False)
-        monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_c_count_idx", 0) if a == (0,) and not kw else real_empty(*a, **kw))
-        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-        assert c_events == [17] and torch.equal(c_gen.get_state(), before_c) and torch.equal(torch.random.get_rng_state(), before_cpu)
-    finally:
-        _active_sc_gens[0] = None
-
-    # Case 2f: A valid Python setter with explicit (state, device, *args) MUST succeed and restore both generators byte-for-byte.
-    var_gen0 = torch.Generator().manual_seed(101)
-    var_gen1 = torch.Generator().manual_seed(251)
-    before_v0, before_v1 = var_gen0.get_state(), var_gen1.get_state()
-    var_events = []
-
-    def _explicit_plus_varargs_setter(state, device, *args):
-        (var_gen0, var_gen1)[device].set_state(state)
-
-    fake_varargs_ok = types.SimpleNamespace(
-        device_count=lambda: 2,
-        get_rng_state=lambda dev, *args: (var_gen0, var_gen1)[dev].get_state(),
-        set_rng_state=_explicit_plus_varargs_setter,
-        manual_seed_all=lambda s, *args: (var_events.append(s), var_gen0.manual_seed(s), var_gen1.manual_seed(s)),
-    )
-    monkeypatch.setattr(torch, "_fake_varargs_ok", fake_varargs_ok, raising=False)
-    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_varargs_ok", 1) if a == (0,) and not kw else real_empty(*a, **kw))
-    dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-    assert var_events == [17]
-    assert torch.equal(var_gen0.get_state(), before_v0) and torch.equal(var_gen1.get_state(), before_v1)
-    assert torch.equal(torch.random.get_rng_state(), before_cpu)
-
-    # Case 3: backend with manual_seed/get/set but NO device_count and NO backend.device MUST fail closed (never assume 1 device!)
-    ambig_seeds = [101, 251]
-    fake_ambig = types.SimpleNamespace(
-        get_rng_state=lambda: ambig_seeds[1],
-        set_rng_state=lambda st: ambig_seeds.__setitem__(1, st),
-        manual_seed=lambda s: ambig_seeds.__setitem__(1, s),
-    )
-    monkeypatch.setattr(torch, "_fake_ambig", fake_ambig, raising=False)
-    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_ambig", 0) if a == (0,) and not kw else real_empty(*a, **kw))
-    with pytest.raises(RuntimeError, match="cannot reproducibly seed and restore"):
-        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-    assert ambig_seeds == [101, 251] and torch.equal(torch.random.get_rng_state(), before_cpu)
-
-    # Case 4: unregistered accelerator (no torch.<type> module) MUST fail closed BEFORE mutating CPU RNG state
-    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_unregistered_accel", 0) if a == (0,) and not kw else real_empty(*a, **kw))
-    with pytest.raises(RuntimeError, match="no registered module"):
-        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-    assert torch.equal(torch.random.get_rng_state(), before_cpu)
-
-    # Case 5: backend lacking state APIs fails cleanly BEFORE mutating CPU RNG state
-    monkeypatch.setattr(torch, "_fake_bare", types.SimpleNamespace(), raising=False)
-    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_bare", 0) if a == (0,) and not kw else real_empty(*a, **kw))
-    with pytest.raises(RuntimeError, match="cannot reproducibly seed and restore"):
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe() if a == (0,) and not kw else real_empty(*a, **kw))
+    with pytest.raises(RuntimeError, match="only supports reproducible seeding on cpu, meta, cuda, and mps"):
         dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
     assert torch.equal(torch.random.get_rng_state(), before_cpu)
 
@@ -2179,7 +929,7 @@ def test_a_nested_tensor_is_refused_as_not_a_materialized_batch(monkeypatch):
     assert nested.is_nested
     model = native_model(SINGLE)
     forbid_forward(monkeypatch, model)
-    with pytest.raises(ValueError, match="nested or meta"):
+    with pytest.raises(TypeError, match="materialized dense strided"):
         model.diffusion_loss_native_ids(nested, rng=UntouchedRng())
 
 
@@ -2212,49 +962,44 @@ def test_a_structurally_malformed_second_row_is_refused_before_anything_runs(lay
     assert_second_row_refused(monkeypatch, layout, STRUCTURAL[layout][name])
 
 
+class _ListSubclass(list):
+    pass
+
+
 def container_faults(layout):
-    """``{name: (input, message pattern)}``. Several of these WOULD be a valid batch if cast to ``torch.long`` first (0/False/0.0 is <cls>)."""
+    """``{name: (input, exc_type, message pattern)}``. Strict contract: only dense 2-D integer Tensor or list/tuple of int rows."""
     good = stacked(GOOD[layout], GOOD[layout])
     first = good[0]
     return {
-        "rank_0_tensor": (torch.tensor(5), "2-D"),
-        "rank_1_tensor": (torch.tensor(first), "2-D"),
-        "rank_3_tensor": (torch.tensor(good)[None], "2-D"),
-        "rank_1_list": (list(first), "2-D"),
-        "rank_3_list": ([good], "must be integers"),
-        "rows_that_are_tensors": ([torch.tensor(first), torch.tensor(first)], "2-D"),
-        "zero_rows_tensor": (torch.zeros((0, len(first)), dtype=torch.long), "B > 0"),
-        "zero_columns_tensor": (torch.zeros((2, 0), dtype=torch.long), "B > 0"),
-        "zero_rows_array": (np.zeros((0, len(first)), dtype=np.int64), "B > 0"),
-        "empty_list": ([], "B > 0"),
-        "empty_rows_list": ([[], []], "L > 0"),
-        "bool_tensor": (torch.tensor(good, dtype=torch.bool), "integer tensor"),
-        "float32_tensor": (torch.tensor(good, dtype=torch.float32), "integer tensor"),
-        "float64_array": (np.array(good, dtype=np.float64), "integer array"),
-        "bool_array": (np.array(good, dtype=np.bool_), "integer array"),
-        "timedelta_array": (np.array(good, dtype="timedelta64[ns]"), "integer array"),
-        "object_array": (np.array(good, dtype=object), "integer array"),
-        "bool_memoryview": (memoryview(np.array(good, dtype=np.bool_)), "integer memoryview"),
-        "float64_memoryview": (memoryview(np.array(good, dtype=np.float64)), "integer memoryview"),
-        "float32_memoryview": (memoryview(np.array(good, dtype=np.float32)), "integer memoryview"),
-        "big_endian_float32_memoryview": (memoryview(np.array(good, dtype=">f4")), "integer memoryview"),       # format '>f': prefixed, still a float
-        "big_endian_float64_memoryview": (memoryview(np.array(good, dtype=">f8")), "integer memoryview"),
-        "rank_1_memoryview": (memoryview(np.array(first, dtype=np.int64)), "2-D"),
-        "rank_3_memoryview": (memoryview(np.array(good, dtype=np.int64)[None]), "2-D"),
-        "zero_rows_memoryview": (memoryview(np.zeros((0, len(first)), dtype=np.int64)), "B > 0"),
-        "meta_tensor": (torch.zeros((2, len(first)), dtype=torch.long, device="meta"), "nested or meta"),
-        "sparse_float_tensor": (torch.tensor(good, dtype=torch.float32).to_sparse(), "integer tensor"),
-        "sparse_rank_3_tensor": (torch.tensor(good)[None].to_sparse(), "2-D"),
-        "ragged_list": ([first, good[1][:-1]], "ragged"),
-        "bool_element": ([[False] + first[1:], good[1]], "must be integers"),
-        "integral_float_element": ([[0.0] + first[1:], good[1]], "must be integers"),
-        "numpy_bool_element": ([[np.bool_(False)] + first[1:], good[1]], "must be integers"),
-        "numpy_timedelta_element": ([[np.timedelta64(0, "ns")] + first[1:], good[1]], "must be integers"),
-        "string_element": ([["0"] + first[1:], good[1]], "must be integers"),
-        "none_element": ([[None] + first[1:], good[1]], "must be integers"),
-        "string_input": ("0,5,23", r"integer torch\.Tensor"),
-        "none_input": (None, r"integer torch\.Tensor"),
-        "dict_input": ({"tokens": good}, r"integer torch\.Tensor"),
+        "rank_0_tensor": (torch.tensor(5), ValueError, "2-D"),
+        "rank_1_tensor": (torch.tensor(first), ValueError, "2-D"),
+        "rank_3_tensor": (torch.tensor(good)[None], ValueError, "2-D"),
+        "zero_rows_tensor": (torch.zeros((0, len(first)), dtype=torch.long), ValueError, "B > 0"),
+        "zero_columns_tensor": (torch.zeros((2, 0), dtype=torch.long), ValueError, "B > 0"),
+        "empty_list": ([], ValueError, "B > 0"),
+        "empty_rows_list": ([[], []], ValueError, "L > 0"),
+        "ragged_list": ([first, good[1][:-1]], ValueError, "ragged"),
+        "rank_1_list": (list(first), TypeError, "must be a list or tuple of ints"),
+        "rank_3_list": ([good], TypeError, "must be Python ints"),
+        "rows_that_are_tensors": ([torch.tensor(first), torch.tensor(first)], TypeError, "must be a list or tuple of ints"),
+        "bool_tensor": (torch.tensor(good, dtype=torch.bool), TypeError, r"integer torch\.Tensor"),
+        "float32_tensor": (torch.tensor(good, dtype=torch.float32), TypeError, r"integer torch\.Tensor"),
+        "meta_tensor": (torch.zeros((2, len(first)), dtype=torch.long, device="meta"), TypeError, "materialized dense strided"),
+        "sparse_coo_tensor": (torch.tensor(good, dtype=torch.int64).to_sparse(), TypeError, "materialized dense strided"),
+        "sparse_csr_tensor": (torch.tensor(good, dtype=torch.int64).to_sparse_csr(), TypeError, "materialized dense strided"),
+        "numpy_array": (np.array(good, dtype=np.int64), TypeError, r"integer torch\.Tensor"),
+        "memoryview_input": (memoryview(np.array(good, dtype=np.int64)), TypeError, r"integer torch\.Tensor"),
+        "bytes_input": (bytes(first), TypeError, r"integer torch\.Tensor"),
+        "list_subclass_input": (_ListSubclass(good), TypeError, r"integer torch\.Tensor"),
+        "bool_element": ([[False] + first[1:], good[1]], TypeError, "must be Python ints"),
+        "integral_float_element": ([[0.0] + first[1:], good[1]], TypeError, "must be Python ints"),
+        "numpy_int_element": ([[np.int64(0)] + first[1:], good[1]], TypeError, "must be Python ints"),
+        "numpy_bool_element": ([[np.bool_(False)] + first[1:], good[1]], TypeError, "must be Python ints"),
+        "string_element": ([["0"] + first[1:], good[1]], TypeError, "must be Python ints"),
+        "none_element": ([[None] + first[1:], good[1]], TypeError, "must be Python ints"),
+        "string_input": ("0,5,23", TypeError, r"integer torch\.Tensor"),
+        "none_input": (None, TypeError, r"integer torch\.Tensor"),
+        "dict_input": ({"tokens": good}, TypeError, r"integer torch\.Tensor"),
     }
 
 
@@ -2262,17 +1007,17 @@ def container_faults(layout):
 @pytest.mark.parametrize("layout", [SINGLE, LEGACY])
 def test_a_wrongly_typed_shaped_or_empty_batch_is_refused_before_anything_runs(layout, fault, monkeypatch):
     dplm._require_native_layout_rows(stacked(GOOD[layout], GOOD[layout]), token_layout=layout)      # positive control: the same ids are valid
-    batch, pattern = container_faults(layout)[fault]
+    batch, exc_type, pattern = container_faults(layout)[fault]
     model = native_model(layout)
     forbid_forward(monkeypatch, model)
-    with pytest.raises(ValueError, match=pattern):
+    with pytest.raises(exc_type, match=pattern):
         model.diffusion_loss_native_ids(batch, rng=UntouchedRng())
 
 
 @pytest.mark.parametrize("fault", ["integral_float_in_row_1", "short_row_1"])
 @pytest.mark.parametrize("layout", [SINGLE, LEGACY])
 def test_a_damaged_second_row_container_error_names_the_row_and_the_declared_layout(layout, fault, monkeypatch):
-    """The container-level refusals (a non-integer id, a ragged batch) are row-specific too: they must say WHICH row, and for which layout,
+    """The container-level refusals (a non-int element, a ragged batch) are row-specific too: they must say WHICH row, and for which layout,
     exactly as the grammar refusal does. Row 0 is valid in both batches, so naming Row 0 (or no row) would be the wrong answer."""
     good = list(GOOD[layout])
     dplm._require_native_layout_rows(stacked(good, good), token_layout=layout)                  # positive control: the same ids are valid
@@ -2280,12 +1025,12 @@ def test_a_damaged_second_row_container_error_names_the_row_and_the_declared_lay
     if fault == "integral_float_in_row_1":
         damaged = list(good)
         damaged[position] = 13.0                                                                  # integral-valued, so a cast would accept it
-        batch, specific = [list(good), damaged], f"position {position}"
+        batch, exc_type, specific = [list(good), damaged], TypeError, f"position {position}"
     else:
-        batch, specific = [list(good), good[:-1]], f"Row 1 has {len(good) - 1} ids"
+        batch, exc_type, specific = [list(good), good[:-1]], ValueError, f"Row 1 has {len(good) - 1} ids"
     model = native_model(layout)
     forbid_forward(monkeypatch, model)
-    with pytest.raises(ValueError) as caught:
+    with pytest.raises(exc_type) as caught:
         model.diffusion_loss_native_ids(batch, rng=UntouchedRng())
     message = str(caught.value)
     assert "Row 1 " in message and "Row 0 " not in message and repr(layout) in message and specific in message

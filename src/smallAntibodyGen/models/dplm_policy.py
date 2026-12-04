@@ -60,16 +60,11 @@ dtypes; :meth:`ConditionedDPLM.load_checkpoint_state` asserts they are unchanged
 from __future__ import annotations
 
 import copy
-import ctypes
 import hashlib
-import inspect
 import json
 import math
 import numbers
 import re
-import struct
-import weakref
-from collections.abc import Iterator, Mapping, Sequence, Set
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -960,223 +955,10 @@ class NativeDPLM:
                 torch.random.set_rng_state(cpu_state)
                 torch.mps.set_rng_state(mps_state)
         else:
-            backend = getattr(torch, target_device.type, None)
-            if backend is None:
-                raise RuntimeError(
-                    f"NativeDPLM.random_init cannot reproducibly seed and restore accelerator backend "
-                    f"{target_device.type!r}: torch has no registered module torch.{target_device.type}"
-                )
-            def _as_int_scalar(val):
-                if isinstance(val, (bool, np.bool_, np.timedelta64)) or not isinstance(val, numbers.Integral):
-                    return None
-                return int(val)
-
-            if target_device.index is not None:
-                index = int(target_device.index)
-            elif callable(getattr(backend, "current_device", None)):
-                try:
-                    raw_idx = backend.current_device()
-                except (TypeError, NotImplementedError):
-                    raw_idx = None
-                index = _as_int_scalar(raw_idx)
-            else:
-                index = None
-            default_gens = getattr(backend, "default_generators", None)
-
-            def _schema_type_accepts(t, expected):
-                kind = t.kind() if hasattr(t, "kind") else str(t)
-                if kind == "OptionalType":
-                    inner = t.containedTypes()
-                    return bool(inner) and _schema_type_accepts(inner[0], expected)
-                if kind == "UnionType":
-                    return any(_schema_type_accepts(c, expected) for c in t.containedTypes())
-                if kind == "AnyType":
-                    return True
-                if expected == "int":
-                    return kind in ("IntType", "NumberType", "SymIntType")
-                if expected == "tensor":
-                    return kind == "TensorType"
-                if expected == "state_list":
-                    if kind != "ListType":
-                        return False
-                    inner = t.containedTypes()
-                    return bool(inner) and _schema_type_accepts(inner[0], "tensor")
-                return False
-
-            def _lookup_packet_overload(packet, ov_name, schema):
-                ov = getattr(packet, ov_name or "default", None)
-                ov_schema = getattr(ov, "_schema", None)
-                if isinstance(ov_schema, type(schema)) and ov_schema == schema:
-                    return ov
-                qname = getattr(packet, "_qualified_op_name", None)
-                if qname is not None and hasattr(torch._C, "_get_operation_overload"):
-                    try:
-                        op_dk_tags = torch._C._get_operation_overload(qname, ov_name)
-                    except RuntimeError:
-                        return None
-                    if op_dk_tags is not None:
-                        op_, op_dk_, tags = op_dk_tags
-                        built_ov = torch._ops.OpOverload(packet, op_, op_dk_, schema, tags)
-                        built_schema = getattr(built_ov, "_schema", None)
-                        if isinstance(built_schema, type(schema)) and built_schema == schema:
-                            return built_ov
-                return None
-
-            def _resolve_schema_callable(fn, n_args, *, arg_kinds=None):
-                candidates = []
-                if isinstance(fn, torch._ops.OpOverloadPacket):
-                    for ov_name, schema in fn._schemas.items():
-                        if hasattr(schema, "arguments"):
-                            ov = _lookup_packet_overload(fn, ov_name, schema)
-                            if ov is not None:
-                                candidates.append((ov, schema))
-                elif isinstance(fn, torch._ops.OpOverload):
-                    if hasattr(fn, "_schema") and hasattr(fn._schema, "arguments"):
-                        candidates.append((fn, fn._schema))
-                elif hasattr(fn, "_opoverload") and hasattr(fn._opoverload, "_schema") and hasattr(fn._opoverload._schema, "arguments"):
-                    candidates.append((fn._opoverload, fn._opoverload._schema))
-                elif hasattr(fn, "_schema") and hasattr(fn._schema, "arguments"):
-                    candidates.append((fn, fn._schema))
-                elif hasattr(fn, "_schemas") and isinstance(fn._schemas, dict):
-                    for ov_name, schema in fn._schemas.items():
-                        if hasattr(schema, "arguments"):
-                            ov = _lookup_packet_overload(fn, ov_name, schema)
-                            if ov is not None:
-                                candidates.append((ov, schema))
-                for callable_obj, schema in candidates:
-                    if any(
-                        getattr(a, "kwarg_only", False)
-                        and not (a.has_default_value() if hasattr(a, "has_default_value") else (getattr(a, "default_value", None) is not None))
-                        for a in schema.arguments
-                    ):
-                        continue
-                    pos = [a for a in schema.arguments if not getattr(a, "kwarg_only", False)]
-                    min_pos = sum(
-                        1 for a in pos
-                        if not (a.has_default_value() if hasattr(a, "has_default_value") else (getattr(a, "default_value", None) is not None))
-                    )
-                    if not (min_pos <= n_args <= len(pos)):
-                        continue
-                    if arg_kinds is not None and any(
-                        not _schema_type_accepts(getattr(a, "real_type", a.type), expected)
-                        for a, expected in zip(pos[:n_args], arg_kinds)
-                    ):
-                        continue
-                    return callable_obj
-                return None
-
-            def _resolve_callable(obj, attr, n_args, *, arg_kinds=None):
-                fn = getattr(obj, attr, None)
-                if fn is None:
-                    return None
-                if isinstance(fn, (torch._ops.OpOverloadPacket, torch._ops.OpOverload)):
-                    return _resolve_schema_callable(fn, n_args, arg_kinds=arg_kinds)
-                try:
-                    sig = inspect.signature(fn)
-                except (TypeError, ValueError):
-                    return _resolve_schema_callable(fn, n_args, arg_kinds=arg_kinds)
-                explicit_pos = [
-                    p for p in sig.parameters.values()
-                    if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-                ]
-                has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
-                if len(explicit_pos) < n_args or (n_args == 0 and has_var_pos and not explicit_pos):
-                    return _resolve_schema_callable(fn, n_args, arg_kinds=arg_kinds)
-                try:
-                    sig.bind(*([None] * n_args))
-                    return fn
-                except TypeError:
-                    return None
-
-            bulk_get = _resolve_callable(backend, "get_rng_state_all", 0)
-            bulk_set = _resolve_callable(backend, "set_rng_state_all", 1, arg_kinds=("state_list",))
-            bulk_seed = _resolve_callable(backend, "manual_seed_all", 1, arg_kinds=("int",))
-            doc_get = _resolve_callable(backend, "get_rng_state", 1, arg_kinds=("int",))
-            doc_set = _resolve_callable(backend, "set_rng_state", 2, arg_kinds=("tensor", "int"))
-            doc_seed = bulk_seed
-            raw_count_fn = getattr(backend, "device_count", None)
-            single_get = _resolve_callable(backend, "get_rng_state", 0)
-            single_set = _resolve_callable(backend, "set_rng_state", 1, arg_kinds=("tensor",))
-            single_seed = _resolve_callable(backend, "manual_seed", 1, arg_kinds=("int",))
-
-            def _query_device_count():
-                if not callable(raw_count_fn):
-                    return None
-                try:
-                    raw_count = raw_count_fn()
-                except (TypeError, NotImplementedError):
-                    return None
-                return _as_int_scalar(raw_count)
-
-            if default_gens is not None and index is not None and 0 <= index < len(default_gens):
-                dev_gen = default_gens[index]
-                cpu_state = torch.random.get_rng_state()
-                dev_state = dev_gen.get_state()
-                try:
-                    torch.default_generator.manual_seed(seed_int)
-                    dev_gen.manual_seed(seed_int)
-                    model = _build()
-                finally:
-                    torch.random.set_rng_state(cpu_state)
-                    dev_gen.set_state(dev_state)
-            elif bulk_get is not None and bulk_set is not None and bulk_seed is not None:
-                cpu_state = torch.random.get_rng_state()
-                all_states = bulk_get()
-                try:
-                    torch.default_generator.manual_seed(seed_int)
-                    bulk_seed(seed_int)
-                    model = _build()
-                finally:
-                    torch.random.set_rng_state(cpu_state)
-                    bulk_set(all_states)
-            elif doc_get is not None and doc_set is not None and doc_seed is not None and (count := _query_device_count()) is not None:
-                if count <= 0 or (index is not None and not (0 <= index < count)):
-                    raise RuntimeError(
-                        f"NativeDPLM.random_init: allocated device index {index} incompatible with "
-                        f"torch.{target_device.type}.device_count()={count}"
-                    )
-                all_devices = list(range(count))
-                cpu_state = torch.random.get_rng_state()
-                dev_states = [doc_get(dev) for dev in all_devices]
-                try:
-                    torch.default_generator.manual_seed(seed_int)
-                    doc_seed(seed_int)
-                    model = _build()
-                finally:
-                    torch.random.set_rng_state(cpu_state)
-                    for dev, state in zip(all_devices, dev_states):
-                        doc_set(state, dev)
-            elif single_get is not None and single_set is not None and single_seed is not None and hasattr(backend, "device") and index is not None:
-                if target_device.index is not None:
-                    dev_arg = target_device
-                elif isinstance(target_device, torch.device):
-                    dev_arg = torch.device(target_device.type, index)
-                else:
-                    dev_arg = type(target_device)(target_device.type, index)
-                with backend.device(dev_arg):
-                    cpu_state = torch.random.get_rng_state()
-                    dev_state = single_get()
-                    try:
-                        torch.default_generator.manual_seed(seed_int)
-                        single_seed(seed_int)
-                        model = _build()
-                    finally:
-                        torch.random.set_rng_state(cpu_state)
-                        single_set(dev_state)
-            elif single_get is not None and single_set is not None and single_seed is not None and index in (None, 0) and _query_device_count() == 1:
-                cpu_state = torch.random.get_rng_state()
-                dev_state = single_get()
-                try:
-                    torch.default_generator.manual_seed(seed_int)
-                    single_seed(seed_int)
-                    model = _build()
-                finally:
-                    torch.random.set_rng_state(cpu_state)
-                    single_set(dev_state)
-            else:
-                raise RuntimeError(
-                    f"NativeDPLM.random_init cannot reproducibly seed and restore accelerator backend {target_device.type!r}"
-                )
+            raise RuntimeError(
+                f"NativeDPLM.random_init only supports reproducible seeding on cpu, meta, cuda, and mps devices; "
+                f"got {target_device.type!r}"
+            )
         return cls(model=model, config=config,
                    identity={"variant": str(label), "pretrained": False, "seed": int(seed),
                              "config": config.document(),
@@ -1727,294 +1509,10 @@ _NATIVE_ROW_GRAMMARS = {
 #: Integer torch dtypes the native boundary accepts (a name is skipped on a torch that lacks it). Not ``bool``, not a float.
 _NATIVE_INTEGER_DTYPES = tuple(getattr(torch, name) for name in ("uint8", "int8", "int16", "int32", "int64", "uint16", "uint32", "uint64")
                                if hasattr(torch, name))
-#: ``memoryview`` formats that are ONE integer: a single ``struct`` integer code, optionally led by exactly one byte-order prefix
-#: (``@ = < > !``; NumPy exports ``>i`` for a big-endian array and ctypes exports ``<i``). Not ``?`` (bool), ``c`` (a byte character), a
-#: float (``e``, ``f``, ``d``), ``P`` (a pointer), a multi-field or structured format, or a doubled prefix.
-_NATIVE_MEMORYVIEW_INTEGER_FORMAT = re.compile(r"[@=<>!]?[bBhHiIlLqQnN]")
-#: The prefixes ``memoryview.tolist`` cannot decode (it reads a lone native code, or ``@`` + code, and nothing else).
-_EXPLICIT_BYTE_ORDER_PREFIXES = ("=", "<", ">", "!")
-
-
-def _is_integer_id(value):
-    """Whether ``value`` is an integer id: any ``numbers.Integral`` (Python int, NumPy integer, ``sympy.Integer``, ...),
-    and not a bool, ``np.bool_`` or NumPy time delta (which NumPy registers as a signed integer). A float is never one,
-    even when it is integral-valued (``0.0``)."""
-    return isinstance(value, numbers.Integral) and not isinstance(value, (bool, np.bool_, np.timedelta64))
-
-
-def _memoryview_as_int_lists(view, *, row_index=None, layout=None):
-    """A 1-D or 2-D integer ``memoryview`` (format and ndim already validated) as Python ints.
-
-    ``memoryview.tolist`` decodes only the native format, and ``np.asarray`` raises ``BufferError`` on valid indirect buffers
-    (non-negative ``suboffsets``). ``view.tobytes()`` copies every element in logical C order across arbitrary strides and suboffsets,
-    and ``struct.iter_unpack`` decodes every single-integer struct format (``>i``, ``<q``, ``=l``, ``!H``, ...) into exact Python ints."""
-    prefix = (
-        f"Row {row_index} (declared layout {layout!r}) "
-        if row_index is not None
-        else (f"(declared layout {layout!r}) " if layout is not None else "")
-    )
-    try:
-        mv_format = view.format
-        mv_ndim = view.ndim
-        mv_shape = tuple(view.shape)
-        if not mv_format.startswith(_EXPLICIT_BYTE_ORDER_PREFIXES):
-            return view.tolist()
-        raw = view.tobytes()
-        flat = [item[0] for item in struct.iter_unpack(mv_format, raw)]
-    except (ValueError, TypeError, BufferError, struct.error) as error:
-        raise ValueError(
-            f"Native token ids: {prefix}cannot decode integer memoryview: {error}"
-        ) from error
-    if mv_ndim == 1:
-        width = mv_shape[0]
-        require(len(flat) == width,
-                f"Native token ids: {prefix}integer memoryview of shape {mv_shape} decoded {len(flat)} entries, expected {width}")
-        return flat
-    batch, width = mv_shape
-    require(len(flat) == batch * width,
-            f"Native token ids: {prefix}integer memoryview of shape {mv_shape} decoded {len(flat)} entries, expected {batch * width}")
-    return [flat[i * width:(i + 1) * width] for i in range(batch)]
-
-
-def _snapshot_numpy_array(arr, *, expected_ndim, layout, row_index=None, expected_width=None, max_positions=None):
-    """Atomically snapshot a mutable ``np.ndarray`` into an unshared private copy and validate THAT copy before ``tolist()``.
-
-    Checking ``arr`` before copying avoids allocating on an already-invalid or oversized array; re-checking ``snap.ndim``,
-    ``snap.dtype`` and ``snap.shape`` on the private unshared copy closes TOCTOU mutations (such as changing ``arr.dtype``
-    to ``timedelta64[ns]`` or resizing ``arr``) between validation and ``tolist()``."""
-    prefix = f"Row {row_index} (declared layout {layout!r})" if row_index is not None else f"(declared layout {layout!r})"
-    try:
-        if np.ma.isMaskedArray(arr) and np.ma.is_masked(arr):
-            raise ValueError(f"Native token ids must be integers; {prefix} is a masked numpy array with missing entries")
-        arr_ndim = arr.ndim
-        arr_dtype = arr.dtype
-        arr_shape = tuple(arr.shape)
-    except ReferenceError as error:
-        raise ValueError(f"Native token ids: {prefix} is a dead weakref proxy: {error}") from error
-    require(arr_dtype.kind in "iu",
-            f"Native token ids must be an integer array; {prefix} got non-integer dtype {arr_dtype} "
-            "(a bool, float, time-delta or object array is refused)")
-    require(arr_ndim == expected_ndim,
-            f"Native token ids must be a 2-D (B, L) batch: {prefix} is a {arr_ndim}-D numpy array, expected {expected_ndim}-D")
-    if expected_ndim == 2:
-        require(arr_shape[0] > 0 and arr_shape[1] > 0,
-                f"Native token ids must be a 2-D (B, L) batch with B > 0 and L > 0, got shape {arr_shape}")
-        _require_width_within_limit(arr_shape[1], max_positions=max_positions, layout=layout)
-    elif expected_width is not None:
-        require(arr_shape == (expected_width,),
-                f"Native token rows changed length while reading (declared layout {layout!r}): "
-                f"Row {row_index} now has shape {arr_shape}, expected ({expected_width},)")
-    try:
-        snap = np.array(arr, copy=True, subok=False)
-    except ReferenceError as error:
-        raise ValueError(f"Native token ids: {prefix} became a dead weakref proxy while reading: {error}") from error
-    require(snap.dtype.kind in "iu",
-            f"Native token ids must be an integer array; {prefix} changed to non-integer numpy dtype {snap.dtype} while reading")
-    require(snap.ndim == expected_ndim,
-            f"Native token ids must be a 2-D (B, L) batch: {prefix} changed to a {snap.ndim}-D numpy array while reading")
-    if expected_ndim == 2:
-        require(snap.shape[0] > 0 and snap.shape[1] > 0,
-                f"Native token ids must be a 2-D (B, L) batch with B > 0 and L > 0, got shape {snap.shape}")
-        _require_width_within_limit(snap.shape[1], max_positions=max_positions, layout=layout)
-    elif expected_width is not None:
-        require(snap.shape == (expected_width,),
-                f"Native token rows changed length while reading (declared layout {layout!r}): "
-                f"Row {row_index} now has shape {snap.shape}, expected ({expected_width},)")
-    return snap.tolist()
-
-
-def _sparse_as_int_lists(tensor, shape, *, layout):
-    """A sparse integer tensor whose ``shape`` is already a valid ``(B, L)`` as nested Python ints, or a ``ValueError``.
-
-    All 2-D sparse layouts (COO with ``sparse_dim`` in 0/1/2, plus compressed CSR/CSC/BSR/BSC) are validated and read directly
-    from their raw index/offset/value buffers in exact Python ints without calling ``to_dense()``:
-    * ``to_dense`` and ``coalesce`` lack CPU kernels for ``uint16``/``uint32``/``uint64`` and add duplicate COO entries in
-      modular arithmetic (so ``2**64 + 5`` would read as ``5``).
-    * Reading compressed CSR/CSC/BSR/BSC directly validates offsets, bounds, and block dimensions before any expansion and
-      reports row-and-layout diagnostics independently of PyTorch's backend invariant checks."""
-    batch, width = shape
-    rows = [[0] * width for _ in range(batch)]
-    if tensor.layout == torch.sparse_coo and tensor.sparse_dim() in (0, 1, 2):
-        sdim = tensor.sparse_dim()
-        raw_indices = tensor._indices()
-        raw_values = tensor._values()
-        require(raw_indices.dtype in (torch.int32, torch.int64) and raw_indices.ndim == 2 and raw_indices.shape[0] == sdim,
-                f"Native token ids (declared layout {layout!r}): COO indices must be a ({sdim}, nnz) int32/int64 tensor, got {raw_indices.dtype} {tuple(raw_indices.shape)}")
-        nnz = int(raw_indices.shape[1])
-        expected_val_shape = (nnz,) if sdim == 2 else ((nnz, width) if sdim == 1 else (nnz, batch, width))
-        require(tuple(raw_values.shape) == expected_val_shape,
-                f"Native token ids (declared layout {layout!r}): COO values must have shape {expected_val_shape}, got {tuple(raw_values.shape)}")
-        coalesced = bool(tensor.is_coalesced())
-        values = raw_values.tolist()                                                      # raw storage: valid whether or not coalesced
-        if sdim == 0:
-            if coalesced:
-                require(nnz <= 1,
-                        f"Native token ids (declared layout {layout!r}): 0-sparse COO tensor marked coalesced has {nnz} entries (at most 1 allowed)")
-            for matrix in values:
-                for row_index, row_values in enumerate(matrix):
-                    target = rows[row_index]
-                    for column, value in enumerate(row_values):
-                        target[column] += value
-        elif sdim == 1:
-            indices = raw_indices.tolist()
-            prev_row = -1
-            for row, row_values in zip(indices[0], values):
-                require(0 <= row < batch,
-                        f"Native token ids (declared layout {layout!r}): Row {row} of a hybrid COO tensor is outside batch size {batch}")
-                if coalesced:
-                    require(row > prev_row,
-                            f"Native token ids (declared layout {layout!r}): Row {row} breaks coalesced hybrid COO ordering after Row {prev_row}")
-                    prev_row = row
-                target = rows[row]
-                for column, value in enumerate(row_values):
-                    target[column] += value
-        else:
-            indices = raw_indices.tolist()
-            prev_coord = (-1, -1)
-            for row, column, value in zip(indices[0], indices[1], values):
-                require(0 <= row < batch and 0 <= column < width,
-                        f"Native token ids (declared layout {layout!r}): Row {row} has a sparse entry at ({row}, {column}) outside shape {shape}")
-                if coalesced:
-                    require((row, column) > prev_coord,
-                            f"Native token ids (declared layout {layout!r}): Row {row} coordinate ({row}, {column}) breaks coalesced COO ordering after {prev_coord}")
-                    prev_coord = (row, column)
-                rows[row][column] += value
-        return rows
-
-    def _require_compressed_index_buffers(comp_t, plain_t, kind_name):
-        require(
-            comp_t.ndim == 1 and plain_t.ndim == 1
-            and comp_t.dtype in (torch.int32, torch.int64) and plain_t.dtype == comp_t.dtype
-            and comp_t.stride(0) == 1 and plain_t.stride(0) == 1,
-            f"Native token ids (declared layout {layout!r}): {kind_name} index buffers must be 1-D with matching int32/int64 dtypes "
-            f"and unit stride, got {comp_t.dtype} {tuple(comp_t.shape)} stride={comp_t.stride()} and "
-            f"{plain_t.dtype} {tuple(plain_t.shape)} stride={plain_t.stride()}",
-        )
-        return comp_t.tolist(), plain_t.tolist()
-
-    if tensor.layout == torch.sparse_csr:
-        crow, col = _require_compressed_index_buffers(tensor.crow_indices(), tensor.col_indices(), "CSR")
-        nnz = len(col)
-        vals_t = tensor.values()
-        require(vals_t.ndim == 1 and vals_t.shape[0] == nnz,
-                f"Native token ids (declared layout {layout!r}): CSR values must have shape ({nnz},), got {tuple(vals_t.shape)}")
-        vals = vals_t.tolist()
-        require(len(crow) == batch + 1,
-                f"Native token ids (declared layout {layout!r}): malformed CSR offsets length {len(crow)} for shape {shape}")
-        require(crow[0] == 0, f"Native token ids (declared layout {layout!r}): Row 0 CSR start offset must be 0, got {crow[0]}")
-        for row in range(batch):
-            start, end = crow[row], crow[row + 1]
-            require(0 <= start <= end <= nnz,
-                    f"Native token ids (declared layout {layout!r}): Row {row} has invalid CSR offset range [{start}, {end}) for nnz={nnz}")
-            prev = -1
-            for idx in range(start, end):
-                column = col[idx]
-                require(0 <= column < width,
-                        f"Native token ids (declared layout {layout!r}): Row {row} has a CSR entry at ({row}, {column}) outside shape {shape}")
-                require(column > prev,
-                        f"Native token ids (declared layout {layout!r}): Row {row} has unsorted or duplicate CSR column index {column} after {prev}")
-                prev = column
-                rows[row][column] = vals[idx]
-        require(crow[-1] == nnz,
-                f"Native token ids (declared layout {layout!r}): Row {batch - 1} terminal CSR offset {crow[-1]} != nnz {nnz}")
-        return rows
-    if tensor.layout == torch.sparse_csc:
-        ccol, row_idx = _require_compressed_index_buffers(tensor.ccol_indices(), tensor.row_indices(), "CSC")
-        nnz = len(row_idx)
-        vals_t = tensor.values()
-        require(vals_t.ndim == 1 and vals_t.shape[0] == nnz,
-                f"Native token ids (declared layout {layout!r}): CSC values must have shape ({nnz},), got {tuple(vals_t.shape)}")
-        vals = vals_t.tolist()
-        require(len(ccol) == width + 1,
-                f"Native token ids (declared layout {layout!r}): malformed CSC offsets length {len(ccol)} for shape {shape}")
-        require(ccol[0] == 0, f"Native token ids (declared layout {layout!r}): column 0 CSC start offset must be 0, got {ccol[0]}")
-        for column in range(width):
-            start, end = ccol[column], ccol[column + 1]
-            require(0 <= start <= end <= nnz,
-                    f"Native token ids (declared layout {layout!r}): column {column} has invalid CSC offset range [{start}, {end}) for nnz={nnz}")
-            prev = -1
-            for idx in range(start, end):
-                row = row_idx[idx]
-                require(0 <= row < batch,
-                        f"Native token ids (declared layout {layout!r}): Row {row} has a CSC entry at ({row}, {column}) outside shape {shape}")
-                require(row > prev,
-                        f"Native token ids (declared layout {layout!r}): Row {row} has unsorted or duplicate CSC row index {row} after {prev} at column {column}")
-                prev = row
-                rows[row][column] = vals[idx]
-        require(ccol[-1] == nnz,
-                f"Native token ids (declared layout {layout!r}): column {width - 1} terminal CSC offset {ccol[-1]} != nnz {nnz}")
-        return rows
-    if tensor.layout == getattr(torch, "sparse_bsr", None):
-        crow, col = _require_compressed_index_buffers(tensor.crow_indices(), tensor.col_indices(), "BSR")
-        vals_t = tensor.values()
-        require(vals_t.ndim == 3 and vals_t.shape[0] == len(col) and vals_t.shape[1] > 0 and vals_t.shape[2] > 0,
-                f"Native token ids (declared layout {layout!r}): malformed BSR values shape {tuple(vals_t.shape)} for shape {shape}")
-        br, bc = int(vals_t.shape[1]), int(vals_t.shape[2])
-        require(batch % br == 0 and width % bc == 0,
-                f"Native token ids (declared layout {layout!r}): BSR block ({br}, {bc}) does not divide shape {shape}")
-        nb_rows, nb_cols, nnz = batch // br, width // bc, len(col)
-        require(len(crow) == nb_rows + 1,
-                f"Native token ids (declared layout {layout!r}): malformed BSR offsets length for shape {shape}")
-        require(crow[0] == 0, f"Native token ids (declared layout {layout!r}): Row 0 BSR start offset must be 0, got {crow[0]}")
-        vals = vals_t.tolist()
-        for brow in range(nb_rows):
-            start, end = crow[brow], crow[brow + 1]
-            require(0 <= start <= end <= nnz,
-                    f"Native token ids (declared layout {layout!r}): Row {brow * br} has invalid BSR offset range [{start}, {end})")
-            prev = -1
-            for idx in range(start, end):
-                bcol = col[idx]
-                require(0 <= bcol < nb_cols,
-                        f"Native token ids (declared layout {layout!r}): Row {brow * br} has BSR block ({brow}, {bcol}) outside ({nb_rows}, {nb_cols})")
-                require(bcol > prev,
-                        f"Native token ids (declared layout {layout!r}): Row {brow * br} has unsorted or duplicate BSR block column {bcol} after {prev}")
-                prev = bcol
-                block = vals[idx]
-                for dr in range(br):
-                    for dc in range(bc):
-                        rows[brow * br + dr][bcol * bc + dc] = block[dr][dc]
-        require(crow[-1] == nnz,
-                f"Native token ids (declared layout {layout!r}): Row {(nb_rows - 1) * br} terminal BSR offset {crow[-1]} != nnz {nnz}")
-        return rows
-    if tensor.layout == getattr(torch, "sparse_bsc", None):
-        ccol, row_idx = _require_compressed_index_buffers(tensor.ccol_indices(), tensor.row_indices(), "BSC")
-        vals_t = tensor.values()
-        require(vals_t.ndim == 3 and vals_t.shape[0] == len(row_idx) and vals_t.shape[1] > 0 and vals_t.shape[2] > 0,
-                f"Native token ids (declared layout {layout!r}): malformed BSC values shape {tuple(vals_t.shape)} for shape {shape}")
-        br, bc = int(vals_t.shape[1]), int(vals_t.shape[2])
-        require(batch % br == 0 and width % bc == 0,
-                f"Native token ids (declared layout {layout!r}): BSC block ({br}, {bc}) does not divide shape {shape}")
-        nb_rows, nb_cols, nnz = batch // br, width // bc, len(row_idx)
-        require(len(ccol) == nb_cols + 1,
-                f"Native token ids (declared layout {layout!r}): malformed BSC offsets length for shape {shape}")
-        require(ccol[0] == 0, f"Native token ids (declared layout {layout!r}): block column 0 BSC start offset must be 0, got {ccol[0]}")
-        vals = vals_t.tolist()
-        for bcol in range(nb_cols):
-            start, end = ccol[bcol], ccol[bcol + 1]
-            require(0 <= start <= end <= nnz,
-                    f"Native token ids (declared layout {layout!r}): block column {bcol} has invalid BSC offset range [{start}, {end})")
-            prev = -1
-            for idx in range(start, end):
-                brow = row_idx[idx]
-                require(0 <= brow < nb_rows,
-                        f"Native token ids (declared layout {layout!r}): Row {brow * br} has BSC block ({brow}, {bcol}) outside ({nb_rows}, {nb_cols})")
-                require(brow > prev,
-                        f"Native token ids (declared layout {layout!r}): Row {brow * br} has unsorted or duplicate BSC block row {brow} after {prev} at block column {bcol}")
-                prev = brow
-                block = vals[idx]
-                for dr in range(br):
-                    for dc in range(bc):
-                        rows[brow * br + dr][bcol * bc + dc] = block[dr][dc]
-        require(ccol[-1] == nnz,
-                f"Native token ids (declared layout {layout!r}): block column {nb_cols - 1} terminal BSC offset {ccol[-1]} != nnz {nnz}")
-        return rows
-    raise ValueError(
-        f"Native token ids (declared layout {layout!r}): unsupported sparse layout {tensor.layout} of dtype {tensor.dtype}"
-    )
 
 
 def _require_width_within_limit(width, *, max_positions, layout):
-    """Enforce ``width <= max_positions`` from metadata BEFORE expanding sparse tensors or decoding row buffers."""
+    """Enforce ``width <= max_positions`` from metadata BEFORE validating row contents or running the model."""
     if max_positions is not None:
         limit = int(max_positions)
         require(width <= limit,
@@ -2024,332 +1522,78 @@ def _require_width_within_limit(width, *, max_positions, layout):
 
 
 def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
-    """``native_tokens`` as a rectangular ``list[list[int]]`` of Python ints, or a ``ValueError``.
+    """Strict native batch contract: accept ONLY a dense strided 2-D integer ``torch.Tensor`` or a rectangular
+    ``list``/``tuple`` of ``list``/``tuple`` of exact Python ``int``s.
 
-    The input TYPE is established first and nothing is cast to ``torch.long`` until it is known to hold integers: ``torch.as_tensor``
-    would turn ``True`` into ``1``, ``0.0`` into ``0`` and a time delta into a count, and each of those would then pass for a token id.
-    ``layout`` is the model's declared token layout; it only names the batch in the row-specific errors (a ragged or non-integer row).
-    When ``max_positions`` is supplied, the declared width is checked BEFORE expanding sparse tensors or decoding row buffers.
-
-    Accepted: an integer ``torch.Tensor`` (strided, or sparse, which is read only after its shape is known to be a valid ``(B, L)``, in
-    exact Python ints; never nested or meta), an integer numpy array, a 2-D ``memoryview`` of a single integer format (native, or with
-    one byte-order prefix such as ``>i``), or a rectangular sequence of integer ids (including 1-D integer ``numpy.ndarray``,
-    1-D integer ``memoryview``, ``bytes``, and ``bytearray`` rows)."""
-    if type(native_tokens) in weakref.ProxyTypes:
-        try:
-            _ = native_tokens.__class__
-        except ReferenceError as error:
-            raise ValueError(
-                f"Native token ids (declared layout {layout!r}) contain a dead weakref proxy: {error}"
-            ) from error
+    Raises ``TypeError`` for any unsupported container, tensor layout/dtype, or non-``int`` element (including ``bool``,
+    ``float``, ``numpy.ndarray``, ``memoryview``, sparse/nested/meta tensors, ``pandas``, ``weakref.proxy``, etc.), and
+    ``ValueError`` for wrong rank, empty batch/row, ragged rows, or width exceeding ``max_positions``.
+    """
     if isinstance(native_tokens, torch.Tensor):
-        require(not native_tokens.is_nested and not native_tokens.is_meta,
-                "Native token ids must be a materialized integer tensor: a nested or meta tensor holds no readable ids")
-        require(native_tokens.dtype in _NATIVE_INTEGER_DTYPES,
-                f"Native token ids must be an integer tensor, got dtype {native_tokens.dtype} (a bool or float tensor is refused, "
-                "including integral-valued floats)")
+        if native_tokens.is_nested or native_tokens.is_meta or native_tokens.layout != torch.strided:
+            raise TypeError(
+                f"Native token ids (declared layout {layout!r}) must be a materialized dense strided integer "
+                f"torch.Tensor, got layout={native_tokens.layout}, is_nested={native_tokens.is_nested}, "
+                f"is_meta={native_tokens.is_meta}"
+            )
+        if native_tokens.dtype not in _NATIVE_INTEGER_DTYPES:
+            raise TypeError(
+                f"Native token ids (declared layout {layout!r}) must be an integer torch.Tensor, got dtype "
+                f"{native_tokens.dtype} (bool and float tensors are refused)"
+            )
         shape = tuple(native_tokens.shape)
-    elif isinstance(native_tokens, np.ndarray):
-        return _snapshot_numpy_array(
-            native_tokens, expected_ndim=2, layout=layout, max_positions=max_positions
+        require(len(shape) == 2, f"Native token ids must be a 2-D (B, L) batch, got shape {shape}")
+        require(shape[0] > 0 and shape[1] > 0,
+                f"Native token ids must be a 2-D (B, L) batch with B > 0 and L > 0, got shape {shape}")
+        _require_width_within_limit(shape[1], max_positions=max_positions, layout=layout)
+        return native_tokens.tolist()
+
+    if type(native_tokens) not in (list, tuple):
+        raise TypeError(
+            f"Native token ids (declared layout {layout!r}) must be a dense 2-D integer torch.Tensor or "
+            f"list[list[int]] (or tuple[tuple[int, ...], ...]), got {type(native_tokens).__name__}"
         )
-    elif isinstance(native_tokens, memoryview):                  # BEFORE the Sequence branch: a memoryview is one, but ``list()`` of a 2-D one fails
-        try:
-            mv_format = native_tokens.format
-            shape = tuple(native_tokens.shape)
-        except ValueError as error:
-            raise ValueError(
-                f"Native token ids: memoryview (declared layout {layout!r}) is released or unreadable: {error}"
-            ) from error
-        require(_NATIVE_MEMORYVIEW_INTEGER_FORMAT.fullmatch(mv_format) is not None,
-                f"Native token ids must be an integer memoryview, got format {mv_format!r} (a bool, float or character "
-                "buffer is refused)")
-    else:
-        def _effective_class(obj, *, row_index=None):
-            if type(obj) in weakref.ProxyTypes:
-                try:
-                    return obj.__class__
-                except ReferenceError as error:
-                    if row_index is not None:
-                        raise ValueError(
-                            f"Native token ids: Row {row_index} (declared layout {layout!r}) is a dead weakref proxy: {error}"
-                        ) from error
-                    raise ValueError(
-                        f"Native token ids (declared layout {layout!r}) contain a dead weakref proxy: {error}"
-                    ) from error
-            return type(obj)
-
-        def _is_labeled_table(obj, *, row_index=None):
-            obj_type = _effective_class(obj, row_index=row_index)
-            return hasattr(obj_type, "columns") and hasattr(obj_type, "iloc")
-
-        def _is_iterator(obj, *, row_index=None):
-            return issubclass(_effective_class(obj, row_index=row_index), Iterator)
-
-        def _is_duck_sequence(obj, *, allow_bytes, row_index=None):
-            if (
-                isinstance(obj, (str, torch.Tensor, np.ndarray, np.generic, Mapping, Set, ctypes.Array))
-                or _is_iterator(obj, row_index=row_index)
-                or _is_labeled_table(obj, row_index=row_index)
-            ):
-                return False
-            if not allow_bytes and isinstance(obj, (bytes, bytearray)):
-                return False
-            if isinstance(obj, Sequence):
-                return True
-            obj_type = _effective_class(obj, row_index=row_index)
-            return callable(getattr(obj_type, "__len__", None)) and callable(getattr(obj_type, "__getitem__", None))
-
-        def _synchronized_ctypes_array(obj):
-            if isinstance(obj, (Sequence, torch.Tensor, np.ndarray, np.generic)):
-                return None
-            get_obj = getattr(obj, "get_obj", None)
-            get_lock = getattr(obj, "get_lock", None)
-            if callable(get_obj) and callable(get_lock):
-                inner = get_obj()
-                if isinstance(inner, ctypes.Array):
-                    return inner
-            return None
-
-        # Top-level 2-D SynchronizedArray (e.g. multiprocessing.Array((c_int * L) * B)):
-        # validate metadata BEFORE locking/allocating, then decode the whole 2-D array atomically under its lock.
-        top_sync_arr = _synchronized_ctypes_array(native_tokens)
-        if top_sync_arr is not None:
-            top_meta = memoryview(top_sync_arr)
-            try:
-                mv_format = top_meta.format
-                sync_shape = tuple(top_meta.shape)
-            finally:
-                top_meta.release()
-            require(_NATIVE_MEMORYVIEW_INTEGER_FORMAT.fullmatch(mv_format) is not None,
-                    f"Native token ids must be an integer memoryview, got format {mv_format!r} (a bool, float or character "
-                    "buffer is refused)")
-            require(len(sync_shape) == 2, f"Native token ids must be a 2-D (B, L) batch, got shape {sync_shape}")
-            require(sync_shape[0] > 0 and sync_shape[1] > 0,
-                    f"Native token ids must be a 2-D (B, L) batch with B > 0 and L > 0, got shape {sync_shape}")
-            _require_width_within_limit(sync_shape[1], max_positions=max_positions, layout=layout)
-            with native_tokens.get_lock():
-                locked_view = memoryview(top_sync_arr)
-                try:
-                    return _memoryview_as_int_lists(locked_view, layout=layout)
-                finally:
-                    locked_view.release()
-
-        if not isinstance(native_tokens, (Sequence, np.generic)):
-            try:
-                top_view = memoryview(native_tokens)
-            except TypeError:
-                top_view = None
-            if top_view is not None:
-                try:
-                    return _native_rows_as_int_lists(top_view, layout=layout, max_positions=max_positions)
-                finally:
-                    top_view.release()
-        require(_is_duck_sequence(native_tokens, allow_bytes=False),
-                "Native token ids must be an integer torch.Tensor, an integer numpy array, a 2-D integer memoryview, or a rectangular "
-                f"sequence of integer ids, got {type(native_tokens).__name__}")
-        try:
-            raw_rows = list(native_tokens)
-        except (RuntimeError, ReferenceError) as error:
-            raise ValueError(
-                f"Native token batch mutated or became invalid while reading (declared layout {layout!r}): {error}"
-            ) from error
-        require(len(raw_rows) > 0, "Native token ids must be a 2-D (B, L) batch with B > 0, got no rows")
-        rows = []
-        owned_views = []
-        sync_rows = {}
-        try:
-            for index, row in enumerate(raw_rows):
-                try:
-                    if type(row) in weakref.ProxyTypes:
-                        _ = _effective_class(row, row_index=index)
-                    if isinstance(row, np.ndarray):
-                        if np.ma.isMaskedArray(row) and np.ma.is_masked(row):
-                            raise ValueError(
-                                f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a masked numpy array "
-                                "with missing entries"
-                            )
-                        require(row.ndim == 1,
-                                f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
-                                f"{row.ndim}-D numpy array, expected 1-D")
-                        require(row.dtype.kind in "iu",
-                                f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a numpy array "
-                                f"with non-integer dtype {row.dtype} (a bool, float, time-delta or object array is refused)")
-                        rows.append(row)
-                        continue
-                    sync_arr = _synchronized_ctypes_array(row)
-                    if sync_arr is not None:
-                        meta_view = memoryview(sync_arr)
-                        try:
-                            row_ndim = meta_view.ndim
-                            row_format = meta_view.format
-                            row_shape = tuple(meta_view.shape)
-                        finally:
-                            meta_view.release()
-                        require(row_ndim == 1,
-                                f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
-                                f"{row_ndim}-D memoryview, expected 1-D")
-                        require(_NATIVE_MEMORYVIEW_INTEGER_FORMAT.fullmatch(row_format) is not None,
-                                f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a memoryview "
-                                f"with non-integer format {row_format!r} (a bool, float, character or pointer buffer is refused)")
-                        sync_rows[index] = (row, sync_arr, row_shape[0])
-                        rows.append(row)
-                        continue
-                    if not isinstance(row, (Sequence, torch.Tensor, np.generic)) and not _is_labeled_table(row, row_index=index):
-                        try:
-                            row_view = memoryview(row)
-                        except TypeError:
-                            row_view = None
-                        if row_view is not None:
-                            owned_views.append(row_view)
-                            row = row_view
-                    require(_is_duck_sequence(row, allow_bytes=True, row_index=index),
-                            "Native token ids must be a 2-D (B, L) batch: every row must itself be a sequence of ids, "
-                            f"but Row {index} of the {layout!r} batch is a {type(row).__name__}")
-                    if isinstance(row, memoryview):
-                        try:
-                            row_ndim = row.ndim
-                            row_format = row.format
-                            _ = row.shape
-                        except ValueError as error:
-                            raise ValueError(
-                                f"Native token ids: Row {index} (declared layout {layout!r}) is a released or unreadable memoryview: {error}"
-                            ) from error
-                        require(row_ndim == 1,
-                                f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
-                                f"{row_ndim}-D memoryview, expected 1-D")
-                        require(_NATIVE_MEMORYVIEW_INTEGER_FORMAT.fullmatch(row_format) is not None,
-                                f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a memoryview "
-                                f"with non-integer format {row_format!r} (a bool, float, character or pointer buffer is refused)")
-                    rows.append(row)
-                except ReferenceError as error:
-                    raise ValueError(
-                        f"Native token ids: Row {index} (declared layout {layout!r}) is a dead weakref proxy: {error}"
-                    ) from error
-
-            def _row_length(row, index):
-                if index in sync_rows:
-                    return sync_rows[index][2]
-                if isinstance(row, np.ndarray):
-                    try:
-                        r_ndim = row.ndim
-                        r_dtype = row.dtype
-                        r_shape = tuple(row.shape)
-                    except ReferenceError as error:
-                        raise ValueError(
-                            f"Native token ids: Row {index} (declared layout {layout!r}) is a dead weakref proxy: {error}"
-                        ) from error
-                    require(r_ndim == 1,
-                            f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch changed to a "
-                            f"{r_ndim}-D numpy array while reading")
-                    require(r_dtype.kind in "iu",
-                            f"Native token ids must be integers; Row {index} (declared layout {layout!r}) changed to non-integer "
-                            f"numpy dtype {r_dtype} while reading")
-                    return r_shape[0]
-                if isinstance(row, memoryview):
-                    try:
-                        return len(row)
-                    except ValueError as error:
-                        raise ValueError(
-                            f"Native token ids: Row {index} (declared layout {layout!r}) is a released or unreadable memoryview: {error}"
-                        ) from error
-                try:
-                    return len(row)
-                except (RuntimeError, ReferenceError) as error:
-                    raise ValueError(
-                        f"Native token rows became invalid while reading (declared layout {layout!r}): Row {index}: {error}"
-                    ) from error
-
-            width = _row_length(rows[0], 0)
-            require(width > 0, f"Native token ids must be a 2-D (B, L) batch with L > 0, got an empty Row 0 (declared layout {layout!r})")
-            for index, row in enumerate(rows[1:], start=1):
-                row_len = _row_length(row, index)
-                require(row_len == width,
-                        f"Native token rows are ragged for the declared layout {layout!r}: Row {index} has {row_len} ids but the first "
-                        f"row has {width}; pad the batch explicitly")
+    require(len(native_tokens) > 0, "Native token ids must be a 2-D (B, L) batch with B > 0, got no rows")
+    decoded = []
+    width = None
+    for index, row in enumerate(native_tokens):
+        if type(row) not in (list, tuple):
+            raise TypeError(
+                f"Native token ids must be a 2-D (B, L) batch: Row {index} (declared layout {layout!r}) "
+                f"must be a list or tuple of ints, got {type(row).__name__}"
+            )
+        if width is None:
+            width = len(row)
+            require(width > 0,
+                    f"Native token ids must be a 2-D (B, L) batch with L > 0, got an empty Row 0 (declared layout {layout!r})")
             _require_width_within_limit(width, max_positions=max_positions, layout=layout)
-            decoded = []
-            for index, row in enumerate(rows):
-                try:
-                    if isinstance(row, np.ndarray):
-                        decoded.append(_snapshot_numpy_array(
-                            row, expected_ndim=1, layout=layout, row_index=index, expected_width=width
-                        ))
-                    elif index in sync_rows:
-                        sync_owner, sync_arr, _ = sync_rows[index]
-                        with sync_owner.get_lock():
-                            locked_view = memoryview(sync_arr)
-                            try:
-                                decoded.append(_memoryview_as_int_lists(locked_view, row_index=index, layout=layout))
-                            finally:
-                                locked_view.release()
-                    elif isinstance(row, memoryview):
-                        decoded.append(_memoryview_as_int_lists(row, row_index=index, layout=layout))
-                    else:
-                        values = []
-                        for position, value in enumerate(row):
-                            if position >= width:
-                                raise ValueError(
-                                    f"Native token rows changed length while reading (declared layout {layout!r}): "
-                                    f"Row {index} grew past width {width}"
-                                )
-                            if not _is_integer_id(value):
-                                raise ValueError(
-                                    f"Native token ids must be integers; Row {index} position {position} (declared layout {layout!r}) "
-                                    f"has non-integer type {type(value).__name__}"
-                                )
-                            values.append(int(value))
-                        require(len(values) == width,
-                                f"Native token rows changed length while reading (declared layout {layout!r}): "
-                                f"Row {index} yielded {len(values)} ids, expected {width}")
-                        decoded.append(values)
-                except (RuntimeError, ReferenceError) as error:
-                    raise ValueError(
-                        f"Native token rows mutated or became invalid while reading (declared layout {layout!r}): "
-                        f"Row {index}: {error}"
-                    ) from error
-            return decoded
-        finally:
-            for view in owned_views:
-                view.release()
-    require(len(shape) == 2, f"Native token ids must be a 2-D (B, L) batch, got shape {shape}")
-    require(shape[0] > 0 and shape[1] > 0, f"Native token ids must be a 2-D (B, L) batch with B > 0 and L > 0, got shape {shape}")
-    _require_width_within_limit(shape[1], max_positions=max_positions, layout=layout)
-    if isinstance(native_tokens, torch.Tensor) and native_tokens.layout == getattr(torch, "_mkldnn", None):
-        return native_tokens.to_dense().tolist()
-    if isinstance(native_tokens, torch.Tensor) and native_tokens.layout != torch.strided:
-        return _sparse_as_int_lists(native_tokens, shape, layout=layout)  # a sparse integer tensor: its value is the dense (B, L) it stands for
-    if isinstance(native_tokens, memoryview):
-        return _memoryview_as_int_lists(native_tokens, layout=layout)
-    return native_tokens.tolist()
+        else:
+            require(len(row) == width,
+                    f"Native token rows are ragged for the declared layout {layout!r}: Row {index} has {len(row)} ids "
+                    f"but the first row has {width}; pad the batch explicitly")
+        values = []
+        for position, value in enumerate(row):
+            if type(value) is not int:
+                raise TypeError(
+                    f"Native token ids must be Python ints; Row {index} position {position} (declared layout {layout!r}) "
+                    f"has non-int type {type(value).__name__}"
+                )
+            values.append(value)
+        decoded.append(values)
+    return decoded
 
 
 def _require_native_layout_rows(native_tokens, *, token_layout, max_positions=None):
-    """Validated CLEAN native rows as a ``torch.long`` ``(B, L)`` tensor (CPU: the caller moves it), or a ``ValueError``.
+    """Validated CLEAN native rows as a ``torch.long`` ``(B, L)`` tensor (CPU: the caller moves it).
 
-    The native training entry point's counterpart of :func:`_require_legacy_public_rows`. Here every row must fully match the declared
-    layout's grammar (see ``_NATIVE_ROW_GRAMMARS``): the residues are exactly the twenty canonical ids, so ``<mask>`` (the corruption
-    adds it; a clean row never holds it), ``<unk>``, ``X`` and the rest are refused, as are empty chains, a third chain, an all-pad row,
-    an interior ``<pad>``, a missing or extra delimiter and the OTHER layout's row. Nothing is translated, so the check is on the very
-    ids the loss will corrupt. Everything is validated before the caller draws from an RNG, indexes a lookup table or runs the trunk."""
+    Every row must fully match the declared layout's grammar (see ``_NATIVE_ROW_GRAMMARS``): the residues are exactly
+    the twenty canonical ids, so ``<mask>``, ``<unk>``, ``X`` and the rest are refused, as are empty chains, a third
+    chain, an all-pad row, an interior ``<pad>``, a missing or extra delimiter and the OTHER layout's row. Nothing is
+    translated, and everything is validated before the caller draws from an RNG or runs the trunk."""
     layout = require_token_layout(token_layout)
     rows = _native_rows_as_int_lists(native_tokens, layout=layout, max_positions=max_positions)
-    require(len(rows) > 0 and len(rows[0]) > 0,
-            f"Native token ids must be a 2-D (B, L) batch with B > 0 and L > 0 (declared layout {layout!r})")
-    final_width = len(rows[0])
-    for index, row in enumerate(rows[1:], start=1):
-        require(len(row) == final_width,
-                f"Native token rows are ragged for the declared layout {layout!r}: Row {index} has {len(row)} ids but the first "
-                f"row has {final_width}; pad the batch explicitly")
-    _require_width_within_limit(final_width, max_positions=max_positions, layout=layout)
     description, grammar = _NATIVE_ROW_GRAMMARS[layout]
     for index, row in enumerate(rows):
-        for position, token in enumerate(row):
-            if type(token) is not int:
-                raise ValueError(
-                    f"Native token ids must be integers; Row {index} position {position} (declared layout {layout!r}) "
-                    f"decoded to non-integer type {type(token).__name__}"
-                )
         shape = "".join(_NATIVE_ROW_SYMBOLS.get(token, "x") for token in row)
         require(grammar.fullmatch(shape) is not None,
                 f"Row {index} is not a complete {layout!r} native row ({description}, where R is one of the twenty canonical residue ids), "
