@@ -964,6 +964,11 @@ class NativeDPLM:
                     f"NativeDPLM.random_init cannot reproducibly seed and restore accelerator backend "
                     f"{target_device.type!r}: torch has no registered module torch.{target_device.type}"
                 )
+            def _as_int_scalar(val):
+                if isinstance(val, (bool, np.bool_, np.timedelta64)) or not isinstance(val, numbers.Integral):
+                    return None
+                return int(val)
+
             if target_device.index is not None:
                 index = int(target_device.index)
             elif callable(getattr(backend, "current_device", None)):
@@ -971,7 +976,7 @@ class NativeDPLM:
                     raw_idx = backend.current_device()
                 except (TypeError, NotImplementedError):
                     raw_idx = None
-                index = raw_idx if (isinstance(raw_idx, int) and not isinstance(raw_idx, bool)) else None
+                index = _as_int_scalar(raw_idx)
             else:
                 index = None
             default_gens = getattr(backend, "default_generators", None)
@@ -1099,9 +1104,7 @@ class NativeDPLM:
                     raw_count = raw_count_fn()
                 except (TypeError, NotImplementedError):
                     return None
-                if isinstance(raw_count, int) and not isinstance(raw_count, bool):
-                    return raw_count
-                return None
+                return _as_int_scalar(raw_count)
 
             if default_gens is not None and index is not None and 0 <= index < len(default_gens):
                 dev_gen = default_gens[index]
@@ -1763,7 +1766,7 @@ def _memoryview_as_int_lists(view, *, row_index=None, layout=None):
     return [flat[i * width:(i + 1) * width] for i in range(batch)]
 
 
-def _sparse_as_int_lists(tensor, shape):
+def _sparse_as_int_lists(tensor, shape, *, layout):
     """A sparse integer tensor whose ``shape`` is already a valid ``(B, L)`` as nested Python ints, or a ``ValueError``.
 
     All three 2-D COO forms -- ``sparse_dim() == 2`` (scalar entries), hybrid ``sparse_dim() == 1`` (whole-row entries), and
@@ -1779,26 +1782,31 @@ def _sparse_as_int_lists(tensor, shape):
         if tensor.sparse_dim() == 0:
             for matrix in values:
                 require(isinstance(matrix, list) and len(matrix) == batch,
-                        f"Native token ids: a 0-sparse COO entry has {len(matrix) if isinstance(matrix, list) else type(matrix).__name__} rows, expected {batch}")
+                        f"Native token ids (declared layout {layout!r}): a 0-sparse COO entry has "
+                        f"{len(matrix) if isinstance(matrix, list) else type(matrix).__name__} rows, expected {batch}")
                 for row_index, row_values in enumerate(matrix):
                     require(isinstance(row_values, list) and len(row_values) == width,
-                            f"Native token ids: a 0-sparse COO row has width {len(row_values) if isinstance(row_values, list) else type(row_values).__name__}, expected {width}")
+                            f"Native token ids (declared layout {layout!r}): Row {row_index} of a 0-sparse COO entry has width "
+                            f"{len(row_values) if isinstance(row_values, list) else type(row_values).__name__}, expected {width}")
                     target = rows[row_index]
                     for column, value in enumerate(row_values):
                         target[column] += value
         elif tensor.sparse_dim() == 1:
             indices = tensor._indices().tolist()
             for row, row_values in zip(indices[0], values):
-                require(0 <= row < batch, f"Native token ids: a sparse row entry at {row} is outside batch size {batch}")
+                require(0 <= row < batch,
+                        f"Native token ids (declared layout {layout!r}): Row {row} of a hybrid COO tensor is outside batch size {batch}")
                 require(isinstance(row_values, list) and len(row_values) == width,
-                        f"Native token ids: a hybrid COO row has width {len(row_values) if isinstance(row_values, list) else type(row_values).__name__}, expected {width}")
+                        f"Native token ids (declared layout {layout!r}): Row {row} of a hybrid COO tensor has width "
+                        f"{len(row_values) if isinstance(row_values, list) else type(row_values).__name__}, expected {width}")
                 target = rows[row]
                 for column, value in enumerate(row_values):
                     target[column] += value
         else:
             indices = tensor._indices().tolist()
             for row, column, value in zip(indices[0], indices[1], values):
-                require(0 <= row < batch and 0 <= column < width, f"Native token ids: a sparse entry at ({row}, {column}) is outside shape {shape}")
+                require(0 <= row < batch and 0 <= column < width,
+                        f"Native token ids (declared layout {layout!r}): Row {row} has a sparse entry at ({row}, {column}) outside shape {shape}")
                 rows[row][column] += value
         return rows
     try:
@@ -1807,10 +1815,12 @@ def _sparse_as_int_lists(tensor, shape):
         failure = error
     if tensor.layout != torch.sparse_coo:                                                 # CSR/CSC/BSR/BSC -> COO, then the exact reader
         try:
-            return _sparse_as_int_lists(tensor.to_sparse_coo(), shape)
+            return _sparse_as_int_lists(tensor.to_sparse_coo(), shape, layout=layout)
         except (NotImplementedError, RuntimeError, AttributeError) as error:
             failure = error
-    raise ValueError(f"Native token ids: a {tensor.layout} integer tensor of dtype {tensor.dtype} cannot be read on this torch: {failure}") from failure
+    raise ValueError(
+        f"Native token ids (declared layout {layout!r}): a {tensor.layout} integer tensor of dtype {tensor.dtype} cannot be read on this torch: {failure}"
+    ) from failure
 
 
 def _require_width_within_limit(width, *, max_positions, layout):
@@ -1917,7 +1927,7 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
     require(shape[0] > 0 and shape[1] > 0, f"Native token ids must be a 2-D (B, L) batch with B > 0 and L > 0, got shape {shape}")
     _require_width_within_limit(shape[1], max_positions=max_positions, layout=layout)
     if isinstance(native_tokens, torch.Tensor) and native_tokens.layout != torch.strided:
-        return _sparse_as_int_lists(native_tokens, shape)        # a sparse integer tensor: its value is the dense (B, L) it stands for
+        return _sparse_as_int_lists(native_tokens, shape, layout=layout)  # a sparse integer tensor: its value is the dense (B, L) it stands for
     if isinstance(native_tokens, memoryview):
         return _memoryview_as_int_lists(native_tokens)
     return native_tokens.tolist()

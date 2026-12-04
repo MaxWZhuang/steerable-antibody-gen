@@ -959,6 +959,23 @@ def test_over_width_sparse_coo_is_refused_before_sparse_expansion(layout, monkey
         assert f"{oversized_width} positions" in str(caught.value) and repr(layout) in str(caught.value)
 
 
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_out_of_bounds_sparse_coo_coordinate_names_row_and_declared_layout(layout, monkeypatch):
+    """A COO tensor whose second row has a column index equal to padded width fails before RNG naming Row 1 and the declared layout."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    batch, width = len(want), len(want[0])
+    entries = nonzero_entries(want) + [(1, width, 5)]
+    indices = torch.tensor([[r for r, _, _ in entries], [c for _, c, _ in entries]], dtype=torch.int64)
+    values = torch.tensor([v for _, _, v in entries], dtype=torch.int64)
+    with torch.sparse.check_sparse_tensor_invariants(False):
+        sparse = torch.sparse_coo_tensor(indices, values, (batch, width))
+    model = native_model(layout)
+    forbid_forward(monkeypatch, model)
+    with pytest.raises(ValueError, match=f"{layout}.*Row 1") as caught:
+        model.diffusion_loss_native_ids(sparse, rng=UntouchedRng())
+    assert f"(1, {width})" in str(caught.value) and f"({batch}, {width})" in str(caught.value)
+
+
 def test_native_model_fixture_scopes_seeding_to_cpu_without_touching_cuda_seed(monkeypatch):
     """Building native_model / random_init must not call torch.manual_seed (which overwrites pending CUDA seeds) and must restore CPU RNG."""
     before_cpu = torch.random.get_rng_state()
@@ -1284,7 +1301,7 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
             self._g.manual_seed(s)
 
     fake_indexless = types.SimpleNamespace(
-        current_device=lambda: 1,
+        current_device=lambda: np.int64(1),                                                   # NumPy integer scalar ordinal must work
         device_count=lambda: (_ for _ in ()).throw(NotImplementedError("unused device_count must not be called")),
         default_generators=(_TrackedGen(0, gen0), _TrackedGen(1, gen1)),
     )
@@ -1301,7 +1318,7 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
     fake_doc_backend = types.SimpleNamespace(
         device=switch_dev,
         manual_seed=lambda s, dev: (_ for _ in ()).throw(AssertionError("2-arg manual_seed must not preempt documented manual_seed_all")),
-        device_count=lambda: 2,
+        device_count=lambda: np.int64(2),                                                     # NumPy integer scalar count must work
         get_rng_state=lambda dev: doc_seeds[dev],
         set_rng_state=lambda st, dev: doc_seeds.__setitem__(dev, st),
         manual_seed_all=lambda s: (doc_events.append(s), doc_seeds.__setitem__(0, s), doc_seeds.__setitem__(1, s)),
