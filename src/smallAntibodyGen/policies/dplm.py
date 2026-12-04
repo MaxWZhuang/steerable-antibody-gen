@@ -9,6 +9,10 @@ paired sequence (the other edit sites included) visible, and take the log probab
 candidate's own residue under the request's condition; sum over the edit sites. That is a pseudo
 log-likelihood restricted to the edit sites (``ScoringMode.MASKED_PLL``), one forward per site and a
 single batch per candidate. Higher is better.
+
+Representation: the complete UNMASKED sequence in the model's own token layout, the final hidden states of the native trunk, pooled
+over every non-pad serialised token (``per_residue=False``) or gathered at the amino-acid positions in heavy-then-light order
+(``per_residue=True``). Edit sites are ignored (they do not mask anything); edit spans are refused.
 """
 from __future__ import annotations
 
@@ -24,7 +28,7 @@ from ..experiments.her2_routes_serial import Construct
 from ..models import dplm_policy as dplm
 from .base import (
     AntibodyPolicy, AntibodySequence, ModelLineage, PolicyCapabilities, ScoreDirection, ScoredSequences,
-    ScoringMode, UnsupportedCapability, digest,
+    ScoringMode, UnsupportedCapability, batched_readout, digest, inference_scope,
 )
 
 
@@ -111,7 +115,8 @@ class DPLMPolicy(AntibodyPolicy):
     def capabilities(self) -> PolicyCapabilities:
         return PolicyCapabilities(
             family="masked_diffusion", default_scoring_mode=ScoringMode.MASKED_PLL,
-            supports_exact_logprob=False, supports_bf16=False, supports_conditions=bool(self.model.use_conditions))
+            supports_exact_logprob=False, supports_bf16=False, supports_conditions=bool(self.model.use_conditions),
+            supports_representation=True)
 
     @property
     def lineage(self) -> ModelLineage:
@@ -206,7 +211,10 @@ class DPLMPolicy(AntibodyPolicy):
                                            self.model._canonical_native).sum())
         return total
 
-    def score_sequences(self, seqs: Sequence[AntibodySequence]) -> ScoredSequences:
+    def score_sequences(self, seqs: Sequence[AntibodySequence], *, mode: ScoringMode | None = None) -> ScoredSequences:
+        # The mode is judged before the batch is even read, so a bad one is refused on an empty batch too. This adapter's only mode is
+        # the masked pseudo log-likelihood.
+        self._resolve_scoring_mode(mode, supported=(ScoringMode.MASKED_PLL,))
         seqs = list(seqs)
         _require_adapters_declared(self.model)
         prepared = [self._prepare(seq) for seq in seqs]                   # every refusal happens here: no forward has run yet
@@ -223,6 +231,52 @@ class DPLMPolicy(AntibodyPolicy):
             values=values, mode=ScoringMode.MASKED_PLL, direction=ScoreDirection.HIGHER_IS_BETTER, calls=len(values),
             detail="sum over edit sites of log p(candidate residue | rest of the paired sequence, that site masked), "
                    "under the request's condition")
+
+    # -- representation -------------------------------------------------------------------------
+    def _prepare_representation(self, seq: AntibodySequence):
+        """Everything about one candidate that can be refused, refused BEFORE any forward: spans, the request and the position budget.
+        Returns ``(native token row, condition triple, residue slots)``. The row is the complete UNMASKED sequence."""
+        if seq.edit_spans:
+            raise UnsupportedCapability(f"{self.name} reads whole sequences; edit_spans are not supported yet")
+        triple = self._condition_triple(seq)
+        heavy, light = seq.heavy, seq.light or ""
+        residues = tuple((serial.HEAVY, i) for i in range(len(heavy))) + tuple((serial.LIGHT, j) for j in range(len(light)))
+        # ``sites`` here only name the residue coordinates (to read their slots); no site is masked and ``seq.edit_sites`` is ignored.
+        construct = Construct(heavy=heavy, light=light, sites=residues, source="policy", record_id=seq.identity())
+        row = dplm.dplm_token_ids(construct, token_layout=self.token_layout, masked_sites=())
+        if len(row) > self.max_positions:
+            raise ValueError(f"The serialised construct needs {len(row)} positions, budget {self.max_positions}")
+        positions = dplm.dplm_positions(construct, token_layout=self.token_layout)
+        return row, triple, [positions[site] for site in residues]
+
+    def representation(self, seqs: Sequence[AntibodySequence], *, per_residue: bool = False):
+        """Final hidden states of the complete unmasked sequence.
+
+        ``per_residue=False``: ``(B, hidden_size)`` on the model's device, the mean over every non-pad serialised token (the native
+        ``<cls>``/``<eos>`` delimiters included) of each row alone. ``per_residue=True``: a list of ``B`` tensors, each
+        ``(len(VH) + len(VL), hidden_size)``, the amino-acid positions only, heavy chain then light chain. An empty batch is
+        ``(0, hidden_size)`` or ``[]`` and runs no forward. A mixed batch groups the absent requests apart from the named ones and
+        returns every row in input order. No gradient, eval mode, every module's own training flag restored afterwards."""
+        if type(per_residue) is not bool:
+            raise ValueError(f"per_residue is True or False, got {per_residue!r}")
+        seqs = list(seqs)
+        _require_adapters_declared(self.model)
+        prepared = [self._prepare_representation(seq) for seq in seqs]               # every refusal happens here: no forward has run yet
+        model = self.model
+        with inference_scope(model):
+            return batched_readout(
+                [item[0] for item in prepared], [item[1] for item in prepared], [item[2] for item in prepared],
+                pad_id=dplm.DPLM_PAD_ID, hidden_size=model.hidden_size, device=model._device(), dtype=torch.float32,
+                per_residue=per_residue,
+                forward=lambda tokens, indices: model.forward_native_ids(tokens, condition_indices=indices)["last_hidden_state"])
+
+    # -- reference ------------------------------------------------------------------------------
+    def frozen_reference(self) -> "DPLMPolicy":
+        """A policy around the model's own :meth:`frozen_reference` (eval mode, no gradients, the same weights and the same scores),
+        with this policy's name, lineage inputs, position budget and chunk size. The model keeps its sharing contract: a LoRA
+        reference shares the frozen base storage through distinct ``Parameter`` objects and clones adapters, tables and buffers."""
+        return DPLMPolicy(self.model.frozen_reference(), name=self.name, lineage=self._given_lineage,
+                          max_positions=self.max_positions, score_batch_size=self.score_batch_size)
 
     # -- checkpoints ------------------------------------------------------------------------------
     def checkpoint_state(self):

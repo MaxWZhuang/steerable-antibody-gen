@@ -15,6 +15,7 @@ Names follow the project's policy-interface design (``AntibodySequence``, ``Poli
 from __future__ import annotations
 
 import abc
+import contextlib
 import enum
 import hashlib
 import json
@@ -24,7 +25,7 @@ import re
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -256,8 +257,69 @@ def digest(document: Any) -> str:
                                      allow_nan=False).encode()).hexdigest()
 
 
+@contextlib.contextmanager
+def inference_scope(module: torch.nn.Module) -> Iterator[None]:
+    """No-grad eval inference over ``module``, with EVERY submodule's own ``training`` flag restored afterwards.
+
+    ``module.train(flag)`` on the root would set the whole tree (a frozen child held in eval inside a training root, or the inverse,
+    would be clobbered), so each flag is snapshotted and restored individually, in ``finally``, on success and on every exception.
+    ``eval()`` is called INSIDE the ``try`` so that a failing ``eval()`` still restores whatever it had already changed."""
+    modes = [(child, child.training) for child in module.modules()]
+    try:
+        module.eval()
+        with torch.no_grad():
+            yield
+    finally:
+        for child, flag in modes:
+            child.training = flag
+
+
+def batched_readout(rows: Sequence[Sequence[int]], triples: Sequence, residue_slots: Sequence[Sequence[int]], *, pad_id: int,
+                    hidden_size: int, device, dtype, per_residue: bool,
+                    forward: Callable[[torch.Tensor, "torch.Tensor | None"], torch.Tensor]):
+    """The ONE statement of the representation readout, shared by every adapter that advertises ``supports_representation``.
+
+    ``rows[i]`` is candidate ``i``'s complete, UNMASKED serialised token row (already budget-checked); ``triples[i]`` is its
+    ``(family, bin, assay)`` condition triple or ``None`` for an absent request; ``residue_slots[i]`` lists the serialised positions of its
+    amino-acid residues in heavy-then-light biological order (delimiters have no residue coordinate). ``forward(tokens, indices)`` maps a
+    padded ``(B, T)`` token matrix and a ``(B, 3)`` index matrix (``None`` for the absent group) to ``(B, T, hidden_size)`` final states.
+
+    Requests are grouped, never mixed in one forward: an absent request is the group with NO injection, and a named one the group with
+    index triples (an all-zero triple selects real embedding rows, so it cannot stand for "no request"). Outputs are scattered back to
+    input order. Pooled output is the mean over every NON-PAD serialised token (native delimiters included) of that row alone, so a row's
+    value cannot depend on the longest row beside it. Per-residue output is one ``(len(VH) + len(VL), hidden_size)`` tensor per row.
+    An empty batch runs no forward."""
+    count = len(rows)
+    if count == 0:
+        return [] if per_residue else torch.zeros((0, hidden_size), device=device, dtype=dtype)
+    results: list = [None] * count
+    for group in ([i for i in range(count) if triples[i] is None], [i for i in range(count) if triples[i] is not None]):
+        if not group:
+            continue
+        width = max(len(rows[i]) for i in group)
+        tokens = torch.full((len(group), width), int(pad_id), dtype=torch.long)
+        for position, i in enumerate(group):
+            tokens[position, :len(rows[i])] = torch.tensor(list(rows[i]), dtype=torch.long)
+        indices = None if triples[group[0]] is None else torch.tensor([list(triples[i]) for i in group], dtype=torch.long)
+        states = forward(tokens, indices)
+        if tuple(states.shape) != (len(group), width, hidden_size):
+            raise ValueError(f"the readout forward returned {tuple(states.shape)}, expected {(len(group), width, hidden_size)}")
+        if per_residue:
+            for position, i in enumerate(group):
+                results[i] = states[position, torch.as_tensor(list(residue_slots[i]), dtype=torch.long, device=states.device)]
+        else:
+            weights = tokens.to(states.device).ne(int(pad_id)).unsqueeze(-1).to(torch.float32)
+            pooled = (states.to(torch.float32) * weights).sum(dim=1) / weights.sum(dim=1)
+            for position, i in enumerate(group):
+                results[i] = pooled[position].to(states.dtype)
+    return results if per_residue else torch.stack(results)
+
+
 class AntibodyPolicy(abc.ABC):
-    """The operations the first runner consumes. More are added when a runner needs them."""
+    """The operations the first runner consumes. More are added when a runner needs them.
+
+    A plain ABC on purpose, never an ``nn.Module``: a concrete adapter owns an initialised module through ``.model``, and a module base
+    would have to initialise PyTorch's registries before the adapter assigns it (an existing receiver omits ``super().__init__()``)."""
 
     name: str = "policy"
 
@@ -274,8 +336,29 @@ class AntibodyPolicy(abc.ABC):
         """The ordered meaning of every request the policy can be asked, from its own checked tables."""
 
     @abc.abstractmethod
-    def score_sequences(self, seqs: Sequence[AntibodySequence]) -> ScoredSequences:
-        """One score per sequence, under each sequence's own ``condition``. Never reorders or drops."""
+    def score_sequences(self, seqs: Sequence[AntibodySequence], *, mode: ScoringMode | None = None) -> ScoredSequences:
+        """One score per sequence, under each sequence's own ``condition``. Never reorders or drops.
+
+        ``mode=None`` is the policy's ``capabilities.default_scoring_mode``. Callers that want the default (the audit runners) call
+        ``score_sequences(seqs)`` with no keyword, so an override with the old one-argument signature keeps working; the keyword is
+        only passed by a caller that names a mode. An adapter resolves it with :meth:`_resolve_scoring_mode` BEFORE it looks at the
+        batch, so a bad mode is refused on an empty batch too."""
+
+    def _resolve_scoring_mode(self, mode, supported: Sequence[ScoringMode] | None = None) -> ScoringMode:
+        """``mode`` (``None`` -> the default) as a :class:`ScoringMode` this policy supports, else an exception.
+
+        ``ScoringMode`` is a ``str`` enum, so ``"masked_pll" == ScoringMode.MASKED_PLL`` is true: the ``isinstance`` check comes FIRST,
+        and a raw string is a ``ValueError`` (a number must not travel under a mode that was never named). A valid member the adapter
+        does not implement is an :class:`UnsupportedCapability`, not an approximation. ``supported`` defaults to the default mode only."""
+        default = self.capabilities.default_scoring_mode
+        if mode is None:
+            mode = default
+        if not isinstance(mode, ScoringMode):
+            raise ValueError(f"mode is a ScoringMode (or None for the default {default.value!r}), got {mode!r}")
+        allowed = (default,) if supported is None else tuple(supported)
+        if mode not in allowed:
+            raise UnsupportedCapability(f"{self.name} scores in {[m.value for m in allowed]}, not {mode.value!r}")
+        return mode
 
     @abc.abstractmethod
     def checkpoint_state(self) -> tuple[dict, dict]:
@@ -292,6 +375,17 @@ class AntibodyPolicy(abc.ABC):
         For an adapter model that is MORE than the adapter tensors a checkpoint writes (two adapters over different bases must not
         share a digest). Settings that are not tensors (a LoRA ``alpha``, a position budget) are not in it: the identity binds them
         separately, in ``effective_config``."""
+
+    def weight_fingerprint(self) -> str:
+        """The name a model-comparison report gives :meth:`state_sha256`. Dynamic dispatch on purpose: a class-body alias
+        (``weight_fingerprint = state_sha256``) would bind THIS abstract method and every subclass override would be bypassed."""
+        return self.state_sha256()
+
+    def frozen_reference(self) -> "AntibodyPolicy":
+        """A POLICY around an independent, eval-mode, non-trainable copy of this one's model (equal identity, equal scores).
+
+        Declared, not implemented, by default: a policy that cannot clone itself says so instead of returning ``self``."""
+        raise UnsupportedCapability(f"{self.name} does not implement frozen_reference()")
 
     def save_checkpoint(self, path: str | Path) -> None:
         """Write :meth:`checkpoint_state` with ``torch.save`` (a real serialization round trip), ATOMICALLY.
@@ -333,5 +427,7 @@ class AntibodyPolicy(abc.ABC):
     def sample(self, *args, **kwargs):
         raise UnsupportedCapability(f"{self.name} does not implement sample()")
 
-    def representation(self, *args, **kwargs):
+    def representation(self, seqs: Sequence[AntibodySequence], *, per_residue: bool = False):
+        """Pooled ``(B, hidden)`` or per-residue ``list`` of ``(len(VH) + len(VL), hidden)`` features. Declared, not implemented, here;
+        a policy that advertises ``supports_representation`` overrides it."""
         raise UnsupportedCapability(f"{self.name} does not implement representation()")

@@ -65,7 +65,7 @@ from ..experiments.her2_routes_serial import (
     ABLANG_VOCAB_SIZE,
     ablang_canonical_ids,
 )
-from ..experiments.her2_routes_conditions import vocabulary_difference
+from ..experiments.her2_routes_conditions import unconditioned_vocabulary, vocabulary_difference
 from ..experiments.her2_runtime import require, sha256
 
 #: Parameter count of the released checkpoint, measured by strict load. Asserted
@@ -209,6 +209,70 @@ def native_hyperparameters(hparams):
                              "sentinel declarations unchecked.")}
 
 
+# ---------------------------------------------------------------------------
+# incoming-checkpoint safety: dense tensors only, and the tied alias checked BEFORE a copy
+# ---------------------------------------------------------------------------
+
+def _require_dense_tensors(state, *, label):
+    """Every value of ``state`` is a materialized, dense, strided tensor. Raised BEFORE any value is read or copied.
+
+    Sparse (every sparse layout), quantized, nested and meta tensors can match a destination's shape and dtype exactly and still not
+    be loadable values: a sparse tensor of the right shape is the realistic late fault, so it is refused by layout, up front."""
+    for key, tensor in state.items():
+        require(isinstance(tensor, torch.Tensor), f"{label}: {key!r} is not a tensor")
+        kind = None
+        if tensor.layout is not torch.strided:
+            kind = f"{tensor.layout}"
+        elif tensor.is_quantized:
+            kind = "quantized"
+        elif getattr(tensor, "is_nested", False):
+            kind = "nested"
+        elif tensor.device.type == "meta":
+            kind = "meta"
+        require(kind is None,
+                f"{label}: {key!r} is a {kind} tensor; only materialized dense strided tensors can be loaded, and nothing was copied")
+
+
+def _tied_state_names(state, weight):
+    """The keys of ``state`` (a ``state_dict()`` of the receiver) that are views of ``weight``'s storage: the tied alias, by name."""
+    pointer = weight.data_ptr()
+    return sorted(name for name, tensor in state.items() if tensor.numel() and tensor.data_ptr() == pointer)
+
+
+def _require_incoming_aliases(state, names, *, label):
+    """The checkpoint holds EVERY alias of the tied tensor and the aliases agree exactly. A partial tie is invalid.
+
+    ``state_dict()`` carries the one shared tensor under several keys, and a load writes each in turn: aliases that disagree would
+    silently keep whichever key loaded last. Shapes and dtypes are compared first, so the content comparison never casts."""
+    if len(names) < 2:
+        return
+    absent = [name for name in names if name not in state]
+    require(not absent, f"{label}: the tied tensor is stored under {names} and the checkpoint lacks {absent}; a partial tie is invalid")
+    first = state[names[0]]
+    for other in names[1:]:
+        second = state[other]
+        require(first.shape == second.shape and first.dtype == second.dtype and bool(torch.equal(first, second)),
+                f"{label}: the tied output projection differs from its input embedding ({names[0]!r} vs {other!r})")
+
+
+def _declared_tie(native):
+    """``(head weights, embedding weight)`` of a native trunk that declares the output-projection tie, ``None`` for a headless
+    fixture that declares neither side, and a ``ValueError`` for a PARTIAL declaration or for a tie that is not one tensor."""
+    head, representation = getattr(native, "AbHead", None), getattr(native, "AbRep", None)
+    embedding = getattr(representation, "aa_embed_layer", None)
+    projection = getattr(head, "weights", None)
+    table = getattr(embedding, "weight", None)
+    if projection is None and table is None:
+        return None
+    require(projection is not None and table is not None,
+            "The native trunk declares only one side of the output-projection tie (AbHead.weights / AbRep.aa_embed_layer.weight); "
+            "a partial tie is invalid")
+    require(projection is table,
+            "AbLang2's output projection is no longer the input embedding tensor. The tie is by object identity captured at "
+            "AbHead.__init__; if it has been broken, the vocabulary and head assumptions in this module need re-deriving, not patching.")
+    return projection, table
+
+
 @dataclass(frozen=True)
 class NativeAbLang2:
     """A strict-loaded native trunk plus the evidence that it is the pinned one."""
@@ -259,6 +323,11 @@ def load_pinned_ablang2(weights_root, *, package_root, device="cpu", expect_para
     state = torch.load(str(weights_path), map_location="cpu", weights_only=True)
     state = state.get("state_dict", state) if isinstance(state, dict) and "state_dict" in state \
         else state
+    # Before ``load_state_dict`` writes anything: the post-load equality check below reads the SAME destination parameter twice
+    # (the tie makes both names one tensor), so it can never see two conflicting SOURCE values. Only the incoming tensors can.
+    require(isinstance(state, dict), "The release checkpoint is not a flat mapping of tensors")
+    _require_dense_tensors(state, label="The release checkpoint")
+    _require_incoming_aliases(state, _tied_state_names(model.state_dict(), embedding.weight), label="The release checkpoint")
     model.load_state_dict(state, strict=True)
     require(bool(torch.equal(model.AbHead.weights, model.AbRep.aa_embed_layer.weight)),
             "After the strict load the tied output projection and the input embedding hold "
@@ -346,15 +415,25 @@ class ConditionedAbLang2(torch.nn.Module):
     * a deepcopy or a :meth:`frozen_reference` carries **its own** conditioning,
       because the hook is stateless and the injection is an attribute of the
       copied block.
+
+    ``condition_spec=None`` builds an UNCONDITIONED model (a pretrained antibody
+    language model has no condition tables to carry): the three condition tables
+    keep their names but hold zero rows, ``use_conditions`` is False, the
+    vocabulary is :func:`unconditioned_vocabulary` (a distinct case, not an empty
+    vocabulary that happens to match another) and a named request is refused
+    rather than ignored. An absent request (``condition_indices=None``) supplies
+    no injection on either build, so an unconditioned model scores exactly as the
+    native trunk does.
     """
 
-    def __init__(self, native, condition_spec, *, pointer_positions=512,
+    def __init__(self, native, condition_spec=None, *, pointer_positions=512,
                  activation_checkpointing=False):
         super().__init__()
         self.native = native.model
         self.hyperparameters = dict(native.hyperparameters)
         self.load_record = dict(native.load_record)
         self.condition_spec = condition_spec
+        self.use_conditions = condition_spec is not None
         self.activation_checkpointing = bool(activation_checkpointing)
         if self.activation_checkpointing:
             from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
@@ -369,7 +448,9 @@ class ConditionedAbLang2(torch.nn.Module):
                                 "pointer_positions": int(pointer_positions),
                                 "activation_checkpointing": self.activation_checkpointing}
         hidden = int(self.hyperparameters["hidden_embed_size"])
-        sizes = condition_spec.sizes
+        # Unconditioned: the same three named tables, zero rows, so the state_dict key set (and a checkpoint's shape
+        # validation) does not depend on whether the build is conditioned.
+        sizes = condition_spec.sizes if condition_spec is not None else {"family": 0, "bin": 0, "assay": 0}
         self.condition_family = torch.nn.Embedding(sizes["family"], hidden)
         self.condition_bin = torch.nn.Embedding(sizes["bin"], hidden)
         self.condition_assay = torch.nn.Embedding(sizes["assay"], hidden)
@@ -391,7 +472,7 @@ class ConditionedAbLang2(torch.nn.Module):
         self.enable_conditioning()
 
     @classmethod
-    def from_release(cls, weights_root, condition_spec, *, package_root, device="cpu",
+    def from_release(cls, weights_root, condition_spec=None, *, package_root, device="cpu",
                      pointer_positions=512, activation_checkpointing=False):
         """Strict-load the release and place the WHOLE wrapper on ``device``.
 
@@ -464,11 +545,14 @@ class ConditionedAbLang2(torch.nn.Module):
     FORMAT = "ablang2-conditioned/1"
 
     def condition_vocabulary(self):
-        """The ordered meaning of every row of the three condition tables."""
+        """The ordered meaning of every row of the three condition tables, or ``conditioned: False`` when there are none."""
+        if self.condition_spec is None:
+            return unconditioned_vocabulary()
         return self.condition_spec.checkpoint_vocabulary()
 
     def condition_dropout(self):
-        return self.condition_spec.dropout()
+        """Training-time dropout rates (``None`` when unconditioned). Not part of any row's meaning."""
+        return None if self.condition_spec is None else self.condition_spec.dropout()
 
     def checkpoint_identity(self):
         """What this model was built over: the pinned release and the one added table's size."""
@@ -503,6 +587,8 @@ class ConditionedAbLang2(torch.nn.Module):
                 f"is not {self.FORMAT!r}")
         require(isinstance(state, dict) and all(isinstance(v, torch.Tensor) for v in state.values()),
                 "The checkpoint state is not a flat mapping of tensors")
+        # Layout first: nothing below may read the CONTENTS of a tensor that is not a materialized dense one.
+        _require_dense_tensors(state, label="The checkpoint")
         required = ["base_identity", "condition_vocabulary"] + ([] if for_inference else ["condition_dropout"])
         missing = [name for name in required if name not in meta]
         require(not missing,
@@ -528,15 +614,32 @@ class ConditionedAbLang2(torch.nn.Module):
                     f"{key} is {state[key].dtype} and the model holds {tensor.dtype}; loading would "
                     "cast it silently")
         # The output projection and the input embedding are one tensor under two keys; copies that
-        # disagree would silently keep whichever loaded last.
-        tied = [key for key in state if key.endswith(("AbHead.weights", "aa_embed_layer.weight"))]
-        if len(tied) == 2:
-            require(bool(torch.equal(state[tied[0]], state[tied[1]])),
-                    "The checkpoint's tied output projection differs from its input embedding")
+        # disagree would silently keep whichever loaded last. The RECEIVER's tie is verified first (a
+        # headless model-level fixture declares neither side and has none), then the incoming aliases.
+        tie = _declared_tie(self.native)
+        if tie is not None:
+            _require_incoming_aliases(state, _tied_state_names(current, tie[1]), label="The checkpoint")
+        # Everything above was a refusal: nothing has been written. From here the load is all-or-nothing, including
+        # against an unexpected copy or load-hook exception: every UNIQUE destination tensor (a tied alias is one) is
+        # backed up and put back if the commit does not complete.
+        backups, seen = [], set()
+        for tensor in current.values():
+            identity = (tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype)
+            if tensor.numel() and identity not in seen:
+                seen.add(identity)
+                backups.append((tensor, tensor.detach().clone()))
         before = {name: parameter.dtype for name, parameter in self.named_parameters()}
-        self.load_state_dict(state, strict=True)
-        require({name: parameter.dtype for name, parameter in self.named_parameters()} == before,
-                "Loading a checkpoint changed a parameter dtype; precision must survive a restore")
+        try:
+            self.load_state_dict(state, strict=True)
+            require({name: parameter.dtype for name, parameter in self.named_parameters()} == before,
+                    "Loading a checkpoint changed a parameter dtype; precision must survive a restore")
+            if tie is not None:
+                _declared_tie(self.native)                   # the tie must have survived the commit as ONE object
+        except BaseException:
+            with torch.no_grad():
+                for tensor, saved in backups:
+                    tensor.copy_(saved)
+            raise
         return {"format": self.FORMAT, "keys": len(state)}
 
     def frozen_reference(self, *, strict=True):
@@ -582,7 +685,16 @@ class ConditionedAbLang2(torch.nn.Module):
                          "from running it after the tables have nonzero rows.")}
 
     def condition_vector(self, condition_indices):
-        """``(B, 1, hidden)`` additive conditioning, broadcast over positions."""
+        """``(B, 1, hidden)`` additive conditioning, broadcast over positions; ``None`` when no request is made.
+
+        ``None`` is "no request" on EVERY build, conditioned or not: an absent request supplies no injection, even on a conditioned
+        model whose tables are nonzero (an all-zero index triple selects real rows, so it cannot stand for absence). Indices on an
+        unconditioned build are refused before any lookup."""
+        if condition_indices is None:
+            return None
+        require(self.use_conditions,
+                "Conditions were requested but this model was built unconditioned (it has no condition tables); silently "
+                "ignoring them would report an unconditioned model as a conditioned one.")
         indices = torch.as_tensor(condition_indices, dtype=torch.long,
                                   device=self.condition_family.weight.device)
         require(indices.dim() == 2 and indices.shape[1] == 3,
@@ -599,6 +711,10 @@ class ConditionedAbLang2(torch.nn.Module):
         injection = None
         if condition_indices is not None:
             injection = self.condition_vector(condition_indices)
+            # One (family, bin, assay) triple PER ROW. A single triple would otherwise broadcast over a larger batch silently.
+            require(injection.shape[0] == tokens.shape[0],
+                    f"Condition indices describe {injection.shape[0]} row(s) and the token batch has {tokens.shape[0]}; "
+                    "each row needs its own (family, bin, assay) triple")
         if pointer_indices is not None:
             require(self.use_pointer,
                     "Pointer indices were supplied but this editor was built without the pointer "
@@ -619,8 +735,66 @@ class ConditionedAbLang2(torch.nn.Module):
             self._set_injection(None)
         return logits
 
+    #: Where :meth:`_capture_states` reads the token states from.
+    CAPTURE_LAST_BLOCK = "last_block"
+    CAPTURE_HEAD_INPUT = "head_input"
+
+    def _capture_states(self, tokens, *, condition_indices=None, point=CAPTURE_LAST_BLOCK):
+        """Run the ordinary conditioned :meth:`forward` once and return the ``(B, T, hidden)`` states at ``point``.
+
+        The capture is a TEMPORARY hook, removed in ``finally`` (a failing forward leaves none), and it leaves every other hook,
+        including this wrapper's own condition injection, in place:
+
+        * ``"last_block"``: the output of ``AbRep.encoder_blocks[-1]``. In the pinned release that is BEFORE
+          ``layer_norm_after_encoder_blocks``.
+        * ``"head_input"``: the positional argument of ``AbHead``'s forward, i.e. what the pinned ``AbRep`` hands the head AFTER that
+          final normalisation. It must fire exactly once per forward.
+        """
+        captured = {"count": 0}
+        if point == self.CAPTURE_LAST_BLOCK:
+            def hook(_module, _args, output):
+                captured["count"] += 1
+                captured["state"] = output[0] if isinstance(output, tuple) else output
+            handle = self.native.AbRep.encoder_blocks[-1].register_forward_hook(hook)
+            empty = ("The last AbLang2 encoder block emitted nothing during the forward, so there is no "
+                     "representation to pool. The block layout changed and the head would otherwise "
+                     "train on whatever was in the buffer.")
+        elif point == self.CAPTURE_HEAD_INPUT:
+            require(getattr(self.native, "AbHead", None) is not None,
+                    "This native trunk has no AbHead, so there is no head input to capture")
+
+            def hook(_module, args, kwargs):
+                captured["count"] += 1
+                captured["state"] = args[0] if args else next(iter(kwargs.values()), None)
+            handle = self.native.AbHead.register_forward_pre_hook(hook, with_kwargs=True)
+            empty = ("AbHead was never called during the forward, so there is no head input to read. The native "
+                     "forward changed and the readout would otherwise be whatever was left in the buffer.")
+        else:
+            raise ValueError(f"Unknown capture point {point!r}")
+        try:
+            self.forward(tokens, condition_indices=condition_indices)
+        finally:
+            handle.remove()
+        require("state" in captured and captured["state"] is not None, empty)
+        if point == self.CAPTURE_HEAD_INPUT:
+            require(captured["count"] == 1, f"AbHead ran {captured['count']} times in one forward; a readout needs exactly one input")
+        state = captured["state"]
+        require(state.dim() == 3,
+                f"Expected (B, T, hidden) at {point!r}, got {tuple(state.shape)}")
+        return state
+
+    def head_input_states(self, tokens, *, condition_indices=None):
+        """``(B, T, hidden)`` states exactly as ``AbHead`` receives them: the final encoder block's output AFTER the pinned
+        ``layer_norm_after_encoder_blocks``. The readout the released model's own head reads (see :meth:`representation`, which is
+        the earlier, pre-normalisation state). Differentiable; the caller owns ``no_grad`` and eval mode."""
+        return self._capture_states(tokens, condition_indices=condition_indices, point=self.CAPTURE_HEAD_INPUT)
+
     def representation(self, tokens, *, attention_mask=None, condition_indices=None):
-        """``(B, hidden)`` mean-pooled final-block state. The head's input.
+        """``(B, hidden)`` mean-pooled output of the LAST ENCODER BLOCK: differentiable, and PRE-final-normalisation.
+
+        This is NOT the head's input. The pinned ``AbRep`` applies ``layer_norm_after_encoder_blocks`` after the last block and
+        hands that to ``AbHead``; :meth:`head_input_states` reads the head's actual input, and the policy readout uses it. This
+        method keeps its original meaning for the callers that train on the block output.
 
         Captured with a temporary forward hook on the last encoder block rather
         than by calling a submodule directly: the pinned release exposes ``AbRep``
@@ -632,23 +806,7 @@ class ConditionedAbLang2(torch.nn.Module):
         a head's prediction depend on the longest row in its batch, and the two
         routes pad to different widths.
         """
-        captured = {}
-
-        def hook(_module, _args, output):
-            captured["state"] = output[0] if isinstance(output, tuple) else output
-
-        handle = self.native.AbRep.encoder_blocks[-1].register_forward_hook(hook)
-        try:
-            self.forward(tokens, condition_indices=condition_indices)
-        finally:
-            handle.remove()
-        require("state" in captured,
-                "The last AbLang2 encoder block emitted nothing during the forward, so there is no "
-                "representation to pool. The block layout changed and the head would otherwise "
-                "train on whatever was in the buffer.")
-        state = captured["state"]
-        require(state.dim() == 3,
-                f"Expected (B, T, hidden) from the final block, got {tuple(state.shape)}")
+        state = self._capture_states(tokens, condition_indices=condition_indices, point=self.CAPTURE_LAST_BLOCK)
         real = torch.as_tensor(tokens, device=state.device).ne(ABLANG_PAD_ID)
         if attention_mask is not None:
             requested = torch.as_tensor(attention_mask, device=state.device)
