@@ -1027,21 +1027,96 @@ def test_released_memoryview_top_level_and_row_1_name_row_and_layout(layout, mon
 
 @pytest.mark.parametrize("layout", [SINGLE, LEGACY])
 def test_diffusion_loss_native_ids_allocates_on_cpu_under_ambient_meta_device(layout):
-    """Under an ambient torch.device('meta'), validated rows still allocate on CPU and produce byte-identical loss and diagnostics."""
+    """Under an ambient torch.device('meta'), validated rows and checkpointed forward/backward stay on CPU and match bit-for-bit."""
     want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-    model = native_model(layout, lora=LORA, conditioned_model=True, seed=3)
-    ref_loss, ref_diag = model.diffusion_loss_native_ids(want, rng=np.random.default_rng(7), condition_indices=COND)
+    m_ref = native_model(layout, lora=LORA, conditioned_model=True, checkpointing=True, seed=3)
+    m_amb = native_model(layout, lora=LORA, conditioned_model=True, checkpointing=True, seed=3)
+    perturb_adapters(m_ref, seed=11)
+    perturb_adapters(m_amb, seed=11)
+    ref_loss, ref_diag = m_ref.diffusion_loss_native_ids(want, rng=np.random.default_rng(7), condition_indices=COND)
+    ref_loss.backward()
     with torch.device("meta"):
-        meta_loss, meta_diag = model.diffusion_loss_native_ids(want, rng=np.random.default_rng(7), condition_indices=COND)
+        meta_loss, meta_diag = m_amb.diffusion_loss_native_ids(want, rng=np.random.default_rng(7), condition_indices=COND)
+        meta_loss.backward()
     assert meta_loss.device.type == "cpu"
     assert torch.equal(meta_loss, ref_loss)
     assert meta_diag == ref_diag
+    for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_amb.named_parameters()):
+        assert n1 == n2
+        if p1.grad is None:
+            assert p2.grad is None
+        else:
+            assert p2.grad is not None and torch.equal(p1.grad, p2.grad)
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+@pytest.mark.parametrize("row_type", [bytes, bytearray], ids=["bytes", "bytearray"])
+def test_sequence_of_bytes_and_bytearray_rows_trains_like_dense(layout, row_type):
+    """Rectangular sequences of bytes or bytearray rows yield integer ids and must train identically to the dense batch."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    rows = [row_type(row) for row in want]
+    assert_reads_and_trains_like_dense(layout, rows, want)
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_bad_bytes_rows_and_top_level_bytes_are_refused(layout, monkeypatch):
+    """Top-level bytes/bytearray remain refused (1-D), while malformed or ragged bytes rows fail with Row and layout."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    model = native_model(layout)
+    forbid_forward(monkeypatch, model)
+    for top in (bytes(want[0]), bytearray(want[0])):
+        with pytest.raises(ValueError, match=r"integer torch\.Tensor"):
+            model.diffusion_loss_native_ids(top, rng=UntouchedRng())
+    bad_row = bytes([0, 65] + want[1][2:])                                                   # 65 ('A') is outside [0, 33)
+    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
+        model.diffusion_loss_native_ids([bytes(want[0]), bad_row], rng=UntouchedRng())
+    with pytest.raises(ValueError, match=f"{layout}.*Row 1"):
+        model.diffusion_loss_native_ids([bytes(want[0]), bytes(want[1][:-1])], rng=UntouchedRng())
 
 
 def test_single_eos_public_guard_directs_callers_to_diffusion_loss_native_ids():
     single = native_model(SINGLE)
     with pytest.raises(ValueError, match="diffusion_loss_native_ids"):
         single.diffusion_loss(torch.tensor([[0, 4, 5, 22]]), rng=UntouchedRng())
+
+
+def test_checkpointed_cpu_loss_and_random_init_under_ambient_cuda_device():
+    """Verify under ambient torch.device('cuda'): (1) checkpointed CPU loss+backward match ref without initializing CUDA,
+    and (2) direct NativeDPLM.random_init(seed=17) on CUDA is reproducible and restores CUDA RNG state."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device not available")
+    was_init = torch.cuda.is_initialized()
+    for layout in (SINGLE, LEGACY):
+        want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+        m_ref = native_model(layout, lora=LORA, conditioned_model=True, checkpointing=True, seed=5)
+        m_amb = native_model(layout, lora=LORA, conditioned_model=True, checkpointing=True, seed=5)
+        perturb_adapters(m_ref, seed=11)
+        perturb_adapters(m_amb, seed=11)
+        ref_loss, ref_diag = m_ref.diffusion_loss_native_ids(want, rng=np.random.default_rng(9), condition_indices=COND)
+        ref_loss.backward()
+        with torch.device("cuda"):
+            amb_loss, amb_diag = m_amb.diffusion_loss_native_ids(want, rng=np.random.default_rng(9), condition_indices=COND)
+            amb_loss.backward()
+        if not was_init:
+            assert not torch.cuda.is_initialized()
+        assert torch.equal(ref_loss, amb_loss) and ref_diag == amb_diag
+        for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_amb.named_parameters()):
+            assert n1 == n2
+            if p1.grad is None:
+                assert p2.grad is None
+            else:
+                assert p2.grad is not None and torch.equal(p1.grad, p2.grad)
+    with torch.device("cuda"):
+        torch.cuda.manual_seed(4242)
+        before_cuda = torch.cuda.get_rng_state()
+        first = dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+        after_first = torch.cuda.get_rng_state()
+        second = dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+        after_second = torch.cuda.get_rng_state()
+    assert torch.equal(before_cuda, after_first) and torch.equal(before_cuda, after_second)
+    for name, tensor_a in first.model.state_dict().items():
+        tensor_b = second.model.state_dict()[name]
+        assert tensor_a.device.type == "cuda" and torch.equal(tensor_a, tensor_b)
 
 
 def test_a_nested_tensor_is_refused_as_not_a_materialized_batch(monkeypatch):

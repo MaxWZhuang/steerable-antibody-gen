@@ -918,17 +918,27 @@ class NativeDPLM:
         ``std`` widens the initialisation so a tiny model's logits are not all near zero
         (which would make every comparison against it weak).
         """
-        generator_state = torch.random.get_rng_state()
-        torch.default_generator.manual_seed(int(seed))
-        try:
-            model = DPLMEncoder(config, storage_dtype=torch.float32)
+        def _build():
+            built = DPLMEncoder(config, storage_dtype=torch.float32)
             if std is not None:
-                model.initialize_weights(std)
+                built.initialize_weights(std)
             if storage_dtype != torch.float32:
-                model = model.to(storage_dtype)
-                model.tie_weights()
-        finally:
-            torch.random.set_rng_state(generator_state)
+                built = built.to(storage_dtype)
+                built.tie_weights()
+            return built
+
+        ambient = torch.get_default_device()
+        if ambient.type == "cuda":
+            with torch.random.fork_rng(devices=[ambient]):
+                torch.manual_seed(int(seed))
+                model = _build()
+        else:
+            generator_state = torch.random.get_rng_state()
+            torch.default_generator.manual_seed(int(seed))
+            try:
+                model = _build()
+            finally:
+                torch.random.set_rng_state(generator_state)
         return cls(model=model, config=config,
                    identity={"variant": str(label), "pretrained": False, "seed": int(seed),
                              "config": config.document(),
@@ -1590,8 +1600,8 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
 
     Accepted: an integer ``torch.Tensor`` (strided, or sparse, which is read only after its shape is known to be a valid ``(B, L)``, in
     exact Python ints; never nested or meta), an integer numpy array, a 2-D ``memoryview`` of a single integer format (native, or with
-    one byte-order prefix such as ``>i``), or a rectangular sequence of integer ids (including 1-D integer ``numpy.ndarray`` and
-    1-D integer ``memoryview`` rows)."""
+    one byte-order prefix such as ``>i``), or a rectangular sequence of integer ids (including 1-D integer ``numpy.ndarray``,
+    1-D integer ``memoryview``, ``bytes``, and ``bytearray`` rows)."""
     if isinstance(native_tokens, torch.Tensor):
         require(not native_tokens.is_nested and not native_tokens.is_meta,
                 "Native token ids must be a materialized integer tensor: a nested or meta tensor holds no readable ids")
@@ -1630,7 +1640,7 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
                         f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a numpy array "
                         f"with non-integer dtype {row.dtype} (a bool, float, time-delta or object array is refused)")
                 continue
-            require(isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray)),
+            require(isinstance(row, Sequence) and not isinstance(row, str),
                     "Native token ids must be a 2-D (B, L) batch: every row must itself be a sequence of ids, "
                     f"but Row {index} of the {layout!r} batch is a {type(row).__name__}")
             if isinstance(row, memoryview):
@@ -1919,35 +1929,36 @@ class ConditionedDPLM(nn.Module):
 
         Operation order is part of the contract (a resumed run must corrupt identically): ``rng.integers`` once, then ``rng.random`` once
         for the whole ``(B, L)`` grid (specials and padding included), then corruption, then ONE forward."""
-        batch, length = native.shape
-        settings = self.diffusion
-        t = torch.as_tensor(rng.integers(1, int(settings.num_timesteps) + 1, size=batch),
-                            dtype=torch.long, device=native.device)
-        uniform = torch.as_tensor(rng.random((batch, length)), dtype=torch.float32,
-                                  device=native.device)
-        eligible = non_special_mask(native)
-        corrupted = q_sample(native, t, eligible, uniform,
-                             num_timesteps=settings.num_timesteps)
-        logits = self.logits_native_ids(corrupted["x_t"], condition_indices=condition_indices)
-        mask = corrupted["mask_mask"]
-        log_probs = torch.log_softmax(logits[..., self._canonical_native].float(), dim=-1)
-        targets = self._native_to_canonical[native]
-        require(bool((targets[mask] >= 0).all()), "A corrupted position holds a non-residue")
-        picked = log_probs.gather(-1, targets.clamp(min=0).unsqueeze(-1)).squeeze(-1)
-        weight = diffusion_weights(t, num_timesteps=settings.num_timesteps,
-                                   weighting=settings.weighting)[:, None]
-        active = int(mask.sum())
-        if active == 0:
-            loss = logits.sum() * 0.0
-        else:
-            loss = -(picked * weight * mask.to(picked.dtype)).sum() / float(active)
-        return loss, {"active_targets": active, "corrupted_fraction": (
-            active / max(1, int(eligible.sum()))),
-            "mean_timestep": float(t.float().mean()), "num_timesteps": int(settings.num_timesteps),
-            "weighting": settings.weighting,
-            "objective": ("sum over corrupted positions of weight(t) x the negative log "
-                          "probability of the true residue (renormalised over the twenty "
-                          "canonical residues), divided by the corrupted-position count")}
+        with torch.device(native.device):
+            batch, length = native.shape
+            settings = self.diffusion
+            t = torch.as_tensor(rng.integers(1, int(settings.num_timesteps) + 1, size=batch),
+                                dtype=torch.long, device=native.device)
+            uniform = torch.as_tensor(rng.random((batch, length)), dtype=torch.float32,
+                                      device=native.device)
+            eligible = non_special_mask(native)
+            corrupted = q_sample(native, t, eligible, uniform,
+                                 num_timesteps=settings.num_timesteps)
+            logits = self.logits_native_ids(corrupted["x_t"], condition_indices=condition_indices)
+            mask = corrupted["mask_mask"]
+            log_probs = torch.log_softmax(logits[..., self._canonical_native].float(), dim=-1)
+            targets = self._native_to_canonical[native]
+            require(bool((targets[mask] >= 0).all()), "A corrupted position holds a non-residue")
+            picked = log_probs.gather(-1, targets.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+            weight = diffusion_weights(t, num_timesteps=settings.num_timesteps,
+                                       weighting=settings.weighting)[:, None]
+            active = int(mask.sum())
+            if active == 0:
+                loss = logits.sum() * 0.0
+            else:
+                loss = -(picked * weight * mask.to(picked.dtype)).sum() / float(active)
+            return loss, {"active_targets": active, "corrupted_fraction": (
+                active / max(1, int(eligible.sum()))),
+                "mean_timestep": float(t.float().mean()), "num_timesteps": int(settings.num_timesteps),
+                "weighting": settings.weighting,
+                "objective": ("sum over corrupted positions of weight(t) x the negative log "
+                              "probability of the true residue (renormalised over the twenty "
+                              "canonical residues), divided by the corrupted-position count")}
 
     @torch.no_grad()
     def iterative_decode(self, tokens, query_slots, *, condition_indices=None, generator=None,
