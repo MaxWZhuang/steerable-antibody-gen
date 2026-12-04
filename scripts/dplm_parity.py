@@ -1,10 +1,12 @@
 #!/usr/bin/env python
-"""DPLM forward-parity harness (FIX-09): prespecify a tolerance, or self-test the machinery on CPU.
+"""DPLM forward-parity harness (FIX-09): prespecify, self-test, or run against HF ESM.
 
     dplm_parity.py prespecify --output spec.json --checkpoint-revision R --tokenizer-revision R \\
         --implementation NAME --reference-name N --reference-implementation I --reference-revision R \\
         --backend torch-cpu --dtype fp32 --device cpu --token-layout single_eos --tol-hidden 1e-4 --tol-logits 1e-3 \\
         --rationale "why these tolerances, written before any result is seen"
+    dplm_parity.py run --prespec spec.json --weights-dir /path/to/dplm_650m --variant dplm_650m \\
+        --output report.json
     dplm_parity.py selftest
 
 ``selftest`` builds a tiny RANDOM encoder and an in-process surrogate reference. It proves the harness
@@ -25,8 +27,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from smallAntibodyGen.experiments import her2_routes_dplm_pins as pins_lib  # noqa: E402
 from smallAntibodyGen.experiments import her2_routes_serial as serial  # noqa: E402
 from smallAntibodyGen.models import dplm_policy as dplm  # noqa: E402
+from smallAntibodyGen.policies import dplm_hf_reference as hf_ref  # noqa: E402
 from smallAntibodyGen.policies import parity  # noqa: E402
 
 
@@ -44,6 +48,15 @@ def build_parser():
     spec.add_argument("--token-layout", required=True, choices=parity.QUALIFIABLE_TOKEN_LAYOUTS,
                       help="the native token layout the parity inputs are built in (recorded in the prespecification)")
     spec.add_argument("--seed", type=int, default=0)
+    run = commands.add_parser("run", help="run pinned DPLM forward parity against local transformers.EsmForMaskedLM")
+    run.add_argument("--prespec", required=True, help="immutable prespecification JSON created by prespecify")
+    run.add_argument("--weights-dir", required=True, help="local directory containing pinned DPLM files")
+    run.add_argument("--variant", required=True, help="variant name in the pins JSON (e.g. dplm_650m)")
+    run.add_argument("--output", required=True, help="output path for the parity report JSON")
+    run.add_argument("--pins", default=str(ROOT / "configs" / "experiments" / "dplm_pins.json"),
+                     help="path to the DPLM pins JSON")
+    run.add_argument("--constructs-json", default=None,
+                     help="optional JSON list of {record_id, heavy, light, sites} constructs")
     commands.add_parser("selftest", help="CPU check of the harness itself on a tiny random fixture")
     return parser
 
@@ -54,6 +67,118 @@ def _constructs():
     return [make("QVQLVESGGGLVQ", "DIQMTQSPSSLSA", [(H, i) for i in range(3, 9)] + [(L, 2)], "paired-long"),
             make("QVQLQESGPG", "EIVLTQSPG", [(H, 2), (H, 3), (L, 1)], "paired-short"),
             make("EVQLVESGGGLVQPG", "", [(H, 4), (H, 5), (H, 6)], "heavy-only")]
+
+
+def _default_antibody_constructs():
+    """Realistic variable-length paired + heavy-only antibody panel (236, 231, and 127 single_eos tokens)."""
+    H, L = serial.HEAVY, serial.LIGHT
+    return [
+        serial.Construct(
+            "EVQLVESGGGLVQPGGSLRLSCAASGFNIKDTYIHWVRQAPGKGLEWVARIYPTNGYTRYADSVKGRFTISADTSKNTAYLQMNSLRAEDTAVYYCSRWGGDGFYAMDYWGQGTLVTVSS",
+            "DIQMTQSPSSLSASVGDRVTITCRASQDVNTAVAWYQQKPGKAPKLLIYSASFLYSGVPSRFSGSRSGTDFTLTISSLQPEDFATYYCQQHYTTPPTFGQGTKVEIK",
+            tuple([(H, i) for i in range(98, 108)] + [(L, i) for i in range(88, 96)]),
+            source="parity-antibody-panel",
+            record_id="trastuzumab-fab",
+        ),
+        serial.Construct(
+            "CVQLVESGGGVVQPGRSLRLSCAASGFSFSHYAMHWVRQAPGKGLEWVAVISYDGENTYYADSVKGRFSISRDNSKNTVSLQMNSLRPEDTALYYCARDRIVDDYYYYGMDVWGQGATVTVSS",
+            "DIQMTQSPSSLSASVGDRVTITCQASQDIKKYLNWYHQKPGKVPELLMHDASNLETGVPSRFSGRGSGTDFTLTISSLQPEDIGTYYCQQYDNLPPLTFGGGTKVEIK",
+            tuple([(H, i) for i in range(98, 113)] + [(L, i) for i in range(88, 97)]),
+            source="parity-antibody-panel",
+            record_id="her2-neg-ctrl-fab",
+        ),
+        serial.Construct(
+            "QVQLQESGGGLVQAGGSLRLSCAASGRTFSEYAMGWFRQAPGKEREFVATISWSGGSTYYTDSVKGRFTISRDNAKNTVYLQMNSLKPDDTAVYYCAAAGLGTVVSEWDYDYDYWGQGTQVTVSS",
+            "",
+            tuple((H, i) for i in range(98, 114)),
+            source="parity-antibody-panel",
+            record_id="vhh72-nanobody",
+        ),
+    ]
+
+
+def _load_constructs(path: str | None):
+    if path is None:
+        return _default_antibody_constructs()
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("constructs JSON must be a nonempty list")
+    constructs = []
+    for item in raw:
+        sites = tuple((str(chain), int(idx)) for chain, idx in item["sites"])
+        constructs.append(serial.Construct(
+            str(item["heavy"]),
+            str(item.get("light", "")),
+            sites,
+            source=str(item.get("source", "constructs-json")),
+            record_id=str(item["record_id"]),
+        ))
+    return constructs
+
+
+def run_pinned_parity(args) -> int:
+    spec = parity.load_prespecification(args.prespec)
+    pins_doc = pins_lib.load_pins(args.pins)
+    entry = pins_lib.variant_entry(pins_doc, args.variant)
+    if entry["revision"] not in spec["native"]["checkpoint_revision"]:
+        raise ValueError(
+            f"prespecification checkpoint_revision {spec['native']['checkpoint_revision']!r} "
+            f"does not name the pinned {args.variant!r} revision {entry['revision']!r}"
+        )
+    storage_dtype, autocast_dtype = hf_ref.resolve_dtype_mode(spec["dtype"])
+    device = spec["device"]
+    constructs = _load_constructs(args.constructs_json)
+    native = dplm.load_pinned_dplm(
+        args.weights_dir,
+        pins=pins_doc,
+        variant=args.variant,
+        device=device,
+        storage_dtype=storage_dtype,
+    )
+    reference = hf_ref.load_hf_esm_reference(
+        args.weights_dir,
+        pins=pins_doc,
+        variant=args.variant,
+        device=device,
+        dtype=spec["dtype"],
+    )
+    if dict(spec["reference"]) != reference.identity:
+        raise ValueError(
+            f"prespecification reference {spec['reference']!r} does not match "
+            f"loaded reference {reference.identity!r}"
+        )
+    invocation = " ".join(["dplm_parity.py", "run", "--variant", args.variant,
+                           "--device", device, "--dtype", spec["dtype"],
+                           "--token-layout", spec["token_layout"]])
+    report = parity.run_parity(
+        args.prespec,
+        parity.native_forward(native.model, autocast_dtype=autocast_dtype),
+        reference,
+        constructs,
+        output=args.output,
+        invocation=invocation,
+    )
+    case_diffs = {
+        c["case"]: {
+            "status": c["status"],
+            "hidden_max_abs_diff": c["metrics"]["hidden"]["max_abs_difference"],
+            "logits_max_abs_diff": c["metrics"]["logits"]["max_abs_difference"],
+        }
+        for c in report["cases"]
+    }
+    print(json.dumps({
+        "status": report["status"],
+        "summary": report["summary"],
+        "token_layout": report["token_layout"],
+        "harness": report["harness"],
+        "native_structure": report["native_execution"]["structure"],
+        "native_weights_sha256": report["native_execution"]["weights_sha256"],
+        "prespecification_sha256": report["prespecification_sha256"],
+        "report_sha256": report["sha256"],
+        "output": str(Path(args.output).resolve()),
+        "cases": case_diffs,
+    }, indent=2, sort_keys=True))
+    return 0 if report["status"] == "passed" else 2
 
 
 def selftest():
@@ -91,6 +216,8 @@ def main(argv=None):
     try:
         if args.command == "selftest":
             return selftest()
+        if args.command == "run":
+            return run_pinned_parity(args)
         document = parity.prespecify(
             args.output, native={"checkpoint_revision": args.checkpoint_revision, "tokenizer_revision": args.tokenizer_revision,
                                  "implementation": args.implementation},
@@ -100,7 +227,7 @@ def main(argv=None):
             tolerance={"hidden": args.tol_hidden, "logits": args.tol_logits}, rationale=args.rationale, seed=args.seed)
         print(f"prespecification written: sha256 {document['sha256']}")
         return 0
-    except (ValueError, FileExistsError, OSError) as error:
+    except (ValueError, FileExistsError, OSError, parity.ReferenceUnavailable) as error:
         print(f"refused: {error}", file=sys.stderr)
         return 2
 

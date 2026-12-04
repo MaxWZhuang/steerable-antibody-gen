@@ -50,9 +50,8 @@ esm = [
 # preference layers work without them and their tests skip rather than fail.
 # The .xlsx assay workbook is read with the standard library, so no openpyxl.
 her2 = [
-    # The shared-prefix path uses GPTNeoX's mutable DynamicCache API. Pin the
-    # release exercised by the native GPU and gradient-parity checks.
-    "transformers==5.12.1",
+    # The shared-prefix path uses GPTNeoX's mutable DynamicCache API.
+    "transformers>=4.46,<6",
     "safetensors>=0.4",
     # HER2 next flight only. Two uses, both lazily imported inside functions so
     # the rest of the package works without it: the trusted cross-check for
@@ -63,6 +62,34 @@ her2 = [
     # multinomial by default for three or more classes; the flight passes no
     # such argument and relies on that behaviour.
     "scikit-learn>=1.9",
+]
+# Track A/B pretrained backbones and reference parity adapters.
+models = [
+    "transformers>=4.46,<6",
+    "safetensors>=0.4",
+    "huggingface-hub",
+    "einops",
+    "peft",
+]
+# Antibody numbering, folding, humanness, and sequence-distance tools.
+antibody = [
+    "biopython",
+    "abnumber",
+    "ImmuneBuilder",
+    "biophi",
+    "edlib",
+    "parasail",
+]
+# Bayesian optimization and surrogate baselines.
+bo = [
+    "botorch",
+    "gpytorch",
+    "scikit-learn>=1.6,<2.0",
+]
+# Plotting and evaluation report figures.
+eval = [
+    "matplotlib",
+    "seaborn",
 ]
 # Optional TensorBoard scalar logging (enabled per-run with `tensorboard: true`).
 # Imported lazily so the base install and non-logging runs never require it.

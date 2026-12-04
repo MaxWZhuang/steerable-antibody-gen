@@ -734,7 +734,15 @@ def test_a_checkpoint_replaced_between_the_digest_and_the_load_cannot_split_them
     real = receiver.load_checkpoint
 
     def replace_then_load(source):
-        os.replace(other, saved_policy)                                                   # the path now names DIFFERENT weights
+        try:
+            os.replace(other, saved_policy)                                               # the path now names DIFFERENT weights
+        except PermissionError:
+            # Windows locks an open file against os.replace, which only triggers
+            # when freeze_requests kept the digested handle open (the buggy
+            # close-then-reopen path lets os.replace succeed and fails below).
+            if os.name != "nt":
+                raise
+            assert hasattr(source, "read") and not isinstance(source, (str, os.PathLike))
         return real(source)
 
     receiver.load_checkpoint = replace_then_load
