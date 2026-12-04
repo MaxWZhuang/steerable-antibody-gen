@@ -68,6 +68,7 @@ import math
 import numbers
 import re
 import struct
+import weakref
 from collections.abc import Iterator, Mapping, Sequence, Set
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -1980,6 +1981,13 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
     exact Python ints; never nested or meta), an integer numpy array, a 2-D ``memoryview`` of a single integer format (native, or with
     one byte-order prefix such as ``>i``), or a rectangular sequence of integer ids (including 1-D integer ``numpy.ndarray``,
     1-D integer ``memoryview``, ``bytes``, and ``bytearray`` rows)."""
+    if isinstance(native_tokens, weakref.ProxyTypes):
+        try:
+            _ = native_tokens.__class__
+        except ReferenceError as error:
+            raise ValueError(
+                f"Native token ids (declared layout {layout!r}) contain a dead weakref proxy: {error}"
+            ) from error
     if isinstance(native_tokens, torch.Tensor):
         require(not native_tokens.is_nested and not native_tokens.is_meta,
                 "Native token ids must be a materialized integer tensor: a nested or meta tensor holds no readable ids")
@@ -2004,18 +2012,31 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
                 f"Native token ids must be an integer memoryview, got format {mv_format!r} (a bool, float or character "
                 "buffer is refused)")
     else:
+        def _effective_class(obj):
+            if isinstance(obj, weakref.ProxyTypes):
+                try:
+                    return obj.__class__
+                except ReferenceError as error:
+                    raise ValueError(
+                        f"Native token ids (declared layout {layout!r}) contain a dead weakref proxy: {error}"
+                    ) from error
+            return type(obj)
+
         def _is_labeled_table(obj):
-            obj_type = type(obj)
+            obj_type = _effective_class(obj)
             return hasattr(obj_type, "columns") and hasattr(obj_type, "iloc")
 
+        def _is_iterator(obj):
+            return issubclass(_effective_class(obj), Iterator)
+
         def _is_duck_sequence(obj, *, allow_bytes):
-            if isinstance(obj, (str, torch.Tensor, np.ndarray, np.generic, Mapping, Set, Iterator)) or _is_labeled_table(obj):
+            if isinstance(obj, (str, torch.Tensor, np.ndarray, np.generic, Mapping, Set)) or _is_iterator(obj) or _is_labeled_table(obj):
                 return False
             if not allow_bytes and isinstance(obj, (bytes, bytearray)):
                 return False
             if isinstance(obj, Sequence):
                 return True
-            obj_type = type(obj)
+            obj_type = _effective_class(obj)
             return callable(getattr(obj_type, "__len__", None)) and callable(getattr(obj_type, "__getitem__", None))
 
         def _synchronized_ctypes_array(obj):
@@ -2066,13 +2087,20 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
         require(_is_duck_sequence(native_tokens, allow_bytes=False),
                 "Native token ids must be an integer torch.Tensor, an integer numpy array, a 2-D integer memoryview, or a rectangular "
                 f"sequence of integer ids, got {type(native_tokens).__name__}")
-        raw_rows = list(native_tokens)
+        try:
+            raw_rows = list(native_tokens)
+        except (RuntimeError, ReferenceError) as error:
+            raise ValueError(
+                f"Native token batch mutated or became invalid while reading (declared layout {layout!r}): {error}"
+            ) from error
         require(len(raw_rows) > 0, "Native token ids must be a 2-D (B, L) batch with B > 0, got no rows")
         rows = []
         owned_views = []
         sync_rows = {}
         try:
             for index, row in enumerate(raw_rows):
+                if isinstance(row, weakref.ProxyTypes):
+                    _ = _effective_class(row)
                 if isinstance(row, np.ndarray):
                     require(row.ndim == 1,
                             f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
@@ -2127,46 +2155,83 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
                             f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a memoryview "
                             f"with non-integer format {row_format!r} (a bool, float, character or pointer buffer is refused)")
                 rows.append(row)
-            width = sync_rows[0][2] if 0 in sync_rows else len(rows[0])
+            try:
+                width = sync_rows[0][2] if 0 in sync_rows else len(rows[0])
+            except ReferenceError as error:
+                raise ValueError(
+                    f"Native token rows became invalid while reading (declared layout {layout!r}): Row 0: {error}"
+                ) from error
             require(width > 0, f"Native token ids must be a 2-D (B, L) batch with L > 0, got an empty Row 0 (declared layout {layout!r})")
             for index, row in enumerate(rows[1:], start=1):
-                row_len = sync_rows[index][2] if index in sync_rows else len(row)
+                try:
+                    row_len = sync_rows[index][2] if index in sync_rows else len(row)
+                except ReferenceError as error:
+                    raise ValueError(
+                        f"Native token rows became invalid while reading (declared layout {layout!r}): Row {index}: {error}"
+                    ) from error
                 require(row_len == width,
                         f"Native token rows are ragged for the declared layout {layout!r}: Row {index} has {row_len} ids but the first "
                         f"row has {width}; pad the batch explicitly")
             _require_width_within_limit(width, max_positions=max_positions, layout=layout)
             decoded = []
             for index, row in enumerate(rows):
-                if isinstance(row, np.ndarray):
-                    decoded.append(row.tolist())
-                elif index in sync_rows:
-                    sync_owner, sync_arr, _ = sync_rows[index]
-                    with sync_owner.get_lock():
-                        locked_view = memoryview(sync_arr)
-                        try:
-                            decoded.append(_memoryview_as_int_lists(locked_view, row_index=index, layout=layout))
-                        finally:
-                            locked_view.release()
-                elif isinstance(row, memoryview):
-                    decoded.append(_memoryview_as_int_lists(row, row_index=index, layout=layout))
-                else:
-                    values = []
-                    for position, value in enumerate(row):
-                        if position >= width:
-                            raise ValueError(
+                try:
+                    if isinstance(row, np.ndarray):
+                        require(row.ndim == 1,
+                                f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch changed to a "
+                                f"{row.ndim}-D numpy array while reading")
+                        require(row.dtype.kind in "iu",
+                                f"Native token ids must be integers; Row {index} (declared layout {layout!r}) changed to non-integer "
+                                f"numpy dtype {row.dtype} while reading")
+                        require(row.shape == (width,),
                                 f"Native token rows changed length while reading (declared layout {layout!r}): "
-                                f"Row {index} grew past width {width}"
-                            )
-                        if not _is_integer_id(value):
-                            raise ValueError(
-                                f"Native token ids must be integers; Row {index} position {position} (declared layout {layout!r}) "
-                                f"has non-integer type {type(value).__name__}"
-                            )
-                        values.append(int(value))
-                    require(len(values) == width,
-                            f"Native token rows changed length while reading (declared layout {layout!r}): "
-                            f"Row {index} yielded {len(values)} ids, expected {width}")
-                    decoded.append(values)
+                                f"Row {index} now has shape {row.shape}, expected ({width},)")
+                        raw_values = row.tolist()
+                        require(len(raw_values) == width,
+                                f"Native token rows changed length while reading (declared layout {layout!r}): "
+                                f"Row {index} yielded {len(raw_values)} ids, expected {width}")
+                        values = []
+                        for position, value in enumerate(raw_values):
+                            if not _is_integer_id(value):
+                                raise ValueError(
+                                    f"Native token ids must be integers; Row {index} position {position} (declared layout {layout!r}) "
+                                    f"has non-integer type {type(value).__name__}"
+                                )
+                            values.append(int(value))
+                        decoded.append(values)
+                    elif index in sync_rows:
+                        sync_owner, sync_arr, _ = sync_rows[index]
+                        with sync_owner.get_lock():
+                            locked_view = memoryview(sync_arr)
+                            try:
+                                decoded.append(_memoryview_as_int_lists(locked_view, row_index=index, layout=layout))
+                            finally:
+                                locked_view.release()
+                    elif isinstance(row, memoryview):
+                        decoded.append(_memoryview_as_int_lists(row, row_index=index, layout=layout))
+                    else:
+                        values = []
+                        for position, value in enumerate(row):
+                            if position >= width:
+                                raise ValueError(
+                                    f"Native token rows changed length while reading (declared layout {layout!r}): "
+                                    f"Row {index} grew past width {width}"
+                                )
+                            if not _is_integer_id(value):
+                                raise ValueError(
+                                    f"Native token ids must be integers; Row {index} position {position} (declared layout {layout!r}) "
+                                    f"has non-integer type {type(value).__name__}"
+                                )
+                            values.append(int(value))
+                        require(len(values) == width,
+                                f"Native token rows changed length while reading (declared layout {layout!r}): "
+                                f"Row {index} yielded {len(values)} ids, expected {width}")
+                        decoded.append(values)
+                except (RuntimeError, ReferenceError) as error:
+                    raise ValueError(
+                        f"Native token rows mutated or became invalid while reading (declared layout {layout!r}): "
+                        f"Row {index}: {error}"
+                    ) from error
             return decoded
         finally:
             for view in owned_views:
@@ -2203,6 +2268,12 @@ def _require_native_layout_rows(native_tokens, *, token_layout, max_positions=No
     _require_width_within_limit(final_width, max_positions=max_positions, layout=layout)
     description, grammar = _NATIVE_ROW_GRAMMARS[layout]
     for index, row in enumerate(rows):
+        for position, token in enumerate(row):
+            if type(token) is not int:
+                raise ValueError(
+                    f"Native token ids must be integers; Row {index} position {position} (declared layout {layout!r}) "
+                    f"decoded to non-integer type {type(token).__name__}"
+                )
         shape = "".join(_NATIVE_ROW_SYMBOLS.get(token, "x") for token in row)
         require(grammar.fullmatch(shape) is not None,
                 f"Row {index} is not a complete {layout!r} native row ({description}, where R is one of the twenty canonical residue ids), "

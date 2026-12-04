@@ -1287,15 +1287,21 @@ def test_numpy_datetime_timedelta_scalars_refused_and_pandas_index_and_sync_arra
         with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
             model.diffusion_loss_native_ids([want[0], bad_row], rng=UntouchedRng())
 
-    # 4. Labeled pandas Series (including with index label 'columns'!) must read positionally; pandas DataFrame must be refused.
+    # 4. Labeled pandas Series (including with index label 'columns' and weakref.proxy!) must read positionally;
+    # pandas DataFrame (direct or via weakref.proxy) must be refused.
+    import collections
+    import numbers
+    import weakref
     perm_index = [0, 2, 1] + list(range(3, width))
     reindexed_series = pd.Series(want[1], index=perm_index)
     assert reindexed_series[1] != want[1][1]                                                   # proves label lookup would swap positions 1 and 2
     assert_reads_and_trains_like_dense(layout, [want[0], reindexed_series], want)
+    assert_reads_and_trains_like_dense(layout, [want[0], weakref.proxy(reindexed_series)], want)
     cols_label_row = pd.Series(want[1], index=["columns"] + [f"k{i}" for i in range(1, width)])
     assert_reads_and_trains_like_dense(layout, [want[0], cols_label_row], want)
     cols_label_batch = pd.Series([want[0], want[1]], index=["columns", "other"])
     assert_reads_and_trains_like_dense(layout, cols_label_batch, want)
+    assert_reads_and_trains_like_dense(layout, weakref.proxy(cols_label_batch), want)
     square_df = pd.DataFrame(
         [[0] * width] + [list(want[0]) for _ in range(width - 1)],                             # row 0 is all zeros, columns look valid!
     )
@@ -1303,13 +1309,35 @@ def test_numpy_datetime_timedelta_scalars_refused_and_pandas_index_and_sync_arra
         model.diffusion_loss_native_ids(square_df, rng=UntouchedRng())
     with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
         model.diffusion_loss_native_ids([want[0], square_df], rng=UntouchedRng())
+    with pytest.raises(ValueError):
+        model.diffusion_loss_native_ids(weakref.proxy(square_df), rng=UntouchedRng())
+    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
+        model.diffusion_loss_native_ids([want[0], weakref.proxy(square_df)], rng=UntouchedRng())
 
-    # 4b. One-shot iterators such as partially consumed np.flatiter must be refused, and a row growing between width check
-    # and iteration (e.g. concurrent list mutation) must raise before RNG/forward instead of advancing RNG or crashing in the encoder.
+    # 4b. One-shot iterators (direct or proxied, including partially consumed np.flatiter), mutating sequence/deque rows,
+    # and a NumPy row whose dtype is mutated from int64 to float64 between metadata check and snapshot must all raise
+    # ValueError (naming Row and layout) before RNG/forward.
     flat = np.array([32] + list(ROWS[layout]["heavy_only_unpadded"]), dtype=np.int64).flat
     next(flat)                                                                                 # partially consumed: yields valid suffix!
     with pytest.raises(ValueError, match=f"Row 0.*{layout}"):
         model.diffusion_loss_native_ids([flat], rng=UntouchedRng())
+
+    class _CustomIter:
+        def __init__(self, items):
+            self._items = list(items)
+            self._it = iter(self._items)
+        def __len__(self):
+            return len(self._items)
+        def __getitem__(self, i):
+            return self._items[i]
+        def __iter__(self):
+            return self
+        def __next__(self):
+            return next(self._it)
+
+    custom_it = _CustomIter(want[1])
+    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
+        model.diffusion_loss_native_ids([want[0], weakref.proxy(custom_it)], rng=UntouchedRng())
 
     class _GrowingRow(list):
         def __iter__(self):
@@ -1322,6 +1350,67 @@ def test_numpy_datetime_timedelta_scalars_refused_and_pandas_index_and_sync_arra
     assert len(growing) == limit
     with pytest.raises(ValueError, match=f"{layout}.*Row 0.*grew past width {limit}"):
         model.diffusion_loss_native_ids([growing], rng=UntouchedRng())
+
+    # NumPy row starts as int64 view of float64 bytes, then Row 0's __iter__ switches its dtype to float64 before Row 1 is copied.
+    mut_arr = np.array([float(v) for v in want[1]], dtype=np.float64).view(np.int64)
+
+    class _MutateArrRow(list):
+        def __iter__(self):
+            mut_arr.dtype = np.float64
+            return super().__iter__()
+
+    with pytest.raises(ValueError, match=f"Row 1.*{layout}.*float64"):
+        model.diffusion_loss_native_ids([_MutateArrRow(want[0]), mut_arr], rng=UntouchedRng())
+
+    # Mutating a collections.deque while iterating it raises RuntimeError internally; must convert to ValueError with Row/layout.
+    mut_deque = collections.deque()
+
+    class _DequeAppenderInt(numbers.Integral):
+        def __init__(self, val, trigger):
+            self._val = val
+            self._trigger = trigger
+        def __int__(self):
+            if self._trigger:
+                mut_deque.append(1)
+            return self._val
+        def __index__(self): return self._val
+        def __abs__(self): return abs(self._val)
+        def __add__(self, o): return self._val + o
+        def __and__(self, o): return self._val & o
+        def __ceil__(self): return self._val
+        def __eq__(self, o): return self._val == o
+        def __floor__(self): return self._val
+        def __floordiv__(self, o): return self._val // o
+        def __invert__(self): return ~self._val
+        def __le__(self, o): return self._val <= o
+        def __lshift__(self, o): return self._val << o
+        def __lt__(self, o): return self._val < o
+        def __mod__(self, o): return self._val % o
+        def __mul__(self, o): return self._val * o
+        def __neg__(self): return -self._val
+        def __or__(self, o): return self._val | o
+        def __pos__(self): return +self._val
+        def __pow__(self, e, m=None): return pow(self._val, e, m)
+        def __radd__(self, o): return o + self._val
+        def __rand__(self, o): return o & self._val
+        def __rfloordiv__(self, o): return o // self._val
+        def __rlshift__(self, o): return o << self._val
+        def __rmod__(self, o): return o % self._val
+        def __rmul__(self, o): return o * self._val
+        def __ror__(self, o): return o | self._val
+        def __round__(self, n=None): return round(self._val, n)
+        def __rpow__(self, b): return b ** self._val
+        def __rrshift__(self, o): return o >> self._val
+        def __rshift__(self, o): return self._val >> o
+        def __rtruediv__(self, o): return o / self._val
+        def __rxor__(self, o): return o ^ self._val
+        def __truediv__(self, o): return self._val / o
+        def __trunc__(self): return self._val
+        def __xor__(self, o): return self._val ^ o
+
+    mut_deque.extend(_DequeAppenderInt(v, trigger=(i == 0)) for i, v in enumerate(want[0]))
+    with pytest.raises(ValueError, match=f"{layout}.*Row 0"):
+        model.diffusion_loss_native_ids([mut_deque], rng=UntouchedRng())
 
     # 5. Top-level 2-D SynchronizedArray is read atomically under ONE lock acquisition, and oversized 1-D SynchronizedArray
     # is rejected by max_positions BEFORE acquiring its lock or decoding bytes.
