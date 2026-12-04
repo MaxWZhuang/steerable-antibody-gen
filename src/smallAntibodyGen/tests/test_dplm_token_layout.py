@@ -1287,6 +1287,50 @@ def test_numpy_datetime_timedelta_scalars_refused_and_pandas_index_and_sync_arra
         with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
             model.diffusion_loss_native_ids([want[0], bad_row], rng=UntouchedRng())
 
+    # 4. Labeled pandas Series with permuted index must read positionally (NOT by label); pandas DataFrame must be refused.
+    perm_index = [0, 2, 1] + list(range(3, width))
+    reindexed_series = pd.Series(want[1], index=perm_index)
+    assert reindexed_series[1] != want[1][1]                                                   # proves label lookup would swap positions 1 and 2
+    assert_reads_and_trains_like_dense(layout, [want[0], reindexed_series], want)
+    square_df = pd.DataFrame(
+        [[0] * width] + [list(want[0]) for _ in range(width - 1)],                             # row 0 is all zeros, columns look valid!
+    )
+    with pytest.raises(ValueError, match="DataFrame"):
+        model.diffusion_loss_native_ids(square_df, rng=UntouchedRng())
+    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
+        model.diffusion_loss_native_ids([want[0], square_df], rng=UntouchedRng())
+
+    # 5. Top-level 2-D SynchronizedArray is read atomically under ONE lock acquisition, and oversized 1-D SynchronizedArray
+    # is rejected by max_positions BEFORE acquiring its lock or decoding bytes.
+    RowType = ctypes.c_int32 * width
+    sync_2d = multiprocessing.Array(RowType, [tuple(r) for r in want])
+    assert_reads_and_trains_like_dense(layout, sync_2d, want)
+    # Count lock acquisitions on top-level 2-D SynchronizedArray (must be exactly 1 so concurrent writers cannot tear rows!)
+    lock_entries = []
+    real_lock = sync_2d.get_lock()
+
+    class _CountingLock:
+        def __enter__(self):
+            lock_entries.append("enter")
+            return real_lock.__enter__()
+        def __exit__(self, *exc):
+            return real_lock.__exit__(*exc)
+
+    monkeypatch.setattr(sync_2d, "get_lock", lambda: _CountingLock())
+    assert dplm._require_native_layout_rows(sync_2d, token_layout=layout).tolist() == want
+    assert len(lock_entries) == 1
+
+    # Oversized 1-D SynchronizedArray (limit + 1) must fail BEFORE get_lock() or _memoryview_as_int_lists() is ever entered.
+    limit = tiny_config().max_position_embeddings
+    oversized_sync = multiprocessing.Array("i", [0] * (limit + 1))
+    monkeypatch.setattr(
+        oversized_sync,
+        "get_lock",
+        lambda: (_ for _ in ()).throw(AssertionError("oversized SynchronizedArray must fail width check before locking/copying")),
+    )
+    with pytest.raises(ValueError, match=f"exceeds the model's {limit} positions"):
+        model.diffusion_loss_native_ids([oversized_sync], rng=UntouchedRng())
+
 
 def test_native_model_fixture_scopes_seeding_to_cpu_without_touching_cuda_seed(monkeypatch):
     """Building native_model / random_init must not call torch.manual_seed (which overwrites pending CUDA seeds) and must restore CPU RNG."""
