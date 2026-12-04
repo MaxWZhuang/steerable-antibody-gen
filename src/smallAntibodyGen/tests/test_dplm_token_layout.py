@@ -11,9 +11,11 @@ Nothing here is evidence about the pretrained 650M weights: qualifying ``single_
 from __future__ import annotations
 
 import copy
+import ctypes
 import dataclasses
 import json
 import math
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -675,9 +677,9 @@ def test_the_native_boundary_accepts_paired_and_heavy_only_rows_of_the_matching_
     lambda rows: np.array(rows, dtype=np.int64), lambda rows: np.array(rows, dtype=np.uint8),
     lambda rows: [[np.int64(v) for v in row] for row in rows], lambda rows: tuple(tuple(row) for row in rows), lambda rows: rows,
     lambda rows: memoryview(np.array(rows, dtype=np.int64)), lambda rows: memoryview(np.array(rows, dtype=np.uint8)),
-    lambda rows: torch.tensor(rows, dtype=torch.int64).to_sparse()],
+    lambda rows: torch.tensor(rows, dtype=torch.int64).to_sparse(), lambda rows: torch.tensor(rows, dtype=torch.int64).to_sparse_csr()],
     ids=["int32_tensor", "uint8_tensor", "int64_array", "uint8_array", "list_of_numpy_ints", "tuple_of_tuples", "list_of_lists",
-         "int64_memoryview", "uint8_memoryview", "sparse_coo_int64_tensor"])
+         "int64_memoryview", "uint8_memoryview", "sparse_coo_int64_tensor", "sparse_csr_int64_tensor"])
 def test_every_integer_container_is_accepted_and_returned_as_one_long_tensor(layout, convert):
     want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
     checked = dplm._require_native_layout_rows(convert(want), token_layout=layout)
@@ -697,6 +699,111 @@ def test_a_memoryview_or_sparse_batch_trains_exactly_like_the_same_dense_batch(l
     dense_loss, dense_diagnostics = model.diffusion_loss_native_ids(torch.tensor(want), rng=np.random.default_rng(3))
     loss, diagnostics = model.diffusion_loss_native_ids(convert(want), rng=np.random.default_rng(3))
     assert raw(loss) == raw(dense_loss) and diagnostics == dense_diagnostics
+
+
+def assert_reads_and_trains_like_dense(layout, batch, want):
+    """``batch`` (any accepted container of the ids ``want``) reaches the corruption as exactly ``want``: the checked rows are ``want``, and the
+    loss BYTES and diagnostics equal the dense batch's under the same seeded generator."""
+    assert dplm._require_native_layout_rows(batch, token_layout=layout).tolist() == want
+    model = native_model(layout)
+    dense_loss, dense_diagnostics = model.diffusion_loss_native_ids(torch.tensor(want), rng=np.random.default_rng(3))
+    loss, diagnostics = model.diffusion_loss_native_ids(batch, rng=np.random.default_rng(3))
+    assert raw(loss) == raw(dense_loss) and diagnostics == dense_diagnostics
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+@pytest.mark.parametrize("dtype", [">i4", ">i8", ">u2", ">u8", "<i8"])
+def test_an_integer_memoryview_with_an_explicit_byte_order_trains_exactly_like_the_same_dense_batch(layout, dtype):
+    """NumPy exports a big-endian array as ``>i``/``>q``/``>H``/``>Q``, which ``memoryview.tolist`` cannot decode. Reading those bytes as the
+    host's own order (the plausible wrong implementation) turns id 5 into 83886080 (``>i4``) and is refused, so equal rows prove the
+    byte order was honoured. ``<i8`` is the host's own order on a little-endian machine (no prefix is exported), kept as the plain control."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    view = memoryview(np.array(want, dtype=dtype))
+    if dtype.startswith(">") and sys.byteorder == "little":
+        assert view.format.startswith(">"), f"precondition: this buffer must carry an explicit byte order, got {view.format!r}"
+    assert_reads_and_trains_like_dense(layout, view, want)
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_a_little_endian_prefixed_integer_memoryview_is_read_and_a_prefixed_float_one_is_refused(layout):
+    """NumPy never exports a ``<`` prefix on a little-endian host but ctypes does (``<i``, ``<d``). Skipped where ctypes exports no such 2-D buffer."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+
+    def view_of(ctype):
+        width = len(want[0])
+        return memoryview((ctype * width * len(want))(*[(ctype * width)(*row) for row in want]))
+
+    integers, floats = view_of(ctypes.c_int32), view_of(ctypes.c_double)
+    if not all(view.ndim == 2 and view.format.startswith("<") for view in (integers, floats)):
+        pytest.skip(f"this ctypes exports no 2-D '<'-prefixed buffer (got {integers.format!r}, {floats.format!r})")
+    assert_reads_and_trains_like_dense(layout, integers, want)
+    with pytest.raises(ValueError, match="integer memoryview"):
+        dplm._require_native_layout_rows(floats, token_layout=layout)
+
+
+def nonzero_entries(rows):
+    """``(row, column, value)`` for every non-zero id (a sparse tensor does not store ``<cls>`` = 0)."""
+    return [(r, c, v) for r, row in enumerate(rows) for c, v in enumerate(row) if v != 0]
+
+
+def coo_of(dtype_name, entries, size, *, coalesced):
+    """A COO tensor of ``dtype_name`` from ``(row, column, value)`` entries, built with NO sparse kernel (``to_sparse``/``coalesce``/``to_dense``
+    have no CPU kernel for uint16/32/64): the values are written as same-width signed bits and ``view``-reinterpreted. ``coalesced`` only sets
+    the flag, so the entries must already be unique and row-major when it is True."""
+    dtype = getattr(torch, dtype_name, None)
+    if dtype is None:
+        pytest.skip(f"this torch has no {dtype_name}")
+    signed = {"int64": torch.int64, "uint16": torch.int16, "uint32": torch.int32, "uint64": torch.int64}[dtype_name]
+    bits = torch.iinfo(signed).bits
+    to_bits = lambda value: value - (1 << bits) if value >= (1 << (bits - 1)) else value
+    try:
+        values = torch.tensor([to_bits(value) for _, _, value in entries], dtype=signed).view(dtype)
+        indices = torch.tensor([[row for row, _, _ in entries], [column for _, column, _ in entries]], dtype=torch.int64)
+        tensor = torch.sparse_coo_tensor(indices, values, size)
+    except (RuntimeError, NotImplementedError, TypeError) as error:                # pragma: no cover - depends on the installed torch
+        pytest.skip(f"this torch cannot build a {dtype_name} COO tensor: {error}")
+    if coalesced:
+        tensor._coalesced_(True)
+    assert tensor.layout == torch.sparse_coo and tensor.sparse_dim() == 2 and tensor.dtype == dtype and tensor.is_coalesced() == coalesced
+    return tensor
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+@pytest.mark.parametrize("dtype_name", ["uint16", "uint32", "uint64"])
+def test_a_coalesced_unsigned_coo_batch_trains_exactly_like_the_same_dense_batch(layout, dtype_name):
+    """``to_dense`` raises ``NotImplementedError`` on a CPU uint16/32/64 sparse tensor, yet the batch is a valid one: ``<cls>`` (0) is stored
+    nowhere, and the reader must still put it back."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    sparse = coo_of(dtype_name, nonzero_entries(want), (len(want), len(want[0])), coalesced=True)
+    assert_reads_and_trains_like_dense(layout, sparse, want)
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+@pytest.mark.parametrize("dtype_name", ["int64", "uint16", "uint32", "uint64"])
+def test_an_uncoalesced_coo_batch_sums_its_duplicate_entries_like_the_dense_batch(layout, dtype_name):
+    """Every non-zero id is stored as TWO entries at one coordinate (``v // 2`` and the rest, the two halves kept apart so the tensor is not
+    coalesced), and the batch is their sum. Last-write-wins would read ``v - v // 2``; ``indices()``/``values()`` refuse an uncoalesced tensor."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    entries = nonzero_entries(want)
+    pieces = [(r, c, v // 2) for r, c, v in entries] + [(r, c, v - v // 2) for r, c, v in entries]
+    assert_reads_and_trains_like_dense(layout, coo_of(dtype_name, pieces, (len(want), len(want[0])), coalesced=False), want)
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+@pytest.mark.parametrize("dtype_name,pieces", [("int64", (2**62, 2**62, 2**62, 2**62 + 5)), ("uint64", (2**63, 2**63, 5))],
+                         ids=["int64", "uint64"])
+def test_duplicate_entries_that_sum_to_an_id_only_modulo_the_dtype_are_refused(layout, dtype_name, pieces, monkeypatch):
+    """Row 0 position 1 holds the residue id 5. Stored as ``pieces`` whose exact sum is 2**64 + 5, a sum in the dtype's own wrapping arithmetic
+    would read 5 and pass for a valid row; summed exactly it is not an id, so the row is refused before the rng or the trunk is touched."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    assert want[0][1] == 5 and sum(pieces) == 2**64 + 5
+    dplm._require_native_layout_rows(want, token_layout=layout)                                 # positive control: the intended batch is valid
+    entries = [entry for entry in nonzero_entries(want) if entry[:2] != (0, 1)] + [(0, 1, piece) for piece in pieces]
+    sparse = coo_of(dtype_name, entries, (len(want), len(want[0])), coalesced=False)
+    model = native_model(layout)
+    forbid_forward(monkeypatch, model)
+    with pytest.raises(ValueError, match="Row 0 is not a complete"):
+        model.diffusion_loss_native_ids(sparse, rng=UntouchedRng())
 
 
 def test_a_nested_tensor_is_refused_as_not_a_materialized_batch(monkeypatch):
@@ -766,6 +873,8 @@ def container_faults(layout):
         "bool_memoryview": (memoryview(np.array(good, dtype=np.bool_)), "integer memoryview"),
         "float64_memoryview": (memoryview(np.array(good, dtype=np.float64)), "integer memoryview"),
         "float32_memoryview": (memoryview(np.array(good, dtype=np.float32)), "integer memoryview"),
+        "big_endian_float32_memoryview": (memoryview(np.array(good, dtype=">f4")), "integer memoryview"),       # format '>f': prefixed, still a float
+        "big_endian_float64_memoryview": (memoryview(np.array(good, dtype=">f8")), "integer memoryview"),
         "rank_1_memoryview": (memoryview(np.array(first, dtype=np.int64)), "2-D"),
         "rank_3_memoryview": (memoryview(np.array(good, dtype=np.int64)[None]), "2-D"),
         "zero_rows_memoryview": (memoryview(np.zeros((0, len(first)), dtype=np.int64)), "B > 0"),

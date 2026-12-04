@@ -1478,15 +1478,58 @@ _NATIVE_ROW_GRAMMARS = {
 #: Integer torch dtypes the native boundary accepts (a name is skipped on a torch that lacks it). Not ``bool``, not a float.
 _NATIVE_INTEGER_DTYPES = tuple(getattr(torch, name) for name in ("uint8", "int8", "int16", "int32", "int64", "uint16", "uint32", "uint64")
                                if hasattr(torch, name))
-#: ``memoryview`` formats that are integers: the native ``struct`` codes ``memoryview.tolist`` decodes. Not ``?`` (bool), ``c`` (a byte
-#: character), a float (``e``, ``f``, ``d``), ``P`` (a pointer) or a byte-order-prefixed code (``tolist`` cannot read those).
-_NATIVE_MEMORYVIEW_INTEGER_FORMATS = ("b", "B", "h", "H", "i", "I", "l", "L", "q", "Q", "n", "N")
+#: ``memoryview`` formats that are ONE integer: a single ``struct`` integer code, optionally led by exactly one byte-order prefix
+#: (``@ = < > !``; NumPy exports ``>i`` for a big-endian array and ctypes exports ``<i``). Not ``?`` (bool), ``c`` (a byte character), a
+#: float (``e``, ``f``, ``d``), ``P`` (a pointer), a multi-field or structured format, or a doubled prefix.
+_NATIVE_MEMORYVIEW_INTEGER_FORMAT = re.compile(r"[@=<>!]?[bBhHiIlLqQnN]")
+#: The prefixes ``memoryview.tolist`` cannot decode (it reads a lone native code, or ``@`` + code, and nothing else).
+_EXPLICIT_BYTE_ORDER_PREFIXES = ("=", "<", ">", "!")
 
 
 def _is_integer_id(value):
     """Whether ``value`` is an integer id: a Python or NumPy integer, and not a bool, ``np.bool_`` or NumPy time delta (which
     NumPy registers as a signed integer). A float is never one, even when it is integral-valued (``0.0``)."""
     return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_, np.timedelta64))
+
+
+def _memoryview_as_int_lists(view):
+    """A 2-D integer ``memoryview`` (format already validated) as nested Python ints. ``memoryview.tolist`` decodes only the native format;
+    an explicit byte order (``> < = !``) is read by NumPy, which understands that format and the view's strides."""
+    if not view.format.startswith(_EXPLICIT_BYTE_ORDER_PREFIXES):
+        return view.tolist()
+    try:
+        decoded = np.asarray(view)
+    except (ValueError, TypeError, RuntimeError, NotImplementedError) as error:
+        raise ValueError(f"Native token ids: this torch/NumPy cannot read an integer memoryview of format {view.format!r}: {error}") from error
+    require(decoded.dtype.kind in "iu", f"Native token ids must be an integer memoryview, but format {view.format!r} decodes as {decoded.dtype}")
+    return decoded.tolist()
+
+
+def _sparse_as_int_lists(tensor, shape):
+    """A sparse integer tensor whose ``shape`` is already a valid ``(B, L)`` as nested Python ints, or a ``ValueError``.
+
+    A two-sparse-dimension COO tensor (coalesced or not) is summed from its raw ``_indices()``/``_values()`` in Python ints: ``to_dense`` and
+    ``coalesce`` have no CPU kernel for ``uint16``/``uint32``/``uint64``, and where they do exist they add duplicate coordinates in the
+    dtype's own modular arithmetic, so entries summing to ``2**64 + 5`` would read as the id ``5``. Here that sum is just not an id. Any
+    other layout is densified (CSR, CSC, ...), after re-expressing it as COO if the dtype has no dense kernel for it."""
+    if tensor.layout == torch.sparse_coo and tensor.sparse_dim() == 2:
+        batch, width = shape
+        rows = [[0] * width for _ in range(batch)]
+        indices, values = tensor._indices().tolist(), tensor._values().tolist()           # raw storage: valid whether or not coalesced
+        for row, column, value in zip(indices[0], indices[1], values):
+            require(0 <= row < batch and 0 <= column < width, f"Native token ids: a sparse entry at ({row}, {column}) is outside shape {shape}")
+            rows[row][column] += value
+        return rows
+    try:
+        return tensor.to_dense().tolist()
+    except (NotImplementedError, RuntimeError) as error:
+        failure = error
+    if tensor.layout != torch.sparse_coo:                                                 # CSR/CSC/BSR/BSC -> COO, then the exact reader
+        try:
+            return _sparse_as_int_lists(tensor.to_sparse_coo(), shape)
+        except (NotImplementedError, RuntimeError, AttributeError) as error:
+            failure = error
+    raise ValueError(f"Native token ids: a {tensor.layout} integer tensor of dtype {tensor.dtype} cannot be read on this torch: {failure}") from failure
 
 
 def _native_rows_as_int_lists(native_tokens, *, layout):
@@ -1496,8 +1539,9 @@ def _native_rows_as_int_lists(native_tokens, *, layout):
     would turn ``True`` into ``1``, ``0.0`` into ``0`` and a time delta into a count, and each of those would then pass for a token id.
     ``layout`` is the model's declared token layout; it only names the batch in the row-specific errors (a ragged or non-integer row).
 
-    Accepted: an integer ``torch.Tensor`` (strided, or sparse, which is densified only after its shape is known to be a valid ``(B, L)``;
-    never nested or meta), an integer numpy array, a 2-D ``memoryview`` of an integer format, or a rectangular sequence of integer ids."""
+    Accepted: an integer ``torch.Tensor`` (strided, or sparse, which is read only after its shape is known to be a valid ``(B, L)``, in
+    exact Python ints; never nested or meta), an integer numpy array, a 2-D ``memoryview`` of a single integer format (native, or with
+    one byte-order prefix such as ``>i``), or a rectangular sequence of integer ids."""
     if isinstance(native_tokens, torch.Tensor):
         require(not native_tokens.is_nested and not native_tokens.is_meta,
                 "Native token ids must be a materialized integer tensor: a nested or meta tensor holds no readable ids")
@@ -1511,7 +1555,7 @@ def _native_rows_as_int_lists(native_tokens, *, layout):
                 "array is refused)")
         shape = tuple(native_tokens.shape)
     elif isinstance(native_tokens, memoryview):                  # BEFORE the Sequence branch: a memoryview is one, but ``list()`` of a 2-D one fails
-        require(native_tokens.format in _NATIVE_MEMORYVIEW_INTEGER_FORMATS,
+        require(_NATIVE_MEMORYVIEW_INTEGER_FORMAT.fullmatch(native_tokens.format) is not None,
                 f"Native token ids must be an integer memoryview, got format {native_tokens.format!r} (a bool, float or character "
                 "buffer is refused)")
         shape = tuple(native_tokens.shape)
@@ -1540,7 +1584,9 @@ def _native_rows_as_int_lists(native_tokens, *, layout):
     require(len(shape) == 2, f"Native token ids must be a 2-D (B, L) batch, got shape {shape}")
     require(shape[0] > 0 and shape[1] > 0, f"Native token ids must be a 2-D (B, L) batch with B > 0 and L > 0, got shape {shape}")
     if isinstance(native_tokens, torch.Tensor) and native_tokens.layout != torch.strided:
-        native_tokens = native_tokens.to_dense()                 # a sparse integer tensor: its value is the dense (B, L) it stands for
+        return _sparse_as_int_lists(native_tokens, shape)        # a sparse integer tensor: its value is the dense (B, L) it stands for
+    if isinstance(native_tokens, memoryview):
+        return _memoryview_as_int_lists(native_tokens)
     return native_tokens.tolist()
 
 
