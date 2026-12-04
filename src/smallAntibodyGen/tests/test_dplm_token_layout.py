@@ -1081,42 +1081,97 @@ def test_single_eos_public_guard_directs_callers_to_diffusion_loss_native_ids():
 
 
 def test_checkpointed_cpu_loss_and_random_init_under_ambient_cuda_device():
-    """Verify under ambient torch.device('cuda'): (1) checkpointed CPU loss+backward match ref without initializing CUDA,
-    and (2) direct NativeDPLM.random_init(seed=17) on CUDA is reproducible and restores CUDA RNG state."""
+    """Run in fresh subprocesses so cold-CUDA assertions are order-independent and the caller's CUDA/RNG state is untouched.
+
+    Verifies:
+    1. Under ambient torch.device('cuda') with cold CUDA and queued seed 73917, checkpointed CPU loss+backward match reference
+       loss, diagnostics, and every named gradient on both layouts while leaving CUDA uninitialized and seed 73917 intact.
+    2. Direct NativeDPLM.random_init(seed=17) under both torch.device('cuda') and CUDA default tensor type produces identical
+       CUDA weights across calls, restores the selected GPU's RNG state, and never reseeds another CUDA generator.
+    """
     if not torch.cuda.is_available():
         pytest.skip("CUDA device not available")
-    was_init = torch.cuda.is_initialized()
-    for layout in (SINGLE, LEGACY):
-        want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
-        m_ref = native_model(layout, lora=LORA, conditioned_model=True, checkpointing=True, seed=5)
-        m_amb = native_model(layout, lora=LORA, conditioned_model=True, checkpointing=True, seed=5)
-        perturb_adapters(m_ref, seed=11)
-        perturb_adapters(m_amb, seed=11)
-        ref_loss, ref_diag = m_ref.diffusion_loss_native_ids(want, rng=np.random.default_rng(9), condition_indices=COND)
-        ref_loss.backward()
-        with torch.device("cuda"):
-            amb_loss, amb_diag = m_amb.diffusion_loss_native_ids(want, rng=np.random.default_rng(9), condition_indices=COND)
-            amb_loss.backward()
-        if not was_init:
-            assert not torch.cuda.is_initialized()
-        assert torch.equal(ref_loss, amb_loss) and ref_diag == amb_diag
-        for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_amb.named_parameters()):
-            assert n1 == n2
-            if p1.grad is None:
-                assert p2.grad is None
-            else:
-                assert p2.grad is not None and torch.equal(p1.grad, p2.grad)
-    with torch.device("cuda"):
-        torch.cuda.manual_seed(4242)
-        before_cuda = torch.cuda.get_rng_state()
+    import subprocess
+
+    repo_src = str(Path(__file__).resolve().parents[2])
+    tests_dir = str(Path(__file__).resolve().parent)
+
+    script_cold_loss = f"""
+import sys, numpy as np, torch
+sys.path.insert(0, {repo_src!r})
+sys.path.insert(0, {tests_dir!r})
+from test_dplm_token_layout import native_model, stacked, ROWS, SINGLE, LEGACY, COND, LORA, perturb_adapters
+assert not torch.cuda.is_initialized()
+torch.cuda.manual_seed_all(73917)
+for layout in (SINGLE, LEGACY):
+    want = stacked(ROWS[layout]['paired'], ROWS[layout]['heavy_only'])
+    m_ref = native_model(layout, lora=LORA, conditioned_model=True, checkpointing=True, seed=5)
+    m_amb = native_model(layout, lora=LORA, conditioned_model=True, checkpointing=True, seed=5)
+    perturb_adapters(m_ref, seed=11)
+    perturb_adapters(m_amb, seed=11)
+    ref_loss, ref_diag = m_ref.diffusion_loss_native_ids(want, rng=np.random.default_rng(9), condition_indices=COND)
+    ref_loss.backward()
+    with torch.device('cuda'):
+        amb_loss, amb_diag = m_amb.diffusion_loss_native_ids(want, rng=np.random.default_rng(9), condition_indices=COND)
+        amb_loss.backward()
+    assert not torch.cuda.is_initialized()
+    assert torch.equal(ref_loss, amb_loss) and ref_diag == amb_diag
+    for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_amb.named_parameters()):
+        assert n1 == n2
+        assert (p1.grad is None and p2.grad is None) or (p2.grad is not None and torch.equal(p1.grad, p2.grad))
+assert not torch.cuda.is_initialized()
+assert torch.cuda.initial_seed() == 73917
+"""
+    proc1 = subprocess.run([sys.executable, "-c", script_cold_loss], capture_output=True, text=True, check=False)
+    assert proc1.returncode == 0, f"cold-CUDA loss check failed:\nSTDOUT:\n{proc1.stdout}\nSTDERR:\n{proc1.stderr}"
+
+    script_cuda_init = f"""
+import sys, warnings, torch
+sys.path.insert(0, {repo_src!r})
+sys.path.insert(0, {tests_dir!r})
+from smallAntibodyGen.models import dplm_policy as dplm
+from test_dplm_policy import tiny_config
+
+torch.cuda.init()
+other_gen = torch.Generator(device='cuda').manual_seed(73917)
+orig_defaults = torch.cuda.default_generators
+torch.cuda.default_generators = (orig_defaults[0], other_gen)
+try:
+    with torch.device('cuda'):
+        orig_defaults[0].manual_seed(4242)
+        before_cuda = orig_defaults[0].get_state()
         first = dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-        after_first = torch.cuda.get_rng_state()
+        after_first = orig_defaults[0].get_state()
         second = dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-        after_second = torch.cuda.get_rng_state()
+        after_second = orig_defaults[0].get_state()
     assert torch.equal(before_cuda, after_first) and torch.equal(before_cuda, after_second)
-    for name, tensor_a in first.model.state_dict().items():
-        tensor_b = second.model.state_dict()[name]
-        assert tensor_a.device.type == "cuda" and torch.equal(tensor_a, tensor_b)
+    assert other_gen.initial_seed() == 73917
+    for k, va in first.model.state_dict().items():
+        vb = second.model.state_dict()[k]
+        assert va.device.type == 'cuda' and torch.equal(va, vb)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        torch.set_default_tensor_type(torch.cuda.FloatTensor)
+    try:
+        before_cuda2 = orig_defaults[0].get_state()
+        third = dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+        fourth = dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+        after_cuda2 = orig_defaults[0].get_state()
+    finally:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            torch.set_default_tensor_type(torch.FloatTensor)
+    assert torch.equal(before_cuda2, after_cuda2)
+    assert other_gen.initial_seed() == 73917
+    for k, va in third.model.state_dict().items():
+        vb = fourth.model.state_dict()[k]
+        assert va.device.type == 'cuda' and torch.equal(va, vb)
+finally:
+    torch.cuda.default_generators = orig_defaults
+"""
+    proc2 = subprocess.run([sys.executable, "-c", script_cuda_init], capture_output=True, text=True, check=False)
+    assert proc2.returncode == 0, f"CUDA random_init check failed:\nSTDOUT:\n{proc2.stdout}\nSTDERR:\n{proc2.stderr}"
 
 
 def test_a_nested_tensor_is_refused_as_not_a_materialized_batch(monkeypatch):

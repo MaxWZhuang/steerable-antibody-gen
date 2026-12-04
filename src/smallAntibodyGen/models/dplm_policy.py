@@ -927,10 +927,14 @@ class NativeDPLM:
                 built.tie_weights()
             return built
 
-        ambient = torch.get_default_device()
-        if ambient.type == "cuda":
-            with torch.random.fork_rng(devices=[ambient]):
-                torch.manual_seed(int(seed))
+        # Probe the ACTUAL allocation device (works under PyTorch 2.4+ ``with torch.device(...)``,
+        # ``torch.set_default_device(...)``, and legacy ``torch.set_default_tensor_type(...)``) without
+        # touching CUDA when allocating on CPU or meta. Seed and restore ONLY the generator(s) used.
+        target_device = torch.empty(0).device
+        if target_device.type == "cuda":
+            with torch.random.fork_rng(devices=[target_device]):
+                torch.default_generator.manual_seed(int(seed))
+                torch.cuda.default_generators[target_device.index].manual_seed(int(seed))
                 model = _build()
         else:
             generator_state = torch.random.get_rng_state()
