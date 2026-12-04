@@ -1748,25 +1748,79 @@ def _memoryview_as_int_lists(view, *, row_index=None, layout=None):
     ``memoryview.tolist`` decodes only the native format, and ``np.asarray`` raises ``BufferError`` on valid indirect buffers
     (non-negative ``suboffsets``). ``view.tobytes()`` copies every element in logical C order across arbitrary strides and suboffsets,
     and ``struct.iter_unpack`` decodes every single-integer struct format (``>i``, ``<q``, ``=l``, ``!H``, ...) into exact Python ints."""
-    prefix = f"Row {row_index} (declared layout {layout!r}) " if row_index is not None else ""
-    if not view.format.startswith(_EXPLICIT_BYTE_ORDER_PREFIXES):
-        return view.tolist()
+    prefix = (
+        f"Row {row_index} (declared layout {layout!r}) "
+        if row_index is not None
+        else (f"(declared layout {layout!r}) " if layout is not None else "")
+    )
     try:
+        mv_format = view.format
+        mv_ndim = view.ndim
+        mv_shape = tuple(view.shape)
+        if not mv_format.startswith(_EXPLICIT_BYTE_ORDER_PREFIXES):
+            return view.tolist()
         raw = view.tobytes()
-        flat = [item[0] for item in struct.iter_unpack(view.format, raw)]
+        flat = [item[0] for item in struct.iter_unpack(mv_format, raw)]
     except (ValueError, TypeError, BufferError, struct.error) as error:
         raise ValueError(
-            f"Native token ids: {prefix}cannot decode integer memoryview of format {view.format!r}: {error}"
+            f"Native token ids: {prefix}cannot decode integer memoryview: {error}"
         ) from error
-    if view.ndim == 1:
-        width = view.shape[0]
+    if mv_ndim == 1:
+        width = mv_shape[0]
         require(len(flat) == width,
-                f"Native token ids: {prefix}integer memoryview of shape {view.shape} decoded {len(flat)} entries, expected {width}")
+                f"Native token ids: {prefix}integer memoryview of shape {mv_shape} decoded {len(flat)} entries, expected {width}")
         return flat
-    batch, width = view.shape
+    batch, width = mv_shape
     require(len(flat) == batch * width,
-            f"Native token ids: {prefix}integer memoryview of shape {view.shape} decoded {len(flat)} entries, expected {batch * width}")
+            f"Native token ids: {prefix}integer memoryview of shape {mv_shape} decoded {len(flat)} entries, expected {batch * width}")
     return [flat[i * width:(i + 1) * width] for i in range(batch)]
+
+
+def _snapshot_numpy_array(arr, *, expected_ndim, layout, row_index=None, expected_width=None, max_positions=None):
+    """Atomically snapshot a mutable ``np.ndarray`` into an unshared private copy and validate THAT copy before ``tolist()``.
+
+    Checking ``arr`` before copying avoids allocating on an already-invalid or oversized array; re-checking ``snap.ndim``,
+    ``snap.dtype`` and ``snap.shape`` on the private unshared copy closes TOCTOU mutations (such as changing ``arr.dtype``
+    to ``timedelta64[ns]`` or resizing ``arr``) between validation and ``tolist()``."""
+    prefix = f"Row {row_index} (declared layout {layout!r})" if row_index is not None else f"(declared layout {layout!r})"
+    try:
+        if np.ma.isMaskedArray(arr) and np.ma.is_masked(arr):
+            raise ValueError(f"Native token ids must be integers; {prefix} is a masked numpy array with missing entries")
+        arr_ndim = arr.ndim
+        arr_dtype = arr.dtype
+        arr_shape = tuple(arr.shape)
+    except ReferenceError as error:
+        raise ValueError(f"Native token ids: {prefix} is a dead weakref proxy: {error}") from error
+    require(arr_dtype.kind in "iu",
+            f"Native token ids must be an integer array; {prefix} got non-integer dtype {arr_dtype} "
+            "(a bool, float, time-delta or object array is refused)")
+    require(arr_ndim == expected_ndim,
+            f"Native token ids must be a 2-D (B, L) batch: {prefix} is a {arr_ndim}-D numpy array, expected {expected_ndim}-D")
+    if expected_ndim == 2:
+        require(arr_shape[0] > 0 and arr_shape[1] > 0,
+                f"Native token ids must be a 2-D (B, L) batch with B > 0 and L > 0, got shape {arr_shape}")
+        _require_width_within_limit(arr_shape[1], max_positions=max_positions, layout=layout)
+    elif expected_width is not None:
+        require(arr_shape == (expected_width,),
+                f"Native token rows changed length while reading (declared layout {layout!r}): "
+                f"Row {row_index} now has shape {arr_shape}, expected ({expected_width},)")
+    try:
+        snap = np.array(arr, copy=True, subok=False)
+    except ReferenceError as error:
+        raise ValueError(f"Native token ids: {prefix} became a dead weakref proxy while reading: {error}") from error
+    require(snap.dtype.kind in "iu",
+            f"Native token ids must be an integer array; {prefix} changed to non-integer numpy dtype {snap.dtype} while reading")
+    require(snap.ndim == expected_ndim,
+            f"Native token ids must be a 2-D (B, L) batch: {prefix} changed to a {snap.ndim}-D numpy array while reading")
+    if expected_ndim == 2:
+        require(snap.shape[0] > 0 and snap.shape[1] > 0,
+                f"Native token ids must be a 2-D (B, L) batch with B > 0 and L > 0, got shape {snap.shape}")
+        _require_width_within_limit(snap.shape[1], max_positions=max_positions, layout=layout)
+    elif expected_width is not None:
+        require(snap.shape == (expected_width,),
+                f"Native token rows changed length while reading (declared layout {layout!r}): "
+                f"Row {row_index} now has shape {snap.shape}, expected ({expected_width},)")
+    return snap.tolist()
 
 
 def _sparse_as_int_lists(tensor, shape, *, layout):
@@ -1981,7 +2035,7 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
     exact Python ints; never nested or meta), an integer numpy array, a 2-D ``memoryview`` of a single integer format (native, or with
     one byte-order prefix such as ``>i``), or a rectangular sequence of integer ids (including 1-D integer ``numpy.ndarray``,
     1-D integer ``memoryview``, ``bytes``, and ``bytearray`` rows)."""
-    if isinstance(native_tokens, weakref.ProxyTypes):
+    if type(native_tokens) in weakref.ProxyTypes:
         try:
             _ = native_tokens.__class__
         except ReferenceError as error:
@@ -1996,10 +2050,9 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
                 "including integral-valued floats)")
         shape = tuple(native_tokens.shape)
     elif isinstance(native_tokens, np.ndarray):
-        require(native_tokens.dtype.kind in "iu",
-                f"Native token ids must be an integer array, got dtype {native_tokens.dtype} (a bool, float, time-delta or object "
-                "array is refused)")
-        shape = tuple(native_tokens.shape)
+        return _snapshot_numpy_array(
+            native_tokens, expected_ndim=2, layout=layout, max_positions=max_positions
+        )
     elif isinstance(native_tokens, memoryview):                  # BEFORE the Sequence branch: a memoryview is one, but ``list()`` of a 2-D one fails
         try:
             mv_format = native_tokens.format
@@ -2012,31 +2065,39 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
                 f"Native token ids must be an integer memoryview, got format {mv_format!r} (a bool, float or character "
                 "buffer is refused)")
     else:
-        def _effective_class(obj):
-            if isinstance(obj, weakref.ProxyTypes):
+        def _effective_class(obj, *, row_index=None):
+            if type(obj) in weakref.ProxyTypes:
                 try:
                     return obj.__class__
                 except ReferenceError as error:
+                    if row_index is not None:
+                        raise ValueError(
+                            f"Native token ids: Row {row_index} (declared layout {layout!r}) is a dead weakref proxy: {error}"
+                        ) from error
                     raise ValueError(
                         f"Native token ids (declared layout {layout!r}) contain a dead weakref proxy: {error}"
                     ) from error
             return type(obj)
 
-        def _is_labeled_table(obj):
-            obj_type = _effective_class(obj)
+        def _is_labeled_table(obj, *, row_index=None):
+            obj_type = _effective_class(obj, row_index=row_index)
             return hasattr(obj_type, "columns") and hasattr(obj_type, "iloc")
 
-        def _is_iterator(obj):
-            return issubclass(_effective_class(obj), Iterator)
+        def _is_iterator(obj, *, row_index=None):
+            return issubclass(_effective_class(obj, row_index=row_index), Iterator)
 
-        def _is_duck_sequence(obj, *, allow_bytes):
-            if isinstance(obj, (str, torch.Tensor, np.ndarray, np.generic, Mapping, Set)) or _is_iterator(obj) or _is_labeled_table(obj):
+        def _is_duck_sequence(obj, *, allow_bytes, row_index=None):
+            if (
+                isinstance(obj, (str, torch.Tensor, np.ndarray, np.generic, Mapping, Set, ctypes.Array))
+                or _is_iterator(obj, row_index=row_index)
+                or _is_labeled_table(obj, row_index=row_index)
+            ):
                 return False
             if not allow_bytes and isinstance(obj, (bytes, bytearray)):
                 return False
             if isinstance(obj, Sequence):
                 return True
-            obj_type = _effective_class(obj)
+            obj_type = _effective_class(obj, row_index=row_index)
             return callable(getattr(obj_type, "__len__", None)) and callable(getattr(obj_type, "__getitem__", None))
 
         def _synchronized_ctypes_array(obj):
@@ -2070,7 +2131,7 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
             with native_tokens.get_lock():
                 locked_view = memoryview(top_sync_arr)
                 try:
-                    return _memoryview_as_int_lists(locked_view)
+                    return _memoryview_as_int_lists(locked_view, layout=layout)
                 finally:
                     locked_view.release()
 
@@ -2099,76 +2160,110 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
         sync_rows = {}
         try:
             for index, row in enumerate(raw_rows):
-                if isinstance(row, weakref.ProxyTypes):
-                    _ = _effective_class(row)
+                try:
+                    if type(row) in weakref.ProxyTypes:
+                        _ = _effective_class(row, row_index=index)
+                    if isinstance(row, np.ndarray):
+                        if np.ma.isMaskedArray(row) and np.ma.is_masked(row):
+                            raise ValueError(
+                                f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a masked numpy array "
+                                "with missing entries"
+                            )
+                        require(row.ndim == 1,
+                                f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
+                                f"{row.ndim}-D numpy array, expected 1-D")
+                        require(row.dtype.kind in "iu",
+                                f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a numpy array "
+                                f"with non-integer dtype {row.dtype} (a bool, float, time-delta or object array is refused)")
+                        rows.append(row)
+                        continue
+                    sync_arr = _synchronized_ctypes_array(row)
+                    if sync_arr is not None:
+                        meta_view = memoryview(sync_arr)
+                        try:
+                            row_ndim = meta_view.ndim
+                            row_format = meta_view.format
+                            row_shape = tuple(meta_view.shape)
+                        finally:
+                            meta_view.release()
+                        require(row_ndim == 1,
+                                f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
+                                f"{row_ndim}-D memoryview, expected 1-D")
+                        require(_NATIVE_MEMORYVIEW_INTEGER_FORMAT.fullmatch(row_format) is not None,
+                                f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a memoryview "
+                                f"with non-integer format {row_format!r} (a bool, float, character or pointer buffer is refused)")
+                        sync_rows[index] = (row, sync_arr, row_shape[0])
+                        rows.append(row)
+                        continue
+                    if not isinstance(row, (Sequence, torch.Tensor, np.generic)) and not _is_labeled_table(row, row_index=index):
+                        try:
+                            row_view = memoryview(row)
+                        except TypeError:
+                            row_view = None
+                        if row_view is not None:
+                            owned_views.append(row_view)
+                            row = row_view
+                    require(_is_duck_sequence(row, allow_bytes=True, row_index=index),
+                            "Native token ids must be a 2-D (B, L) batch: every row must itself be a sequence of ids, "
+                            f"but Row {index} of the {layout!r} batch is a {type(row).__name__}")
+                    if isinstance(row, memoryview):
+                        try:
+                            row_ndim = row.ndim
+                            row_format = row.format
+                            _ = row.shape
+                        except ValueError as error:
+                            raise ValueError(
+                                f"Native token ids: Row {index} (declared layout {layout!r}) is a released or unreadable memoryview: {error}"
+                            ) from error
+                        require(row_ndim == 1,
+                                f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
+                                f"{row_ndim}-D memoryview, expected 1-D")
+                        require(_NATIVE_MEMORYVIEW_INTEGER_FORMAT.fullmatch(row_format) is not None,
+                                f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a memoryview "
+                                f"with non-integer format {row_format!r} (a bool, float, character or pointer buffer is refused)")
+                    rows.append(row)
+                except ReferenceError as error:
+                    raise ValueError(
+                        f"Native token ids: Row {index} (declared layout {layout!r}) is a dead weakref proxy: {error}"
+                    ) from error
+
+            def _row_length(row, index):
+                if index in sync_rows:
+                    return sync_rows[index][2]
                 if isinstance(row, np.ndarray):
-                    require(row.ndim == 1,
-                            f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
-                            f"{row.ndim}-D numpy array, expected 1-D")
-                    require(row.dtype.kind in "iu",
-                            f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a numpy array "
-                            f"with non-integer dtype {row.dtype} (a bool, float, time-delta or object array is refused)")
-                    rows.append(row)
-                    continue
-                sync_arr = _synchronized_ctypes_array(row)
-                if sync_arr is not None:
-                    meta_view = memoryview(sync_arr)
                     try:
-                        row_ndim = meta_view.ndim
-                        row_format = meta_view.format
-                        row_shape = tuple(meta_view.shape)
-                    finally:
-                        meta_view.release()
-                    require(row_ndim == 1,
-                            f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
-                            f"{row_ndim}-D memoryview, expected 1-D")
-                    require(_NATIVE_MEMORYVIEW_INTEGER_FORMAT.fullmatch(row_format) is not None,
-                            f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a memoryview "
-                            f"with non-integer format {row_format!r} (a bool, float, character or pointer buffer is refused)")
-                    sync_rows[index] = (row, sync_arr, row_shape[0])
-                    rows.append(row)
-                    continue
-                if not isinstance(row, (Sequence, torch.Tensor, np.generic)) and not _is_labeled_table(row):
-                    try:
-                        row_view = memoryview(row)
-                    except TypeError:
-                        row_view = None
-                    if row_view is not None:
-                        owned_views.append(row_view)
-                        row = row_view
-                require(_is_duck_sequence(row, allow_bytes=True),
-                        "Native token ids must be a 2-D (B, L) batch: every row must itself be a sequence of ids, "
-                        f"but Row {index} of the {layout!r} batch is a {type(row).__name__}")
+                        r_ndim = row.ndim
+                        r_dtype = row.dtype
+                        r_shape = tuple(row.shape)
+                    except ReferenceError as error:
+                        raise ValueError(
+                            f"Native token ids: Row {index} (declared layout {layout!r}) is a dead weakref proxy: {error}"
+                        ) from error
+                    require(r_ndim == 1,
+                            f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch changed to a "
+                            f"{r_ndim}-D numpy array while reading")
+                    require(r_dtype.kind in "iu",
+                            f"Native token ids must be integers; Row {index} (declared layout {layout!r}) changed to non-integer "
+                            f"numpy dtype {r_dtype} while reading")
+                    return r_shape[0]
                 if isinstance(row, memoryview):
                     try:
-                        row_ndim = row.ndim
-                        row_format = row.format
-                        _ = row.shape
+                        return len(row)
                     except ValueError as error:
                         raise ValueError(
                             f"Native token ids: Row {index} (declared layout {layout!r}) is a released or unreadable memoryview: {error}"
                         ) from error
-                    require(row_ndim == 1,
-                            f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
-                            f"{row_ndim}-D memoryview, expected 1-D")
-                    require(_NATIVE_MEMORYVIEW_INTEGER_FORMAT.fullmatch(row_format) is not None,
-                            f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a memoryview "
-                            f"with non-integer format {row_format!r} (a bool, float, character or pointer buffer is refused)")
-                rows.append(row)
-            try:
-                width = sync_rows[0][2] if 0 in sync_rows else len(rows[0])
-            except ReferenceError as error:
-                raise ValueError(
-                    f"Native token rows became invalid while reading (declared layout {layout!r}): Row 0: {error}"
-                ) from error
-            require(width > 0, f"Native token ids must be a 2-D (B, L) batch with L > 0, got an empty Row 0 (declared layout {layout!r})")
-            for index, row in enumerate(rows[1:], start=1):
                 try:
-                    row_len = sync_rows[index][2] if index in sync_rows else len(row)
-                except ReferenceError as error:
+                    return len(row)
+                except (RuntimeError, ReferenceError) as error:
                     raise ValueError(
                         f"Native token rows became invalid while reading (declared layout {layout!r}): Row {index}: {error}"
                     ) from error
+
+            width = _row_length(rows[0], 0)
+            require(width > 0, f"Native token ids must be a 2-D (B, L) batch with L > 0, got an empty Row 0 (declared layout {layout!r})")
+            for index, row in enumerate(rows[1:], start=1):
+                row_len = _row_length(row, index)
                 require(row_len == width,
                         f"Native token rows are ragged for the declared layout {layout!r}: Row {index} has {row_len} ids but the first "
                         f"row has {width}; pad the batch explicitly")
@@ -2177,28 +2272,9 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
             for index, row in enumerate(rows):
                 try:
                     if isinstance(row, np.ndarray):
-                        require(row.ndim == 1,
-                                f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch changed to a "
-                                f"{row.ndim}-D numpy array while reading")
-                        require(row.dtype.kind in "iu",
-                                f"Native token ids must be integers; Row {index} (declared layout {layout!r}) changed to non-integer "
-                                f"numpy dtype {row.dtype} while reading")
-                        require(row.shape == (width,),
-                                f"Native token rows changed length while reading (declared layout {layout!r}): "
-                                f"Row {index} now has shape {row.shape}, expected ({width},)")
-                        raw_values = row.tolist()
-                        require(len(raw_values) == width,
-                                f"Native token rows changed length while reading (declared layout {layout!r}): "
-                                f"Row {index} yielded {len(raw_values)} ids, expected {width}")
-                        values = []
-                        for position, value in enumerate(raw_values):
-                            if not _is_integer_id(value):
-                                raise ValueError(
-                                    f"Native token ids must be integers; Row {index} position {position} (declared layout {layout!r}) "
-                                    f"has non-integer type {type(value).__name__}"
-                                )
-                            values.append(int(value))
-                        decoded.append(values)
+                        decoded.append(_snapshot_numpy_array(
+                            row, expected_ndim=1, layout=layout, row_index=index, expected_width=width
+                        ))
                     elif index in sync_rows:
                         sync_owner, sync_arr, _ = sync_rows[index]
                         with sync_owner.get_lock():
@@ -2244,7 +2320,7 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
     if isinstance(native_tokens, torch.Tensor) and native_tokens.layout != torch.strided:
         return _sparse_as_int_lists(native_tokens, shape, layout=layout)  # a sparse integer tensor: its value is the dense (B, L) it stands for
     if isinstance(native_tokens, memoryview):
-        return _memoryview_as_int_lists(native_tokens)
+        return _memoryview_as_int_lists(native_tokens, layout=layout)
     return native_tokens.tolist()
 
 

@@ -1412,6 +1412,86 @@ def test_numpy_datetime_timedelta_scalars_refused_and_pandas_index_and_sync_arra
     with pytest.raises(ValueError, match=f"{layout}.*Row 0"):
         model.diffusion_loss_native_ids([mut_deque], rng=UntouchedRng())
 
+    # 4c. Atomic NumPy snapshot defeats dtype mutation to timedelta64[ns] right before copy or tolist (1-D row & 2-D batch).
+    import sys
+    for is_2d in (False, True):
+        for target_marker in ("np.array(arr", "snap.tolist()"):
+            raw_le = np.array(want[0] if not is_2d else want, dtype="<i8")
+            be_view = raw_le.view(">i8")
+            fired = [False]
+
+            def _trace(frame, event, arg):
+                if event == "line" and frame.f_code.co_name == "_snapshot_numpy_array" and not fired[0]:
+                    import linecache
+                    src = linecache.getline(frame.f_code.co_filename, frame.f_lineno)
+                    if target_marker in src:
+                        fired[0] = True
+                        be_view.dtype = "timedelta64[ns]"
+                return _trace
+
+            payload = be_view if is_2d else [be_view]
+            sys.settrace(_trace)
+            try:
+                with pytest.raises(ValueError):
+                    model.diffusion_loss_native_ids(payload, rng=UntouchedRng())
+            finally:
+                sys.settrace(None)
+            assert fired[0], f"trace hook did not fire for {target_marker}"
+
+    # 4d. weakref.proxy to ctypes.py_object array must NOT bypass buffer-format rejection.
+    py_obj_row = (ctypes.py_object * width)(*want[1])
+    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
+        model.diffusion_loss_native_ids([want[0], weakref.proxy(py_obj_row)], rng=UntouchedRng())
+
+    # 4e. Dead callable and non-callable weakref proxies must raise ValueError (not ReferenceError) naming layout and Row 1.
+    class _CallableList(list):
+        def __call__(self):
+            return None
+
+    class _PlainList(list):
+        pass
+
+    for cls in (_CallableList, _PlainList):
+        dead_target = cls(want[1])
+        dead_proxy = weakref.proxy(dead_target)
+        del dead_target
+        with pytest.raises(ValueError, match=layout):
+            model.diffusion_loss_native_ids(dead_proxy, rng=UntouchedRng())
+        with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
+            model.diffusion_loss_native_ids([want[0], dead_proxy], rng=UntouchedRng())
+
+    # 4f. Owning NumPy row resized to 0-D scalar by Row 0's __len__ must raise ValueError (not TypeError) with Row 1 and layout.
+    resized_arr = np.array(want[1], dtype=np.int64)
+
+    class _ResizeInLen(list):
+        def __len__(self):
+            resized_arr.resize((), refcheck=False)
+            return super().__len__()
+
+    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
+        model.diffusion_loss_native_ids([_ResizeInLen(want[0]), resized_arr], rng=UntouchedRng())
+
+    # 4g. Memoryview row released during width check (__len__) or row copying (__iter__) must preserve Row 1 and layout.
+    mv_row_iter = memoryview(bytes(want[1]))
+
+    class _ReleaseInIter(list):
+        def __iter__(self):
+            mv_row_iter.release()
+            return super().__iter__()
+
+    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
+        model.diffusion_loss_native_ids([_ReleaseInIter(want[0]), mv_row_iter], rng=UntouchedRng())
+
+    mv_row_len = memoryview(bytes(want[1]))
+
+    class _ReleaseInLen(list):
+        def __len__(self):
+            mv_row_len.release()
+            return super().__len__()
+
+    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
+        model.diffusion_loss_native_ids([_ReleaseInLen(want[0]), mv_row_len], rng=UntouchedRng())
+
     # 5. Top-level 2-D SynchronizedArray is read atomically under ONE lock acquisition, and oversized 1-D SynchronizedArray
     # is rejected by max_positions BEFORE acquiring its lock or decoding bytes.
     RowType = ctypes.c_int32 * width
