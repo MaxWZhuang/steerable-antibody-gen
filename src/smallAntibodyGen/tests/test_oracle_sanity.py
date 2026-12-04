@@ -122,10 +122,13 @@ def test_the_default_battery_reaches_every_analytical_bound_and_every_interior_m
     for key, wanted in (("requested_hits", 4), ("joint_hits", 2), ("distinct_joint_hits", 1)):
         assert report.check("denominators_single_request", f"{key}.matrix").observed == {"edge_target": {"edge_column": wanted}}
     assert report.check("denominators_single_request", "diagonal_minus_off_diagonal").observed is None
-    #    [first, first, None] per request at floor 2: slot hits are 2I, distinct hits are I
+    #    [first, first, None] per request at floor 2: slot hits are 2I, distinct hits are I (both in cell reports AND saved audit.json)
     assert report.check("conditioned_distinct_vs_slot", "requested_hits.matrix", floor=2).observed == [[2, 0], [0, 2]]
     assert report.check("conditioned_distinct_vs_slot", "joint_hits.matrix", floor=2).observed == [[2, 0], [0, 2]]
     assert report.check("conditioned_distinct_vs_slot", "distinct_joint_hits.matrix", floor=2).observed == [[1, 0], [0, 1]]
+    assert report.check("conditioned_distinct_vs_slot", "requested_hits.published_matrix", floor=2).observed == [[2, 0], [0, 2]]
+    assert report.check("conditioned_distinct_vs_slot", "joint_hits.published_matrix", floor=2).observed == [[2, 0], [0, 2]]
+    assert report.check("conditioned_distinct_vs_slot", "distinct_joint_hits.published_matrix", floor=2).observed == [[1, 0], [0, 1]]
 
     # -- calibration, on probability vectors declared here and a report built here (three positives J, R, P and one negative F)
     edge = portfolio.portfolio_report("edge", EDGE_BOOKINGS, EDGE_TABLE, evaluation_column="edge")
@@ -180,11 +183,26 @@ def _invert_the_conditioned_joint_contrast(monkeypatch):
                         lambda metric, matrix: -real(metric, matrix) if metric == "joint_hits" else real(metric, matrix))
 
 
+def _substitute_published_distinct_with_slot_hits(monkeypatch):
+    """The published audit summary copies joint_hits into distinct_joint_hits while cell reports remain accurate."""
+    from smallAntibodyGen.eval_harness import base_audit
+    real_summary = base_audit._summary_body
+
+    def mutated(*args, **kwargs):
+        doc = dict(real_summary(*args, **kwargs))
+        doc["distinct_joint_hits"] = doc["joint_hits"]
+        return doc
+
+    monkeypatch.setattr(base_audit, "_summary_body", mutated)
+
+
 @pytest.mark.parametrize("inject, case, metric, expected, observed, where", [
     pytest.param(_break_the_selector_at_half, "single_request", "requested_hits", 10, 20, {"budget": 20, "floor": 1, "level": 2},
                  id="selector-stops-corrupting-at-p-half"),
     pytest.param(_invert_the_conditioned_joint_contrast, "conditioned", "joint_hits.contrast", 32, -32,
                  {"budget": 20, "floor": 1, "level": 0}, id="inverted-conditioned-joint-contrast"),
+    pytest.param(_substitute_published_distinct_with_slot_hits, "conditioned_distinct_vs_slot", "distinct_joint_hits.published_matrix",
+                 [[1, 0], [0, 1]], [[2, 0], [0, 2]], {"floor": 2}, id="published-distinct-substituted-with-slot-hits"),
 ])
 def test_the_battery_refuses_each_isolated_fault_with_structured_evidence(inject, case, metric, expected, observed, where, tmp_path,
                                                                            monkeypatch):

@@ -42,6 +42,7 @@ pass; the mutation tests pin two realistic faults, not a coverage percentage. Th
 """
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
 from fractions import Fraction
@@ -723,9 +724,15 @@ class _Lab:
         matrices = self.run_conditioned(case=case, name="edge-cond", policy=self.policies["conditioned"], selector=_first_rank_selector,
                                         spec=_FIRST_RANK_SPEC, slots=3, draws=(_draw_value(0, 0), _draw_value(0, 0), None), floor=floor,
                                         where=where)
+        published = _produce(case, where, lambda: json.loads((self.root / "edge-cond" / AUDIT_FILE).read_text(encoding="utf-8")))
         for key, wanted in (("requested_hits", [[2, 0], [0, 2]]), ("joint_hits", [[2, 0], [0, 2]]),
                             ("distinct_joint_hits", [[1, 0], [0, 1]])):
             self.require(case, f"{key}.matrix", wanted, matrices[key], floor=floor)
+            published_matrix = _produce(
+                case, where,
+                lambda k=key: [[_count(published[k][request][column]) for column in COLUMNS] for request in REQUESTS],
+            )
+            self.require(case, f"{key}.published_matrix", wanted, published_matrix, floor=floor)
 
     # -- calibration and spread
 
