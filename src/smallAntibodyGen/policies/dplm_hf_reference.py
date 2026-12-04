@@ -8,6 +8,7 @@ network) into ``transformers.EsmForMaskedLM`` and exposes the ``parity.Forward``
 """
 from __future__ import annotations
 
+import fnmatch
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -16,6 +17,18 @@ import torch
 from ..experiments import her2_routes_dplm_pins as pins_lib
 from ..models import dplm_policy as dplm
 from . import parity
+
+# Weight or adapter files that Transformers may prefer over (or merge with) the verified ``pytorch_model.bin``. The pins verify only
+# config.json / vocab.txt / pytorch_model.bin, so any of these beside them is unpinned bytes that could silently become the reference.
+_COMPETING_WEIGHT_PATTERNS = (
+    "*.safetensors",
+    "*.safetensors.index.json",
+    "pytorch_model.bin.index.json",
+    "tf_model.h5",
+    "flax_model.msgpack",
+    "adapter_config.json",
+    "adapter_model.*",
+)
 
 _STORAGE_AND_AUTOCAST: dict[str, tuple[torch.dtype, torch.dtype | None]] = {
     "fp32": (torch.float32, None),
@@ -42,6 +55,22 @@ def _import_transformers():
             f"transformers.EsmForMaskedLM is unavailable: {error}"
         ) from None
     return transformers, EsmForMaskedLM
+
+
+def _refuse_competing_weights(directory: Path) -> None:
+    """Fail closed when any unpinned weight or adapter file sits beside the pinned ``pytorch_model.bin``.
+
+    Matching is case-insensitive (``fnmatchcase`` on the lowered name) so the answer does not depend on the filesystem's case rules.
+    """
+    competing = sorted(
+        entry.name for entry in directory.iterdir()
+        if any(fnmatch.fnmatchcase(entry.name.lower(), pattern) for pattern in _COMPETING_WEIGHT_PATTERNS)
+    )
+    if competing:
+        raise ValueError(
+            f"{directory} contains unpinned weight or adapter file(s) {competing} beside the pinned pytorch_model.bin; "
+            "refusing to load, because Transformers could select them (or auto-load a PEFT adapter) instead of the verified checkpoint"
+        )
 
 
 def reference_identity() -> dict[str, str]:
@@ -90,16 +119,14 @@ def load_hf_esm_reference(weights_dir: str | Path, *, pins: Mapping[str, Any], v
 
     Uses ``local_files_only=True`` after ``verify_variant_files`` succeeds, so tampered or
     missing files fail closed before ``transformers`` touches disk and no network call occurs.
+    Any competing weight or adapter file beside the pinned ``pytorch_model.bin`` is refused before
+    ``transformers`` is imported, and ``use_safetensors=False`` makes the resolver pick the verified ``.bin``.
     """
     pins_lib.validate_pins(pins, label="the DPLM pins")
     entry = pins_lib.variant_entry(pins, variant)
     directory = Path(weights_dir)
     pins_lib.verify_variant_files(directory, entry)
-    if (directory / "adapter_config.json").exists():
-        raise ValueError(
-            f"{directory} contains an unexpected adapter_config.json; refusing to auto-load "
-            "a PEFT adapter into the base reference model"
-        )
+    _refuse_competing_weights(directory)
     storage_dtype, autocast_dtype = resolve_dtype_mode(dtype)
     target_device = torch.device(device)
     transformers, esm_cls = _import_transformers()
@@ -109,6 +136,7 @@ def load_hf_esm_reference(weights_dir: str | Path, *, pins: Mapping[str, Any], v
     model = esm_cls.from_pretrained(
         str(directory),
         local_files_only=True,
+        use_safetensors=False,
         low_cpu_mem_usage=True,
         **dtype_kwarg,
     )

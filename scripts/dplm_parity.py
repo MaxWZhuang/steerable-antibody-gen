@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import shlex
 import sys
 import tempfile
 from pathlib import Path
@@ -172,52 +173,83 @@ def _verify_native_prespec_identity(spec_native: dict, entry: dict, variant: str
         )
 
 
+def _run_invocation(args) -> str:
+    """The recorded command: the real ``run`` flags, shell-quoted so ``shlex.split(...)[1:]`` round-trips through ``build_parser()``.
+
+    ``--pins`` is always written (its default is an absolute path) so the command does not depend on the working directory;
+    ``--constructs-json`` appears only when one was supplied.
+    """
+    argv = ["dplm_parity.py", "run",
+            "--prespec", str(args.prespec),
+            "--weights-dir", str(args.weights_dir),
+            "--variant", args.variant,
+            "--output", str(args.output),
+            "--pins", str(args.pins)]
+    if args.constructs_json is not None:
+        argv += ["--constructs-json", str(args.constructs_json)]
+    return shlex.join(argv)
+
+
 def run_pinned_parity(args) -> int:
-    spec = parity.load_prespecification(args.prespec)
-    pins_doc = pins_lib.load_pins(args.pins)
-    entry = pins_lib.variant_entry(pins_doc, args.variant)
-    _verify_native_prespec_identity(spec["native"], entry, args.variant)
-    storage_dtype, autocast_dtype = hf_ref.resolve_dtype_mode(spec["dtype"])
-    device = spec["device"]
-    constructs = _load_constructs(args.constructs_json)
-    native = dplm.load_pinned_dplm(
-        args.weights_dir,
-        pins=pins_doc,
-        variant=args.variant,
-        device=device,
-        storage_dtype=storage_dtype,
-    )
-    reference = hf_ref.load_hf_esm_reference(
-        args.weights_dir,
-        pins=pins_doc,
-        variant=args.variant,
-        device=device,
-        dtype=spec["dtype"],
-    )
-    if dict(spec["reference"]) != reference.identity:
-        raise ValueError(
-            f"prespecification reference {spec['reference']!r} does not match "
-            f"loaded reference {reference.identity!r}"
+    # Read the prespecification ONCE. Everything below (identity checks, the harness, the reported digest) is bound to this exact
+    # snapshot, so a file swapped on disk mid-run cannot make the checked prespecification differ from the reported one.
+    spec_bytes = Path(args.prespec).read_bytes()
+    with tempfile.TemporaryDirectory() as private_dir:
+        pinned_spec = Path(private_dir) / "prespecification.json"
+        pinned_spec.write_bytes(spec_bytes)
+        spec = parity.load_prespecification(pinned_spec)
+        pins_doc = pins_lib.load_pins(args.pins)
+        entry = pins_lib.variant_entry(pins_doc, args.variant)
+        _verify_native_prespec_identity(spec["native"], entry, args.variant)
+        storage_dtype, autocast_dtype = hf_ref.resolve_dtype_mode(spec["dtype"])
+        device = spec["device"]
+        constructs = _load_constructs(args.constructs_json)
+        native = dplm.load_pinned_dplm(
+            args.weights_dir,
+            pins=pins_doc,
+            variant=args.variant,
+            device=device,
+            storage_dtype=storage_dtype,
         )
-    invocation = " ".join(["dplm_parity.py", "run", "--variant", args.variant,
-                           "--device", device, "--dtype", spec["dtype"],
-                           "--token-layout", spec["token_layout"]])
-    report = parity.run_parity(
-        args.prespec,
-        parity.native_forward(native.model, autocast_dtype=autocast_dtype),
-        reference,
-        constructs,
-        output=args.output,
-        invocation=invocation,
-    )
-    case_diffs = {
-        c["case"]: {
+        reference = hf_ref.load_hf_esm_reference(
+            args.weights_dir,
+            pins=pins_doc,
+            variant=args.variant,
+            device=device,
+            dtype=spec["dtype"],
+        )
+        if dict(spec["reference"]) != reference.identity:
+            raise ValueError(
+                f"prespecification reference {spec['reference']!r} does not match "
+                f"loaded reference {reference.identity!r}"
+            )
+        invocation = _run_invocation(args)
+        # Model loading is slow; refuse BEFORE the harness can write any report if the operator's file moved underneath us.
+        if Path(args.prespec).read_bytes() != spec_bytes:
+            raise ValueError("prespecification changed on disk during run")
+        report = parity.run_parity(
+            pinned_spec,
+            parity.native_forward(native.model, autocast_dtype=autocast_dtype),
+            reference,
+            constructs,
+            output=args.output,
+            invocation=invocation,
+        )
+    if report["prespecification_sha256"] != spec["sha256"]:
+        raise ValueError(
+            f"the report is bound to prespecification {report['prespecification_sha256']}, "
+            f"but the one validated for this run is {spec['sha256']}"
+        )
+    case_diffs = {}
+    for c in report["cases"]:
+        # A shape-mismatch case is a valid failure that carries no "metrics" (parity._compare_case); its "why" is the evidence.
+        metrics = c.get("metrics") or {}
+        case_diffs[c["case"]] = {
             "status": c["status"],
-            "hidden_max_abs_diff": c["metrics"]["hidden"]["max_abs_difference"],
-            "logits_max_abs_diff": c["metrics"]["logits"]["max_abs_difference"],
+            "hidden_max_abs_diff": (metrics.get("hidden") or {}).get("max_abs_difference"),
+            "logits_max_abs_diff": (metrics.get("logits") or {}).get("max_abs_difference"),
+            "why": c.get("why"),
         }
-        for c in report["cases"]
-    }
     print(json.dumps({
         "status": report["status"],
         "summary": report["summary"],

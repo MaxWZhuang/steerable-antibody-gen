@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import gc
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -47,6 +49,69 @@ def _write_tiny_pinned_checkpoint(tmp_path: Path):
     _model, state, rounded = fp16_layout(cfg)
     directory, pins = write_variant(tmp_path, cfg, state)
     return cfg, directory, pins, rounded
+
+
+def _load_cli():
+    scripts_dir = str(Path(__file__).resolve().parents[3] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import dplm_parity as cli
+
+    return cli
+
+
+def _write_safetensors(path: Path, tensors: dict) -> None:
+    """Minimal valid ``.safetensors`` bytes (8-byte LE header length, JSON header, raw F32 data), with no safetensors dependency."""
+    header, blobs, offset = {}, [], 0
+    for name, tensor in tensors.items():
+        raw = tensor.detach().to(torch.float32).contiguous().numpy().tobytes()
+        header[name] = {"dtype": "F32", "shape": list(tensor.shape), "data_offsets": [offset, offset + len(raw)]}
+        blobs.append(raw)
+        offset += len(raw)
+    encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    encoded += b" " * (-len(encoded) % 8)
+    path.write_bytes(len(encoded).to_bytes(8, "little") + encoded + b"".join(blobs))
+
+
+def _cli_fixture(tmp_path: Path) -> SimpleNamespace:
+    """Tiny pinned checkpoint plus pins/constructs files in a directory whose name contains spaces."""
+    _cfg, directory, pins, _rounded = _write_tiny_pinned_checkpoint(tmp_path)
+    work = tmp_path / "work dir with spaces"
+    work.mkdir()
+    pins_path = work / "pins file.json"
+    pins_path.write_text(json.dumps(pins), encoding="utf-8")
+    constructs_path = work / "constructs file.json"
+    constructs_path.write_text(json.dumps([
+        {"record_id": c.record_id, "heavy": c.heavy, "light": c.light, "sites": [list(s) for s in c.sites]}
+        for c in _tiny_constructs()
+    ]), encoding="utf-8")
+    return SimpleNamespace(directory=directory, entry=pins["variants"]["tiny_dplm"], work=work,
+                           pins_path=pins_path, constructs_path=constructs_path)
+
+
+def _write_cli_spec(path: Path, entry: dict, *, seed: int) -> dict:
+    """A valid prespecification whose declared identities match the tiny pinned variant; ``seed`` makes its digest unique."""
+    return parity.prespecify(
+        path,
+        native={"checkpoint_revision": f"{entry['repo']}@{entry['revision']}",
+                "tokenizer_revision": f"vocab-33@{entry['files']['vocab.txt']['git_blob_sha1']}",
+                "implementation": "DPLMEncoder"},
+        reference=hf_ref.reference_identity(),
+        backend="torch-cpu",
+        dtype="fp32",
+        device="cpu",
+        token_layout="single_eos",
+        tolerance=TOLERANCE,
+        rationale=RATIONALE,
+        seed=seed,
+    )
+
+
+def _parse_run(cli, fx: SimpleNamespace, spec_path: Path, output: Path):
+    return cli.build_parser().parse_args([
+        "run", "--prespec", str(spec_path), "--weights-dir", str(fx.directory), "--variant", "tiny_dplm",
+        "--pins", str(fx.pins_path), "--constructs-json", str(fx.constructs_path), "--output", str(output),
+    ])
 
 
 def test_hf_reference_passes_all_registered_cases_and_documents_adversarial_exception(tmp_path):
@@ -296,3 +361,190 @@ def test_cli_prespecify_and_run_pass_on_tiny_fixture_and_refuse_identity_mismatc
         assert res_bad.returncode == 2
         assert expected_msg in res_bad.stderr
         assert not bad_report.exists()
+
+
+# -- astra round 2 -----------------------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("sibling", [
+    "model.safetensors",
+    "MODEL.SafeTensors",
+    "model.safetensors.index.json",
+    "pytorch_model.bin.index.json",
+    "tf_model.h5",
+    "flax_model.msgpack",
+    "adapter_config.json",
+    "ADAPTER_CONFIG.JSON",
+    "adapter_model.bin",
+    "adapter_model.safetensors",
+])
+def test_hf_reference_refuses_unpinned_sibling_weights_before_importing_transformers(tmp_path, sibling):
+    """A stale conversion beside the pinned ``.bin`` (here with a different output bias) would otherwise be the one Transformers loads."""
+    _cfg, directory, pins, _rounded = _write_tiny_pinned_checkpoint(tmp_path)
+    stale = torch.load(directory / "pytorch_model.bin", map_location="cpu", weights_only=True)
+    stale["lm_head.bias"] = stale["lm_head.bias"] + 0.5
+    # The refusal is by name; the bytes are a valid safetensors file with the perturbed bias whatever the extension.
+    _write_safetensors(directory / sibling, stale)
+    with mock.patch.object(hf_ref, "_import_transformers",
+                           side_effect=AssertionError("transformers must not be imported while a competing weight file exists")):
+        with pytest.raises(ValueError, match="unpinned weight or adapter file") as caught:
+            hf_ref.load_hf_esm_reference(directory, pins=pins, variant="tiny_dplm", device="cpu", dtype="fp32")
+    assert sibling in str(caught.value)
+
+
+def test_hf_reference_forces_the_pinned_bin_and_tolerates_unrelated_files(tmp_path, monkeypatch):
+    transformers = pytest.importorskip("transformers")
+    _cfg, directory, pins, rounded = _write_tiny_pinned_checkpoint(tmp_path)
+    (directory / "README.md").write_text("notes that are not weights\n", encoding="utf-8")   # a too-broad refusal glob would trip here
+    pinned_state = torch.load(directory / "pytorch_model.bin", map_location="cpu", weights_only=True)
+    real_from_pretrained = transformers.EsmForMaskedLM.from_pretrained
+    seen = []
+
+    def spy(*args, **kwargs):
+        seen.append(dict(kwargs))
+        return real_from_pretrained(*args, **kwargs)
+
+    monkeypatch.setattr(transformers.EsmForMaskedLM, "from_pretrained", spy)
+    reference = hf_ref.load_hf_esm_reference(directory, pins=pins, variant="tiny_dplm", device="cpu", dtype="fp32")
+    try:
+        assert len(seen) == 1
+        assert seen[0]["use_safetensors"] is False
+        assert seen[0]["local_files_only"] is True
+        assert torch.equal(reference.model.lm_head.bias, pinned_state["lm_head.bias"])
+        assert torch.equal(reference.model.esm.rotary_embeddings.inv_freq, rounded)
+    finally:
+        del reference
+        gc.collect()
+
+
+def test_cli_run_refuses_a_prespecification_swapped_on_disk_while_models_load(tmp_path, monkeypatch):
+    pytest.importorskip("transformers")
+    cli = _load_cli()
+    fx = _cli_fixture(tmp_path)
+    spec_path, other_path, output = fx.work / "spec.json", fx.work / "other_spec.json", fx.work / "report.json"
+    first = _write_cli_spec(spec_path, fx.entry, seed=7)
+    second = _write_cli_spec(other_path, fx.entry, seed=99)       # also valid and identity-matching, so only the swap distinguishes it
+    assert first["sha256"] != second["sha256"]
+    second_bytes = other_path.read_bytes()
+    args = _parse_run(cli, fx, spec_path, output)
+    real_load = dplm.load_pinned_dplm
+    swapped = []
+
+    def swapping_load(*call_args, **call_kwargs):
+        spec_path.write_bytes(second_bytes)                       # after the CLI validated and snapshotted the first spec
+        swapped.append(True)
+        return real_load(*call_args, **call_kwargs)
+
+    monkeypatch.setattr(dplm, "load_pinned_dplm", swapping_load)
+    with pytest.raises(ValueError, match="prespecification changed on disk during run"):
+        cli.run_pinned_parity(args)
+    assert swapped == [True]
+    assert not output.exists(), "a refused run must not leave a report behind"
+    gc.collect()
+
+
+def test_cli_run_binds_the_harness_to_the_validated_snapshot_not_the_path(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("transformers")
+    cli = _load_cli()
+    fx = _cli_fixture(tmp_path)
+    spec_path, other_path, output = fx.work / "spec.json", fx.work / "other_spec.json", fx.work / "report.json"
+    first = _write_cli_spec(spec_path, fx.entry, seed=7)
+    second = _write_cli_spec(other_path, fx.entry, seed=99)
+    second_bytes = other_path.read_bytes()
+    args = _parse_run(cli, fx, spec_path, output)
+    real_run = parity.run_parity
+
+    def swapping_run(prespec_path, *call_args, **call_kwargs):
+        spec_path.write_bytes(second_bytes)                       # AFTER the CLI's last re-check: only the snapshot can protect the report
+        return real_run(prespec_path, *call_args, **call_kwargs)
+
+    monkeypatch.setattr(parity, "run_parity", swapping_run)
+    assert cli.run_pinned_parity(args) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert spec_path.read_bytes() == second_bytes, "the swap must really have happened"
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["prespecification_sha256"] == first["sha256"] != second["sha256"]
+    assert summary["prespecification_sha256"] == first["sha256"]
+    gc.collect()
+
+
+def test_cli_run_records_an_invocation_that_round_trips_through_the_parser(tmp_path, capsys):
+    pytest.importorskip("transformers")
+    cli = _load_cli()
+    fx = _cli_fixture(tmp_path)
+    spec_path, output = fx.work / "spec file.json", fx.work / "report file.json"
+    spec = _write_cli_spec(spec_path, fx.entry, seed=7)
+    args = _parse_run(cli, fx, spec_path, output)
+    assert cli.run_pinned_parity(args) == 0
+    capsys.readouterr()
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["prespecification_sha256"] == spec["sha256"]
+    tokens = shlex.split(report["invocation"])
+    assert tokens[0] == "dplm_parity.py"
+    for flag in ("--device", "--dtype", "--token-layout"):
+        assert flag not in tokens                                  # `run` does not accept them
+    parsed = cli.build_parser().parse_args(tokens[1:])             # raises SystemExit on any unknown or missing flag
+    assert parsed.command == "run"
+    assert parsed.prespec == str(spec_path)
+    assert parsed.weights_dir == str(fx.directory)
+    assert parsed.variant == "tiny_dplm"
+    assert parsed.output == str(output)
+    assert parsed.pins == str(fx.pins_path)
+    assert parsed.constructs_json == str(fx.constructs_path)       # the path contains spaces
+    assert vars(parsed) == vars(args)
+    gc.collect()
+
+
+def test_cli_invocation_without_constructs_records_the_default_pins_and_no_constructs_flag():
+    cli = _load_cli()
+    args = cli.build_parser().parse_args([
+        "run", "--prespec", "relative spec.json", "--weights-dir", "weights dir", "--variant", "dplm_650m",
+        "--output", "out dir/report.json",
+    ])
+    assert args.constructs_json is None
+    tokens = shlex.split(cli._run_invocation(args))
+    assert "--constructs-json" not in tokens
+    assert "--pins" in tokens                                      # always explicit, so the command does not depend on the cwd
+    parsed = cli.build_parser().parse_args(tokens[1:])
+    assert vars(parsed) == vars(args)
+    assert Path(parsed.pins).is_absolute()
+
+
+class _WideHiddenReference:
+    """Reference stand-in that returns a hidden state one column wider than the native model's (hidden width + 1)."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.identity = inner.identity
+
+    def __call__(self, ids):
+        out = self.inner(ids)
+        hidden = out["hidden"]
+        return {"hidden": torch.cat([hidden, hidden[..., :1]], dim=-1), "logits": out["logits"]}
+
+
+def test_cli_run_summarizes_shape_mismatch_cases_without_metrics_and_exits_2(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("transformers")
+    cli = _load_cli()
+    fx = _cli_fixture(tmp_path)
+    spec_path, output = fx.work / "spec.json", fx.work / "report.json"
+    _write_cli_spec(spec_path, fx.entry, seed=7)
+    args = _parse_run(cli, fx, spec_path, output)
+    real_loader = hf_ref.load_hf_esm_reference
+    monkeypatch.setattr(hf_ref, "load_hf_esm_reference",
+                        lambda *a, **kw: _WideHiddenReference(real_loader(*a, **kw)))
+    assert cli.run_pinned_parity(args) == 2                        # a KeyError on c["metrics"] would escape here instead
+    summary = json.loads(capsys.readouterr().out)
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["status"] == "failed"
+    assert report["cases"] and all("metrics" not in c for c in report["cases"]), "the fixture must exercise the no-metrics path"
+    assert summary["status"] == "failed"
+    assert summary["summary"]["failed"] == len(report["cases"])
+    assert set(summary["cases"]) == {c["case"] for c in report["cases"]}
+    for case in report["cases"]:
+        row = summary["cases"][case["case"]]
+        assert row["status"] == "failed"
+        assert row["why"] == case["why"]
+        assert "different shapes" in row["why"]
+        assert row["hidden_max_abs_diff"] is None
+        assert row["logits_max_abs_diff"] is None
+    gc.collect()
