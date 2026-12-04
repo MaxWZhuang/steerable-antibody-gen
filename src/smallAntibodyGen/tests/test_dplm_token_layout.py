@@ -1287,11 +1287,15 @@ def test_numpy_datetime_timedelta_scalars_refused_and_pandas_index_and_sync_arra
         with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
             model.diffusion_loss_native_ids([want[0], bad_row], rng=UntouchedRng())
 
-    # 4. Labeled pandas Series with permuted index must read positionally (NOT by label); pandas DataFrame must be refused.
+    # 4. Labeled pandas Series (including with index label 'columns'!) must read positionally; pandas DataFrame must be refused.
     perm_index = [0, 2, 1] + list(range(3, width))
     reindexed_series = pd.Series(want[1], index=perm_index)
     assert reindexed_series[1] != want[1][1]                                                   # proves label lookup would swap positions 1 and 2
     assert_reads_and_trains_like_dense(layout, [want[0], reindexed_series], want)
+    cols_label_row = pd.Series(want[1], index=["columns"] + [f"k{i}" for i in range(1, width)])
+    assert_reads_and_trains_like_dense(layout, [want[0], cols_label_row], want)
+    cols_label_batch = pd.Series([want[0], want[1]], index=["columns", "other"])
+    assert_reads_and_trains_like_dense(layout, cols_label_batch, want)
     square_df = pd.DataFrame(
         [[0] * width] + [list(want[0]) for _ in range(width - 1)],                             # row 0 is all zeros, columns look valid!
     )
@@ -1299,6 +1303,25 @@ def test_numpy_datetime_timedelta_scalars_refused_and_pandas_index_and_sync_arra
         model.diffusion_loss_native_ids(square_df, rng=UntouchedRng())
     with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
         model.diffusion_loss_native_ids([want[0], square_df], rng=UntouchedRng())
+
+    # 4b. One-shot iterators such as partially consumed np.flatiter must be refused, and a row growing between width check
+    # and iteration (e.g. concurrent list mutation) must raise before RNG/forward instead of advancing RNG or crashing in the encoder.
+    flat = np.array([32] + list(ROWS[layout]["heavy_only_unpadded"]), dtype=np.int64).flat
+    next(flat)                                                                                 # partially consumed: yields valid suffix!
+    with pytest.raises(ValueError, match=f"Row 0.*{layout}"):
+        model.diffusion_loss_native_ids([flat], rng=UntouchedRng())
+
+    class _GrowingRow(list):
+        def __iter__(self):
+            self.append(1)                                                                     # mutates width after len() check!
+            return super().__iter__()
+
+    limit = tiny_config().max_position_embeddings
+    unpadded = ROWS[layout]["heavy_only_unpadded"]
+    growing = _GrowingRow(unpadded + [1] * (limit - len(unpadded)))
+    assert len(growing) == limit
+    with pytest.raises(ValueError, match=f"{layout}.*Row 0.*grew past width {limit}"):
+        model.diffusion_loss_native_ids([growing], rng=UntouchedRng())
 
     # 5. Top-level 2-D SynchronizedArray is read atomically under ONE lock acquisition, and oversized 1-D SynchronizedArray
     # is rejected by max_positions BEFORE acquiring its lock or decoding bytes.

@@ -68,7 +68,7 @@ import math
 import numbers
 import re
 import struct
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Iterator, Mapping, Sequence, Set
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2005,10 +2005,11 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
                 "buffer is refused)")
     else:
         def _is_labeled_table(obj):
-            return hasattr(obj, "columns") and hasattr(obj, "iloc")
+            obj_type = type(obj)
+            return hasattr(obj_type, "columns") and hasattr(obj_type, "iloc")
 
         def _is_duck_sequence(obj, *, allow_bytes):
-            if isinstance(obj, (str, torch.Tensor, np.ndarray, np.generic, Mapping, Set)) or _is_labeled_table(obj):
+            if isinstance(obj, (str, torch.Tensor, np.ndarray, np.generic, Mapping, Set, Iterator)) or _is_labeled_table(obj):
                 return False
             if not allow_bytes and isinstance(obj, (bytes, bytearray)):
                 return False
@@ -2151,12 +2152,20 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
                 else:
                     values = []
                     for position, value in enumerate(row):
+                        if position >= width:
+                            raise ValueError(
+                                f"Native token rows changed length while reading (declared layout {layout!r}): "
+                                f"Row {index} grew past width {width}"
+                            )
                         if not _is_integer_id(value):
                             raise ValueError(
                                 f"Native token ids must be integers; Row {index} position {position} (declared layout {layout!r}) "
                                 f"has non-integer type {type(value).__name__}"
                             )
                         values.append(int(value))
+                    require(len(values) == width,
+                            f"Native token rows changed length while reading (declared layout {layout!r}): "
+                            f"Row {index} yielded {len(values)} ids, expected {width}")
                     decoded.append(values)
             return decoded
         finally:
@@ -2184,6 +2193,14 @@ def _require_native_layout_rows(native_tokens, *, token_layout, max_positions=No
     ids the loss will corrupt. Everything is validated before the caller draws from an RNG, indexes a lookup table or runs the trunk."""
     layout = require_token_layout(token_layout)
     rows = _native_rows_as_int_lists(native_tokens, layout=layout, max_positions=max_positions)
+    require(len(rows) > 0 and len(rows[0]) > 0,
+            f"Native token ids must be a 2-D (B, L) batch with B > 0 and L > 0 (declared layout {layout!r})")
+    final_width = len(rows[0])
+    for index, row in enumerate(rows[1:], start=1):
+        require(len(row) == final_width,
+                f"Native token rows are ragged for the declared layout {layout!r}: Row {index} has {len(row)} ids but the first "
+                f"row has {final_width}; pad the batch explicitly")
+    _require_width_within_limit(final_width, max_positions=max_positions, layout=layout)
     description, grammar = _NATIVE_ROW_GRAMMARS[layout]
     for index, row in enumerate(rows):
         shape = "".join(_NATIVE_ROW_SYMBOLS.get(token, "x") for token in row)
