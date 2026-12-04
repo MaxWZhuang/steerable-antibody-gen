@@ -1590,7 +1590,8 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
 
     Accepted: an integer ``torch.Tensor`` (strided, or sparse, which is read only after its shape is known to be a valid ``(B, L)``, in
     exact Python ints; never nested or meta), an integer numpy array, a 2-D ``memoryview`` of a single integer format (native, or with
-    one byte-order prefix such as ``>i``), or a rectangular sequence of integer ids (including 1-D integer ``memoryview`` rows)."""
+    one byte-order prefix such as ``>i``), or a rectangular sequence of integer ids (including 1-D integer ``numpy.ndarray`` and
+    1-D integer ``memoryview`` rows)."""
     if isinstance(native_tokens, torch.Tensor):
         require(not native_tokens.is_nested and not native_tokens.is_meta,
                 "Native token ids must be a materialized integer tensor: a nested or meta tensor holds no readable ids")
@@ -1604,10 +1605,16 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
                 "array is refused)")
         shape = tuple(native_tokens.shape)
     elif isinstance(native_tokens, memoryview):                  # BEFORE the Sequence branch: a memoryview is one, but ``list()`` of a 2-D one fails
-        require(_NATIVE_MEMORYVIEW_INTEGER_FORMAT.fullmatch(native_tokens.format) is not None,
-                f"Native token ids must be an integer memoryview, got format {native_tokens.format!r} (a bool, float or character "
+        try:
+            mv_format = native_tokens.format
+            shape = tuple(native_tokens.shape)
+        except ValueError as error:
+            raise ValueError(
+                f"Native token ids: memoryview (declared layout {layout!r}) is released or unreadable: {error}"
+            ) from error
+        require(_NATIVE_MEMORYVIEW_INTEGER_FORMAT.fullmatch(mv_format) is not None,
+                f"Native token ids must be an integer memoryview, got format {mv_format!r} (a bool, float or character "
                 "buffer is refused)")
-        shape = tuple(native_tokens.shape)
     else:
         require(isinstance(native_tokens, Sequence) and not isinstance(native_tokens, (str, bytes, bytearray)),
                 "Native token ids must be an integer torch.Tensor, an integer numpy array, a 2-D integer memoryview, or a rectangular "
@@ -1615,16 +1622,32 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
         rows = list(native_tokens)
         require(len(rows) > 0, "Native token ids must be a 2-D (B, L) batch with B > 0, got no rows")
         for index, row in enumerate(rows):
+            if isinstance(row, np.ndarray):
+                require(row.ndim == 1,
+                        f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
+                        f"{row.ndim}-D numpy array, expected 1-D")
+                require(row.dtype.kind in "iu",
+                        f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a numpy array "
+                        f"with non-integer dtype {row.dtype} (a bool, float, time-delta or object array is refused)")
+                continue
             require(isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray)),
                     "Native token ids must be a 2-D (B, L) batch: every row must itself be a sequence of ids, "
                     f"but Row {index} of the {layout!r} batch is a {type(row).__name__}")
             if isinstance(row, memoryview):
-                require(row.ndim == 1,
+                try:
+                    row_ndim = row.ndim
+                    row_format = row.format
+                    _ = row.shape
+                except ValueError as error:
+                    raise ValueError(
+                        f"Native token ids: Row {index} (declared layout {layout!r}) is a released or unreadable memoryview: {error}"
+                    ) from error
+                require(row_ndim == 1,
                         f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
-                        f"{row.ndim}-D memoryview, expected 1-D")
-                require(_NATIVE_MEMORYVIEW_INTEGER_FORMAT.fullmatch(row.format) is not None,
+                        f"{row_ndim}-D memoryview, expected 1-D")
+                require(_NATIVE_MEMORYVIEW_INTEGER_FORMAT.fullmatch(row_format) is not None,
                         f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a memoryview "
-                        f"with non-integer format {row.format!r} (a bool, float, character or pointer buffer is refused)")
+                        f"with non-integer format {row_format!r} (a bool, float, character or pointer buffer is refused)")
         width = len(rows[0])
         require(width > 0, f"Native token ids must be a 2-D (B, L) batch with L > 0, got an empty Row 0 (declared layout {layout!r})")
         for index, row in enumerate(rows[1:], start=1):
@@ -1634,7 +1657,9 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
         _require_width_within_limit(width, max_positions=max_positions, layout=layout)
         decoded = []
         for index, row in enumerate(rows):
-            if isinstance(row, memoryview):
+            if isinstance(row, np.ndarray):
+                decoded.append(row.tolist())
+            elif isinstance(row, memoryview):
                 decoded.append(_memoryview_as_int_lists(row, row_index=index, layout=layout))
             else:
                 values = []
@@ -1671,7 +1696,7 @@ def _require_native_layout_rows(native_tokens, *, token_layout, max_positions=No
         require(grammar.fullmatch(shape) is not None,
                 f"Row {index} is not a complete {layout!r} native row ({description}, where R is one of the twenty canonical residue ids), "
                 "so training on it would corrupt a row that does not have the layout this model is declared to use")
-    return torch.tensor(rows, dtype=torch.long)
+    return torch.tensor(rows, dtype=torch.long, device="cpu")
 
 
 class ConditionedDPLM(nn.Module):
@@ -1799,8 +1824,8 @@ class ConditionedDPLM(nn.Module):
     def _public(self, tokens):
         require(self.token_layout == LEGACY_TOKEN_LAYOUT,
                 f"The public AbLang-id methods speak the {LEGACY_TOKEN_LAYOUT!r} layout, and this model is declared "
-                f"{self.token_layout!r}: there is no {self.token_layout!r} training or decoding path yet, so feeding it "
-                "public ids would silently run it off its own layout. Use the native-id methods.")
+                f"{self.token_layout!r}: feeding it public ids would silently run it off its own layout. Use the native-id "
+                "methods (for training, use diffusion_loss_native_ids).")
         tokens = torch.as_tensor(tokens, dtype=torch.long, device=self._device())
         require(tokens.dim() == 2, f"Tokens must be (B, T), got {tuple(tokens.shape)}")
         return ablang_to_dplm(tokens, table=self._translation)

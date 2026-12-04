@@ -565,7 +565,7 @@ def native_model(layout, *, lora=None, conditioned_model=False, checkpointing=Fa
 
     The construction is seeded (LoRA's A factors and the condition tables draw from the process-wide Torch CPU generator), and it runs
     inside ``fork_rng`` so that seeding is scoped: the caller's CPU RNG state is byte-identical before and after (``devices=[]``: no CUDA)."""
-    with torch.random.fork_rng(devices=[]):
+    with torch.device("cpu"), torch.random.fork_rng(devices=[]):
         native = dplm.NativeDPLM.random_init(tiny_config(), seed=seed, std=0.3)
         torch.default_generator.manual_seed(seed)
         model = dplm.ConditionedDPLM(native, SPEC if conditioned_model else None, token_layout=layout, lora=lora,
@@ -645,15 +645,15 @@ def test_building_the_fixture_model_leaves_the_process_wide_torch_rng_state_unto
     """The fixture seeds its own construction, so it must not move, or depend on, the ambient CPU generator (one test must not change the
     draws of the next)."""
     with torch.random.fork_rng(devices=[]):                                         # scopes THIS test's own seeding as well
-        torch.manual_seed(1234)
+        torch.default_generator.manual_seed(1234)
         before = torch.random.get_rng_state()
         first = native_model(SINGLE, lora=lora, conditioned_model=conditioned_model)
         assert torch.equal(torch.random.get_rng_state(), before)                    # byte-identical CPU generator state afterwards
-        torch.manual_seed(98765)                                                    # a different ambient state ...
+        torch.default_generator.manual_seed(98765)                                  # a different ambient state ...
         second = native_model(SINGLE, lora=lora, conditioned_model=conditioned_model)
         assert first.state_dict().keys() == second.state_dict().keys()
         assert all(torch.equal(value, second.state_dict()[name]) for name, value in first.state_dict().items())      # ... same model
-        torch.manual_seed(1)                                                        # control: the seeding the fixture performs DOES move the state
+        torch.default_generator.manual_seed(1)                                      # control: the seeding the fixture performs DOES move the state
         assert not torch.equal(torch.random.get_rng_state(), before)
 
 
@@ -980,6 +980,68 @@ def test_native_model_fixture_scopes_seeding_to_cpu_without_touching_cuda_seed(m
     model = native_model(SINGLE, lora=LORA, conditioned_model=True, seed=7)
     assert model._device().type == "cpu"
     assert torch.equal(torch.random.get_rng_state(), before_cpu)
+    with torch.device("meta"):
+        model_under_meta = native_model(SINGLE, lora=LORA, conditioned_model=True, seed=7)
+    assert model_under_meta._device().type == "cpu"
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+@pytest.mark.parametrize("dtype", [np.int32, np.uint64], ids=["int32", "uint64"])
+def test_sequence_of_1d_numpy_array_rows_trains_like_dense(layout, dtype):
+    """list(array_2d) yields 1-D numpy integer rows and must train identically to the dense batch."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    row_arrays = list(np.array(want, dtype=dtype))
+    assert all(isinstance(r, np.ndarray) and r.ndim == 1 and r.dtype == dtype for r in row_arrays)
+    assert_reads_and_trains_like_dense(layout, row_arrays, want)
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_sequence_of_bad_numpy_rows_is_refused_with_row_and_layout(layout, monkeypatch):
+    """A 2-D numpy row or non-integer 1-D numpy row in a sequence batch must fail with ValueError naming Row and layout."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    model = native_model(layout)
+    forbid_forward(monkeypatch, model)
+    with pytest.raises(ValueError, match=f"Row 0.*{layout}"):
+        model.diffusion_loss_native_ids([np.array(want, dtype=np.int32)], rng=UntouchedRng())
+    for bad_dtype in (np.float32, np.bool_, np.dtype("timedelta64[ns]"), object):
+        bad_row = np.array(want[1], dtype=bad_dtype)
+        with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
+            model.diffusion_loss_native_ids([np.array(want[0], dtype=np.int32), bad_row], rng=UntouchedRng())
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_released_memoryview_top_level_and_row_1_name_row_and_layout(layout, monkeypatch):
+    """A released 2-D memoryview or released row-1 memoryview must fail with ValueError naming the row and declared layout."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    model = native_model(layout)
+    forbid_forward(monkeypatch, model)
+    mv_2d = memoryview(np.array(want, dtype=np.int64))
+    mv_2d.release()
+    with pytest.raises(ValueError, match=f"released.*{layout}|{layout}.*released"):
+        model.diffusion_loss_native_ids(mv_2d, rng=UntouchedRng())
+    mv_row1 = memoryview(np.array(want[1], dtype=np.int64))
+    mv_row1.release()
+    with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
+        model.diffusion_loss_native_ids([want[0], mv_row1], rng=UntouchedRng())
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_diffusion_loss_native_ids_allocates_on_cpu_under_ambient_meta_device(layout):
+    """Under an ambient torch.device('meta'), validated rows still allocate on CPU and produce byte-identical loss and diagnostics."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    model = native_model(layout, lora=LORA, conditioned_model=True, seed=3)
+    ref_loss, ref_diag = model.diffusion_loss_native_ids(want, rng=np.random.default_rng(7), condition_indices=COND)
+    with torch.device("meta"):
+        meta_loss, meta_diag = model.diffusion_loss_native_ids(want, rng=np.random.default_rng(7), condition_indices=COND)
+    assert meta_loss.device.type == "cpu"
+    assert torch.equal(meta_loss, ref_loss)
+    assert meta_diag == ref_diag
+
+
+def test_single_eos_public_guard_directs_callers_to_diffusion_loss_native_ids():
+    single = native_model(SINGLE)
+    with pytest.raises(ValueError, match="diffusion_loss_native_ids"):
+        single.diffusion_loss(torch.tensor([[0, 4, 5, 22]]), rng=UntouchedRng())
 
 
 def test_a_nested_tensor_is_refused_as_not_a_materialized_batch(monkeypatch):
