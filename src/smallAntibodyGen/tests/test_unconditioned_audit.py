@@ -17,11 +17,15 @@ Boundary, stated so it is not mistaken for coverage:
 * Offline verification cannot re-derive a booking from a score (it cannot replay a selector) or bind a booked identity to a frame it
   does not have, so a single-mode edit that keeps every structural rule intact is caught only by an external pin. The tests below pin
   what IS detectable; the pins test shows the rest is the pins' job.
+* A saved report cannot tell a table that LACKS an identity from one that carries it with nothing measured: ``portfolio`` writes no list of
+  absent identities. Offline, a bare ``(null, null)`` is therefore accepted, and an identity is known to exist only through ``joins`` or a
+  measured outcome (section 8 pins both sides). Only the reporting process, which holds the tables, compares every identity.
 * The fixtures are implementation checks. Nothing here is evidence about a model, an assay or an antibody.
 * No fault-injection (mutant) run is recorded by this file; the README's selected-fault evidence belongs in a review run folder.
 """
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
 import math
@@ -449,7 +453,7 @@ PROTOCOL_REFUSALS = [
     ("null-with-one-target", dict(mode=NULL, targets=[T1]), "takes exactly 2"),
     ("null-with-three-targets", dict(mode=NULL, targets=[T1, T2, AuditTarget("T3", "colZ")]), "takes exactly 2"),
     ("targets-not-audit-targets", dict(targets=[("T1", "colX")]), "takes exactly 1"),
-    ("one-bare-target", dict(targets=T1), "ordered list or tuple"),
+    ("one-bare-target", dict(targets=T1), "ordered sequence"),
     ("names-collide-under-casefold", dict(mode=NULL, targets=[AuditTarget("T1", "colX"), AuditTarget("t1", "colY")]), "distinct names"),
     ("columns-collide-under-casefold", dict(mode=NULL, targets=[AuditTarget("T1", "colX"), AuditTarget("T2", "COLx")]), "distinct names"),
     ("budget-short-of-the-candidates", dict(scorer_call_budget=2), "cannot score"),
@@ -1166,3 +1170,367 @@ def test_non_integer_json_counts_in_a_cell_report_are_refused(tamper, tmp_path):
     write(audit_path, sealed(summary))
     with pytest.raises(ValueError, match="JSON integer"):
         verify_unconditioned_audit(frozen.directory)
+
+
+# -- 8. repairs from the first independent review ---------------------------------------------------------------------------------------------
+#
+# Every test starts from a positive control (the same directory without the fault verifies, or the same call succeeds) and edits only what
+# the case names, re-sealing every digest that refers to the edit, so the one rule under test is the only thing left to object. Where a
+# check is offline, ``reseal_audit`` rebuilds ``audit.json`` with the module's own derivation: the forger's last step.
+#
+# Boundary. The offline presence check can only use what a saved report shows. ``portfolio`` writes no list of the identities a table
+# lacks (there is no ``unmatched_booked``), so a bare ``(null, null)`` is indistinguishable from an absent row and is accepted; only a
+# ``joins`` entry (``merged_rows``/``ambiguous``) or a measured outcome shows that the row exists. The tests pin both sides of that line.
+
+def reseal_audit(directory):
+    """Rebuild ``audit.json`` from the report files on disk with the module's OWN derivation, so the summary agrees with every report and
+    only a cross-report check can object."""
+    directory = Path(directory)
+    loaded = load_frozen_unconditioned_audit(directory)
+    cells = [(i, j) for i in range(len(loaded.targets)) for j in range(len(loaded.targets))]
+    reports = {(i, j): read(directory / f"report_{i}_{j}.json") for i, j in cells}
+    shas = {(i, j): hashlib.sha256((directory / f"report_{i}_{j}.json").read_bytes()).hexdigest() for i, j in cells}
+    write(directory / "audit.json", sealed(ua._summary_body(loaded, reports, shas)))
+
+
+def rebuild_column(directory, column_index, table, *, aliases, aggregation):
+    """Replace both reports of one column with what an honest builder writes for the SAME frozen lists from ``table`` (each recounts and the
+    two rows agree), then re-derive the summary."""
+    directory = Path(directory)
+    for i in (0, 1):
+        report = portfolio.report_frozen_bookings(directory / f"frozen_{i}.json", table, aliases=aliases, aggregation=aggregation,
+                                                  evaluation_column=("colX", "colY")[column_index])
+        write(directory / f"report_{i}_{column_index}.json", report)
+    reseal_audit(directory)
+
+
+class OptionLoader(ColumnLoader):
+    """A loader whose options carry what a plain one leaves empty: raw values, their units and off-panel predictions."""
+
+    def __call__(self, column):
+        _, table, _ = super().__call__(column)
+        return column, table, {"raw_values": {"b": {"kd_nM": 3.0}, "a": {"kd_nM": 40.0}}, "units": {"kd_nM": "nM"},
+                               "off_panel_predictions": {"z": 0.25}}
+
+
+# -- finding 1: a saved report is an exact field set, and its sections agree with its slots ----------------------------------------------------
+
+CELL_FAULTS = [
+    ("units-section-missing", lambda r: r.pop("units"), "has fields"),
+    ("off-panel-section-missing", lambda r: r.pop("off_panel_predictions"), "has fields"),
+    ("booked-slot-raw-missing", lambda r: r["slots"][0].pop("raw"), "has fields"),
+    ("empty-slot-raw-missing", lambda r: r["slots"][2].pop("raw"), "has fields"),
+    ("unknown-section", lambda r: r.update(raw_values={}), "has fields"),
+    ("joins-list-missing", lambda r: r["joins"].pop("ambiguous"), "has fields"),
+    ("joins-grows-a-list-portfolio-never-writes", lambda r: r["joins"].update(unmatched_booked=[]), "has fields"),
+    ("off-panel-note-missing", lambda r: r["off_panel_predictions"].pop("note"), "has fields"),
+    ("unit-dropped-for-a-measured-field", lambda r: r.update(units={}), "no declared unit"),
+    ("units-not-a-mapping", lambda r: r.update(units=[]), "units must map"),
+    ("unit-is-a-number", lambda r: r["units"].update(kd_nM=5), "units must map"),
+    ("off-panel-value-is-text", lambda r: r["off_panel_predictions"]["values"].update(z="high"), "off-panel predictions must be"),
+    ("raw-is-a-list", lambda r: r["slots"][0].update(raw=[3.0]), "raw values must be an object"),
+    ("raw-on-an-empty-slot", lambda r: r["slots"][2].update(raw={"kd_nM": 1.0}), "has no raw values"),
+    ("one-candidate-two-raw-records", lambda r: r["slots"][1].update(raw={"kd_nM": 99.0}), "different raw values"),
+    ("merged-row-no-alias-sends-there", lambda r: r["joins"].update(merged_rows=[{"identity": "b", "assay_keys": ["b", "b_ext"]}]),
+     "merged row for 'b'"),
+    ("ambiguous-row-that-is-not-merged",
+     lambda r: r["joins"].update(ambiguous=[{"identity": "b", "assay_keys": ["b", "x"], "reason": "r"}]), "ambiguous join for 'b'"),
+]
+
+
+@pytest.mark.parametrize("name,edit,match", CELL_FAULTS, ids=[case[0] for case in CELL_FAULTS])
+def test_a_report_with_a_missing_section_or_field_or_a_section_that_contradicts_its_slots_is_refused_offline(name, edit, match, tmp_path):
+    """Reproduced by the review: a measured value whose ``units`` section was gone, a report without ``off_panel_predictions`` and a booked
+    slot without ``raw`` all verified, because the recount checks counts and denominators and nothing else. ``repair_summary`` keeps the
+    byte reference and the self-hash right, so only the cell's own rules can object."""
+    frozen, audit = complete(SINGLE, tmp_path, loader=OptionLoader())
+    directory = frozen.directory
+    report = read(directory / "report_0_0.json")
+    assert verify_unconditioned_audit(directory) == audit                                  # the positive control: the complete report verifies
+    assert report["units"] == {"kd_nM": "nM"} and report["off_panel_predictions"]["values"] == {"z": 0.25}
+    assert [slot["raw"] for slot in report["slots"]] == [{"kd_nM": 3.0}, {"kd_nM": 3.0}, None, {"kd_nM": 40.0}]
+    assert set(report) == set(ua._REPORT_KEYS) and all(set(slot) == set(ua._SLOT_KEYS) for slot in report["slots"])
+    edit(report)
+    write(directory / "report_0_0.json", report)
+    repair_summary(directory)
+    with pytest.raises(ValueError, match=rf"report 0,0 .*{match}"):
+        verify_unconditioned_audit(directory)
+
+
+# -- finding 2: an alias may not merge ANY scored candidate, booked or not ----------------------------------------------------------------------
+
+def reseal_aliases(directory, aliases):
+    """Re-seal the protocol so it commits ``aliases`` (the writer's own build refuses such a map), and point every freeze at it."""
+    protocol = rewrite_protocol(directory, lambda p: p.update(aliases_sha256=digest(aliases)))
+    for index in range(len(read(Path(directory) / "freeze_manifest.json")["freezes"])):
+        rewrite_freeze(directory, index, _prov(lambda p: p.update(evaluation_protocol_sha256=protocol["sha256"])))
+
+
+def test_an_alias_that_merges_an_unbooked_scored_candidate_into_a_booked_one_is_refused_before_any_assay_and_on_verification(tmp_path, monkeypatch):
+    """z is scored and NEVER booked (the list is [b, b, None, a]); ``z -> b`` would credit b with z's assay row. The booked ids alone
+    (a, b) do not collide, so only the whole scored frame can see it."""
+    merge = {"z": "b"}
+    with pytest.raises(ValueError, match="would merge"):
+        build(aliases=merge)                                                              # the writer refuses it: it holds the whole frame
+    directory = freeze(SINGLE, tmp_path / "audit").directory
+    reseal_aliases(directory, merge)
+    load_frozen_unconditioned_audit(directory)                                            # the re-sealed chain is a valid chain
+    loader = ColumnLoader()
+    with pytest.raises(ValueError, match="would merge"):
+        report_unconditioned_requests(directory, loader, aliases=merge)
+    assert loader.columns == [] and files(directory) == FREEZE_ONLY[SINGLE]               # refused before any assay access, nothing written
+    # What a reader that knew only the booked ids would have published (its check removed) is a complete, self-consistent audit...
+    with monkeypatch.context() as patch:
+        patch.setattr(ua, "_require_distinct_names", lambda ids, aliases: None)
+        forged = report_unconditioned_requests(directory, ColumnLoader(), aliases=merge)
+    assert files(directory) == COMPLETE[SINGLE] and forged["requested_hits"] == EXPECTED[SINGLE]["requested"]
+    # ...and the real verifier refuses it from the files alone.
+    with pytest.raises(ValueError, match="would merge"):
+        verify_unconditioned_audit(directory)
+
+
+# -- finding 3: observable contradictions between the saved reports ---------------------------------------------------------------------------
+
+Y_TABLES = [
+    # (id, the colY table the forged reports are built from, whether the offline verifier must accept it). X says b is (True, True).
+    ("row-absent", {"a": (True, False)}, True),
+    ("row-of-unknowns-the-report-does-not-show", {"b": (None, None), "a": (True, False)}, True),
+    ("merged-rows-agree-with-x", {"b": (False, True), "b_ext": (False, True), "a": (True, False)}, True),
+    ("merged-rows-all-unknown", {"b": (None, None), "b_ext": (None, None), "a": (True, False)}, False),
+    ("merged-rows-disagree-and-aggregate-to-unknown", {"b": (None, None), "b_ext": (True, None), "a": (True, False)}, False),
+]
+
+
+@pytest.mark.parametrize("name,y_table,accepted", Y_TABLES, ids=[case[0] for case in Y_TABLES])
+def test_an_unknown_downstream_verdict_for_a_row_the_saved_report_shows_exists_contradicts_a_measured_one_in_the_other_column(name, y_table, accepted, tmp_path):
+    """Reproduced by the review: X has downstream True for b and Y has (null, null) with two assay rows merged into b. The writer refuses
+    those tables (``downstream_conflicts``); the offline check accepted the saved reports. Column Y's two reports are rebuilt alike from
+    ``y_table``, so every recount, every within-column comparison and the re-derived summary agree. The two accepted rows are the line the
+    check cannot cross: an ABSENT row and a bare row of unknowns look the same in a saved report."""
+    aliases = {"b_ext": "b"}
+    frozen, audit = complete(NULL, tmp_path, aggregation="all_pass", aliases=aliases)
+    directory = frozen.directory
+    assert verify_unconditioned_audit(directory) == audit                                  # the positive control
+    rebuild_column(directory, 1, y_table, aliases=aliases, aggregation="all_pass")
+    if accepted:
+        assert verify_unconditioned_audit(directory)["requested_hits"] == EXPECTED[NULL]["requested"]
+    else:
+        report = read(directory / "report_0_1.json")
+        assert [(s["requested"], s["downstream"]) for s in report["slots"][:2]] == [(None, None)] * 2 and report["joins"]["merged_rows"]
+        with pytest.raises(ValueError, match="shared downstream verdict"):
+            verify_unconditioned_audit(directory)
+
+
+def test_two_columns_that_claim_one_assay_table_digest_cannot_report_different_outcomes(tmp_path):
+    """Reproduced by the review: two columns claim the SAME ``assay_table_sha256`` and book the same list, and report 2 versus 1 requested
+    hits. Their downstream verdicts agree (b True, a False in both), so no downstream check can object; one table decides one outcome."""
+    same = {"b": (True, True), "a": (False, False)}
+    _, shared = complete(NULL, tmp_path, "shared", loader=ColumnLoader({"colX": same, "colY": same}))
+    assert shared["assay_tables"]["colX"] == shared["assay_tables"]["colY"]               # control: one table under two columns is legitimate
+    assert shared["requested_hits"]["T1"] == {"colX": 2, "colY": 2} == shared["requested_hits"]["T2"]
+    assert verify_unconditioned_audit(tmp_path / "shared") == shared
+
+    frozen, audit = complete(NULL, tmp_path, "claimed")
+    directory = frozen.directory
+    assert audit["requested_hits"]["T1"] == {"colX": 2, "colY": 1}
+    assert audit["assay_tables"]["colX"] != audit["assay_tables"]["colY"] and verify_unconditioned_audit(directory) == audit
+    x_digest = read(directory / "report_0_0.json")["inputs"]["assay_table_sha256"]
+    for i in (0, 1):                                                                       # both Y rows alike, so ``_check_columns`` agrees
+        report = read(directory / f"report_{i}_1.json")
+        report["inputs"]["assay_table_sha256"] = x_digest
+        write(directory / f"report_{i}_1.json", report)
+    reseal_audit(directory)
+    forged = read(directory / "audit.json")
+    assert forged["assay_tables"]["colX"] == forged["assay_tables"]["colY"]               # the summary now agrees with the claim
+    with pytest.raises(ValueError, match="claim one assay table"):
+        verify_unconditioned_audit(directory)
+
+
+# -- finding 4: the whole destination is checked before anything is scored; names are compared without regard to case ----------------------------
+
+DIRTY_DESTINATIONS = [
+    ("report-cell-this-audit-does-not-have", SINGLE, "report_0_1.json", ValueError, "indexed files"),
+    ("same-in-another-case", SINGLE, "REPORT_0_1.JSON", ValueError, "indexed files"),
+    ("audit-summary", SINGLE, "audit.json", FileExistsError, "already exists"),
+    ("audit-summary-in-another-case", SINGLE, "AUDIT.JSON", FileExistsError, "already exists"),
+    ("a-freeze-this-audit-does-not-have-in-another-case", SINGLE, "FROZEN_1.JSON", ValueError, "indexed files"),
+    ("the-freeze-it-does-have-in-another-case", SINGLE, "FROZEN_0.JSON", FileExistsError, "already exists"),
+    ("its-own-report-cell", NULL, "report_1_0.json", FileExistsError, "already exists"),
+    ("its-own-report-cell-in-another-case", NULL, "REPORT_1_0.JSON", FileExistsError, "already exists"),
+]
+
+
+@pytest.mark.parametrize("name,mode,existing,error,match", DIRTY_DESTINATIONS, ids=[case[0] for case in DIRTY_DESTINATIONS])
+def test_the_runner_refuses_a_dirty_destination_before_any_scorer_call_and_leaves_no_freeze_behind(name, mode, existing, error, match, tmp_path):
+    """Reproduced by the review: with ``report_0_1.json`` already there, the runner spent a scorer call and committed a manifest, then
+    refused. Now no model is touched, no loader is called, no protocol or manifest is written, and the foreign bytes are exactly as they were."""
+    run_unconditioned_audit(FixturePolicy(), make_frame(), TARGETS[mode], assay_loader=ColumnLoader(), **arguments(mode, tmp_path / "clean"))
+    directory = tmp_path / "audit"
+    directory.mkdir()
+    (directory / existing).write_bytes(FOREIGN)
+    policy, loader = FixturePolicy(), ColumnLoader()
+    with pytest.raises(error, match=match):
+        run_unconditioned_audit(policy, make_frame(), TARGETS[mode], assay_loader=loader, **arguments(mode, directory))
+    assert policy.batches == [] and loader.columns == []
+    assert blobs(directory) == {existing: FOREIGN}                                          # no evaluation_protocol.json, no manifest, no freeze
+
+
+@pytest.mark.parametrize("stray", ["FROZEN_1.JSON", "Frozen_7.Json"])
+def test_an_indexed_freeze_file_in_another_case_is_refused_by_load_verify_and_freeze(stray, tmp_path):
+    frozen, audit = complete(SINGLE, tmp_path)
+    directory = frozen.directory
+    (directory / stray).write_text("{}")
+    for call in (lambda: load_frozen_unconditioned_audit(directory), lambda: verify_unconditioned_audit(directory)):
+        with pytest.raises(ValueError, match="indexed freeze files"):
+            call()
+    (directory / stray).unlink()
+    assert verify_unconditioned_audit(directory) == audit                                  # the control: without it the audit verifies
+    fresh, policy = tmp_path / "fresh", FixturePolicy()
+    fresh.mkdir()
+    (fresh / stray).write_bytes(FOREIGN)
+    with pytest.raises(ValueError, match="indexed freeze files"):
+        freeze(SINGLE, fresh, policy)
+    assert policy.batches == [] and blobs(fresh) == {stray: FOREIGN}
+
+
+def test_an_indexed_report_file_in_another_case_is_refused_by_verify_and_by_the_reporter(tmp_path):
+    frozen, audit = complete(SINGLE, tmp_path)
+    directory = frozen.directory
+    (directory / "REPORT_0_1.JSON").write_text("{}")
+    with pytest.raises(ValueError, match="indexed files"):
+        verify_unconditioned_audit(directory)
+    (directory / "REPORT_0_1.JSON").unlink()
+    assert verify_unconditioned_audit(directory) == audit
+    only = freeze(SINGLE, tmp_path / "only").directory
+    (only / "REPORT_0_1.JSON").write_text("{}")
+    loader = ColumnLoader()
+    with pytest.raises(ValueError, match="indexed files"):
+        report_unconditioned_requests(only, loader)
+    assert loader.columns == [] and blobs(only)["REPORT_0_1.JSON"] == b"{}"
+
+
+def test_a_freeze_file_renamed_to_another_case_is_refused_on_load(tmp_path):
+    """Only the exact canonical spelling is this audit's own: ``FROZEN_0.JSON`` is the same file as ``frozen_0.json`` on a case-insensitive
+    volume, where a reader cannot tell which one it opened."""
+    directory = freeze(SINGLE, tmp_path / "audit").directory
+    load_frozen_unconditioned_audit(directory)                                            # the control
+    (directory / "frozen_0.json").rename(directory / "FROZEN_0.JSON")
+    assert "FROZEN_0.JSON" in files(directory)
+    with pytest.raises(ValueError, match="indexed freeze files"):
+        load_frozen_unconditioned_audit(directory)
+
+
+# -- finding 5: the model-state digest is a digest ----------------------------------------------------------------------------------------------
+
+class StatePolicy(FixturePolicy):
+    """A fixture policy that reports whatever text it is given as its state digest."""
+
+    def __init__(self, state, **kwargs):
+        super().__init__(**kwargs)
+        self.state = state
+
+    def state_sha256(self):
+        return self.state
+
+
+BAD_STATES = ["bad", "A" * 64, "0" * 63, "0" * 65, "", 7, None]
+
+
+def reseal_state(directory, state):
+    """Write ``state`` as the model's state digest in the manifest AND in every freeze's provenance, re-sealing both: a chain that is
+    consistent in every way except that its 'digest' may not be one."""
+    for index in range(len(read(Path(directory) / "freeze_manifest.json")["freezes"])):
+        rewrite_freeze(directory, index, _prov(lambda p: p["model"].update(state_sha256=state)))
+    rewrite_manifest(directory, lambda m: (m["policy"].update(state_sha256=state), m.update(policy_identity_sha256=digest(m["policy"]))))
+
+
+@pytest.mark.parametrize("state", BAD_STATES, ids=[repr(state) for state in BAD_STATES])
+def test_a_state_digest_that_is_not_64_lowercase_hex_fails_freeze_load_and_verification(state, tmp_path):
+    good = "1" * 64
+    freeze(SINGLE, tmp_path / "control", StatePolicy(good))                               # a 64-hex state freezes
+    policy = StatePolicy(state)
+    with pytest.raises(ValueError, match="state_sha256"):
+        freeze(SINGLE, tmp_path / "fault", policy)
+    assert policy.batches == [] and files(tmp_path / "fault") == []                        # before any score, and nothing created
+    # a resealed chain that carries the bad text everywhere the identity is bound
+    freeze_only = freeze(SINGLE, tmp_path / "frozen").directory
+    reseal_state(freeze_only, good)
+    assert load_frozen_unconditioned_audit(freeze_only).manifest["policy"]["state_sha256"] == good      # the reseal itself is sound
+    reseal_state(freeze_only, state)
+    with pytest.raises(ValueError, match="state_sha256"):
+        load_frozen_unconditioned_audit(freeze_only)
+    loader = ColumnLoader()
+    with pytest.raises(ValueError, match="state_sha256"):
+        report_unconditioned_requests(freeze_only, loader)
+    assert loader.columns == []
+    complete_dir = complete(SINGLE, tmp_path, "complete")[0].directory
+    reseal_state(complete_dir, state)
+    with pytest.raises(ValueError, match="state_sha256"):
+        verify_unconditioned_audit(complete_dir)
+
+
+# -- finding 6: targets are any ordered sequence ------------------------------------------------------------------------------------------------
+
+def test_targets_may_be_any_ordered_sequence_and_a_set_a_generator_a_mapping_or_text_may_not(tmp_path):
+    for mode in (SINGLE, NULL):
+        for wrapper in (list, tuple, collections.UserList):
+            assert build(mode=mode, targets=wrapper(TARGETS[mode])).sha256 == build(mode=mode).sha256
+    frozen = freeze(SINGLE, tmp_path / "audit", targets=collections.UserList([T1]))
+    assert frozen.targets == ("T1",) and frozen.protocol_sha256 == build(mode=SINGLE).sha256
+    assert report_unconditioned_requests(frozen, ColumnLoader())["requested_hits"] == EXPECTED[SINGLE]["requested"]
+    for bad in ({T1}, (target for target in [T1]), "T1", b"T1", bytearray(b"T1"), {"T1": T1}, T1):
+        with pytest.raises(ValueError, match="ordered sequence"):
+            build(targets=bad)
+    with pytest.raises(ValueError, match="takes exactly 1"):
+        build(targets=collections.UserList([T1, T2]))                                     # an accepted kind of sequence is still counted
+
+
+# -- the §4 integration gap: report AND verify a relocated freeze in a fresh interpreter ----------------------------------------------------------
+
+_CHILD_REPORT = """
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+from smallAntibodyGen.eval_harness import report_unconditioned_requests, verify_unconditioned_audit
+directory, protocol, manifest, tables_path = sys.argv[2:6]
+with open(tables_path, encoding="utf-8") as handle:
+    tables = json.load(handle)
+calls = []
+
+def loader(column):
+    calls.append(column)
+    return column, tables[column], {}
+
+try:                                                    # a wrong pin is refused before the loader is asked for any column
+    report_unconditioned_requests(directory, loader, expected_protocol_sha256="0" * 64)
+    refused = False
+except ValueError:
+    refused = True
+refused_before_reading = refused and calls == []
+audit = report_unconditioned_requests(directory, loader, expected_protocol_sha256=protocol, expected_manifest_sha256=manifest)
+verified = verify_unconditioned_audit(directory, expected_protocol_sha256=protocol, expected_manifest_sha256=manifest,
+                                      expected_audit_sha256=audit["sha256"])
+print(json.dumps({"audit": audit["sha256"], "verified": verified["sha256"], "calls": calls, "requested_hits": audit["requested_hits"],
+                  "refused_before_reading": refused_before_reading, "files": sorted(os.listdir(directory))}))
+"""
+
+
+def test_a_relocated_freeze_is_reported_and_verified_in_a_fresh_interpreter_from_its_path_pins_and_assay_inputs_alone(tmp_path):
+    """The freeze is made here and moved (the original deleted); the child process, started with ``-I`` and given only the path, the two
+    pins and the assay tables, REPORTS it (writing the cells and ``audit.json``) and then verifies it. The expected audit digest is
+    independent of the child: the same audit made entirely in this process, in another directory."""
+    reference = complete(NULL, tmp_path, "reference")[1]
+    frozen = freeze(NULL, tmp_path / "frozen")
+    moved = tmp_path / "elsewhere" / "relocated"
+    shutil.copytree(frozen.directory, moved)
+    shutil.rmtree(frozen.directory)                                                        # nothing may read the original location
+    assert not frozen.directory.exists() and files(moved) == FREEZE_ONLY[NULL]
+    tables_path = tmp_path / "tables.json"
+    tables_path.write_text(json.dumps(TABLES), encoding="utf-8")
+    source_root = Path(ua.__file__).resolve().parents[2]
+    done = subprocess.run([sys.executable, "-I", "-c", _CHILD_REPORT, str(source_root), str(moved), frozen.protocol_sha256,
+                           frozen.manifest_sha256, str(tables_path)], capture_output=True, text=True, timeout=600)
+    assert done.returncode == 0, done.stderr
+    child = json.loads(done.stdout.strip().splitlines()[-1])
+    assert child == {"audit": reference["sha256"], "verified": reference["sha256"], "calls": ["colX", "colY"],
+                     "requested_hits": EXPECTED[NULL]["requested"], "refused_before_reading": True, "files": COMPLETE[NULL]}
+    assert verify_unconditioned_audit(moved, **pins(frozen, reference)) == reference         # and this process agrees with what the child wrote
