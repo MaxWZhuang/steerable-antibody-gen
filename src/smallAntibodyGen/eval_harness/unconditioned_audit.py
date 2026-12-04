@@ -84,6 +84,11 @@ _SLOT_KEYS = ("slot", "booked", "identity", "status", "repeat", "requested", "do
 _OUTCOME_KEYS = ("booked", "identity", "status", "repeat", "requested", "downstream")        # what a TABLE decides about a slot
 _JOINS_KEYS = ("aliases_applied", "merged_rows", "ambiguous")
 _OFF_PANEL_KEYS = ("values", "note")
+#: The six denominators and the literal off-panel note that ``portfolio.portfolio_report`` writes (``portfolio`` is not edited here, so they are
+#: restated; a test pins both against the real writer). A report with another denominator, or a note that no longer says its predictions are
+#: never experimental results, is not one that writer produced.
+_DENOMINATOR_KEYS = ("slots", "requested_hits", "joint_hits", "distinct_booked", "distinct_joint_range", "slot_upper_bound")
+_OFF_PANEL_NOTE = "model predictions for unmeasured candidates; never counted as experimental results"
 
 _PROTOCOL_KEYS = ("schema", "mode", "condition", "targets", "eligible_frame_sha256", "candidate_ids_sha256", "candidates", "aggregation",
                   "aliases_sha256", "evaluation_spec_sha256", "slot_budget", "scorer_call_budget_per_pass", "draws", "selector", "sha256")
@@ -239,6 +244,21 @@ def _require_clean_destination(directory: Path, count: int, *, reports: bool) ->
         if stray:
             raise ValueError(f"{directory} holds indexed {'files' if reports else 'freeze files'} {stray} that a {count}-target audit does "
                              "not have; it was left untouched")
+
+
+def _require_exact_name(directory: Path, name: str, what: str) -> Path:
+    """``directory / name``, only if the directory LISTING holds a file spelled exactly ``name``.
+
+    ``Path.is_file`` follows the platform's case rules: on Windows ``EVALUATION_PROTOCOL.JSON`` opens as ``evaluation_protocol.json`` and the
+    audit verifies there, yet the file is missing under its expected name once the directory is relocated to a case-sensitive volume. Only
+    the exact canonical spelling is this audit's own; another spelling of it is refused."""
+    path = directory / name
+    listing = {entry.name for entry in directory.iterdir()} if directory.is_dir() else set()
+    if name in listing and path.is_file():
+        return path
+    other = sorted(entry for entry in listing if entry.casefold() == name.casefold() and entry != name)
+    raise ValueError(f"{what} is missing: {name} was not found"
+                     + (f" (the directory holds {other[0]!r}, another spelling of it)" if other else ""))
 
 
 def _read_self_hashed(path: Path, schema: str, what: str) -> dict:
@@ -543,10 +563,8 @@ def load_frozen_unconditioned_audit(directory: str | Path, *, expected_protocol_
     No assay table is involved. Paths are built from indices: nothing a document says is ever opened. ``expected_protocol_sha256``
     is the digest pre-registered outside the run; ``expected_manifest_sha256`` identifies the exact booking lists."""
     directory = Path(directory)
-    manifest_path = directory / MANIFEST_FILE
-    if not manifest_path.is_file():
-        raise ValueError(f"{directory} is not a complete unconditioned audit: it has no {MANIFEST_FILE}, which is written last "
-                         "(a run that stopped part-way leaves none)")
+    manifest_path = _require_exact_name(directory, MANIFEST_FILE, f"{directory} is not a complete unconditioned audit: its freeze manifest "
+                                        "(written last: a run that stopped part-way leaves none)")
     manifest = _read_self_hashed(manifest_path, MANIFEST_SCHEMA, "the freeze manifest")
     _exact(manifest, _MANIFEST_KEYS, "the freeze manifest")
     if not is_code_revision(manifest["code_revision"]):
@@ -559,7 +577,8 @@ def load_frozen_unconditioned_audit(directory: str | Path, *, expected_protocol_
     _exact(reference, ("path", "sha256"), "the manifest's protocol reference")
     if reference["path"] != PROTOCOL_FILE:                 # a path is only ever the one name this module wrote: nothing else is opened
         raise ValueError(f"the protocol is {PROTOCOL_FILE}, not {reference['path']!r}")
-    protocol = _read_self_hashed(directory / PROTOCOL_FILE, PROTOCOL_SCHEMA, "the evaluation protocol")
+    protocol = _read_self_hashed(_require_exact_name(directory, PROTOCOL_FILE, "the evaluation protocol"), PROTOCOL_SCHEMA,
+                                 "the evaluation protocol")
     if protocol["sha256"] != reference["sha256"]:
         raise ValueError("the evaluation protocol is not the one the freeze manifest was written against")
     _check_protocol_document(protocol)
@@ -592,7 +611,8 @@ def load_frozen_unconditioned_audit(directory: str | Path, *, expected_protocol_
         if (type(entry["index"]) is not int or entry["index"] != index or entry["target"] != target["name"]
                 or entry["column"] != target["column"] or entry["path"] != freeze_file(index) or not _hex(entry["sha256"])):
             raise ValueError(f"manifest freeze {index} is not target {target['name']!r} on {target['column']!r} in protocol order")
-        artifact = portfolio.load_frozen_bookings(directory / freeze_file(index))         # built from the index, never from the entry
+        artifact = portfolio.load_frozen_bookings(                                          # built from the index, never from the entry
+            _require_exact_name(directory, freeze_file(index), f"the frozen list for target {target['name']!r}"))
         if artifact["sha256"] != entry["sha256"] or artifact["request"] != target["name"] or artifact["slots"] != protocol["slot_budget"]:
             raise ValueError(f"the frozen list for target {target['name']!r} is not the one the manifest recorded")
         for booked_id, identity in _check_freeze(artifact, index, protocol, manifest).items():
@@ -732,6 +752,9 @@ def _check_sections(report: Mapping, cell: str) -> None:
         raise ValueError(f"{cell} units must map each field name to a unit (text, or null for a measured class)")
     predictions = report["off_panel_predictions"]
     _exact(predictions, _OFF_PANEL_KEYS, f"{cell}'s off-panel predictions")
+    if predictions["note"] != _OFF_PANEL_NOTE:                 # the literal the writer emits: a reworded one could call predictions measurements
+        raise ValueError(f"{cell}'s off-panel note is {predictions['note']!r}, not the writer's {_OFF_PANEL_NOTE!r}: predictions are "
+                         "never experimental results")
     values = predictions["values"]
     if not (type(predictions["note"]) is str and isinstance(values, Mapping)
             and all(type(key) is str and type(value) in (int, float) and math.isfinite(value) for key, value in values.items())):
@@ -750,7 +773,10 @@ def _check_sections(report: Mapping, cell: str) -> None:
             raise ValueError(f"{cell} has a merged row for {identity!r} that is not two or more distinct assay keys that the committed "
                              f"alias map sends to it, listed once: {keys!r}")
         merged_keys[identity] = sorted(keys)
-    for row in ambiguous:                   # disagreeing rows are a subset of the merged ones, with the same keys
+    if merged and report["aggregation"] is None:     # ``_check_cell`` has already tied this to the protocol's rule before it calls here
+        raise ValueError(f"{cell} lists merged rows although the protocol commits no aggregation rule: portfolio refuses several "
+                         "measurements of one identity without one, so a report that merged rows did not come from its writer")
+    for row in ambiguous:                   # disagreeing rows are a subset of the merged ones, with the same keys (so none without a rule)
         _exact(row, ("identity", "assay_keys", "reason"), f"{cell}'s ambiguous join")
         keys = row["assay_keys"]
         if not (type(row["reason"]) is str and isinstance(keys, list) and all(type(key) is str for key in keys)
@@ -807,11 +833,11 @@ def _check_cell(report, i: int, j: int, loaded: FrozenUnconditionedAudit) -> Non
         if (digest(dict(sorted(applied.items()))) if applied else None) != protocol["aliases_sha256"]:
             raise ValueError(f"{cell} applied a different alias map than the protocol committed")
         counts = report["counts"]
-        if not isinstance(counts, Mapping) or any(type(counts.get(key)) is not int for key in portfolio.COUNT_KEYS):
+        _exact(counts, portfolio.COUNT_KEYS, f"{cell}'s counts")                     # the writer's eleven, no extra (``measured_hits``) and none missing
+        if any(type(counts[key]) is not int for key in portfolio.COUNT_KEYS):
             raise ValueError(f"{cell} counts must be JSON integers for every count key")
         denominators = report["denominators"]
-        if not isinstance(denominators, Mapping):
-            raise ValueError(f"{cell} denominators must be a mapping")
+        _exact(denominators, _DENOMINATOR_KEYS, f"{cell}'s denominators")
         for key in ("slots", "distinct_booked", "slot_upper_bound"):
             if type(denominators.get(key)) is not int:
                 raise ValueError(f"{cell} denominator {key!r} must be a JSON integer")
@@ -845,12 +871,22 @@ def _check_columns(reports: Mapping, count: int, columns: Sequence[str]) -> None
                              "their reports must be identical")
 
 
+def _canonical_joins(report: Mapping) -> dict:
+    """``merged_rows`` and ``ambiguous`` in canonical order, as ``portfolio._comparable`` puts them: each row's ``assay_keys`` sorted, then the
+    rows sorted by their canonical text. Both lists follow the loader's iteration order, which says nothing about the table, so two honest
+    readings of one table may list the same joins in another order; a join that one lists and the other lacks is a real difference."""
+    return {name: sorted(({**row, "assay_keys": sorted(row["assay_keys"])} for row in report["joins"][name]),
+                         key=lambda row: json.dumps(row, sort_keys=True, allow_nan=False))
+            for name in ("merged_rows", "ambiguous")}
+
+
 def _outcome_view(report: Mapping) -> str:
-    """What ONE ASSAY TABLE decides about a booking list, as canonical text: each slot's outcome, the counts and the denominators. What a
-    column's report adds on top of the table (``raw`` values, ``units``, off-panel predictions, the request, the column, the booking
-    digest) is not part of it."""
+    """What ONE ASSAY TABLE decides about a booking list, as canonical text: each slot's outcome, the counts and the denominators, and which
+    assay rows merged into one identity or were ambiguous (in canonical order). What a column's report adds on top of the table (``raw``
+    values, ``units``, off-panel predictions, the request, the column, the booking digest) is not part of it."""
     return json.dumps({"slots": [{key: slot[key] for key in _OUTCOME_KEYS} for slot in report["slots"]],
-                       "counts": report["counts"], "denominators": report["denominators"]}, sort_keys=True, allow_nan=False)
+                       "counts": report["counts"], "denominators": report["denominators"], "joins": _canonical_joins(report)},
+                      sort_keys=True, allow_nan=False)
 
 
 def _check_shared_tables(reports: Mapping) -> None:
@@ -858,16 +894,18 @@ def _check_shared_tables(reports: Mapping) -> None:
 
     ``_check_columns`` ties the reports of a column to each other; nothing there ties two COLUMNS that name the same table digest. A table
     decides one outcome per identity, so such reports must agree on every slot, count and denominator: two columns that claim the same
-    digest but give 2 versus 1 requested hits are not two readings of one table. (Distinct tables may differ: that is what separates the
-    columns.)"""
+    digest but give 2 versus 1 requested hits are not two readings of one table. They must also agree on which assay rows merged and which
+    joins were ambiguous (in canonical order: listing the same joins in another order is not a difference). (Distinct tables may differ:
+    that is what separates the columns.)"""
     groups = {}
     for (i, j) in sorted(reports):
         report = reports[i, j]
         key = (report["inputs"]["assay_table_sha256"], digest([slot["booked"] for slot in report["slots"]]))
-        first_column, first_view = groups.setdefault(key, (j, _outcome_view(report)))
-        if _outcome_view(report) != first_view:
+        view = _outcome_view(report)
+        first_column, first_view = groups.setdefault(key, (j, view))
+        if view != first_view:
             raise ValueError(f"the reports on columns {first_column} and {j} claim one assay table ({key[0][:12]}...) and one booking list "
-                             "but report different outcomes, counts or denominators: one table decides one outcome per identity")
+                             "but report different outcomes, counts, denominators or joins: one table decides one outcome per identity")
 
 
 def _check_observations(reports: Mapping) -> None:
@@ -1033,9 +1071,9 @@ def verify_unconditioned_audit(directory: str | Path, *, expected_protocol_sha25
     directory = Path(directory)
     loaded = load_frozen_unconditioned_audit(directory, expected_protocol_sha256=expected_protocol_sha256,
                                              expected_manifest_sha256=expected_manifest_sha256)
-    if not (directory / AUDIT_FILE).is_file():
-        raise ValueError(f"{directory} has no {AUDIT_FILE}: the freezes are complete but the audit was never reported")
-    summary = _read_self_hashed(directory / AUDIT_FILE, AUDIT_SCHEMA, "the audit summary")
+    summary = _read_self_hashed(
+        _require_exact_name(directory, AUDIT_FILE, f"{directory}'s audit summary (the freezes are complete, but the audit was never reported)"),
+        AUDIT_SCHEMA, "the audit summary")
     if expected_audit_sha256 is not None and summary["sha256"] != expected_audit_sha256:
         raise ValueError(f"the audit summary is not the expected one ({summary['sha256']} != {expected_audit_sha256})")
     names, columns, count = loaded.targets, loaded.columns, len(loaded.targets)
@@ -1045,9 +1083,7 @@ def verify_unconditioned_audit(directory: str | Path, *, expected_protocol_sha25
     reports, file_shas = {}, {}
     for i in range(count):
         for j in range(count):
-            path = directory / report_file(i, j)
-            if not path.is_file():
-                raise ValueError(f"report {i},{j} ({names[i]!r} on {columns[j]!r}) is missing: {report_file(i, j)} was not found")
+            path = _require_exact_name(directory, report_file(i, j), f"report {i},{j} ({names[i]!r} on {columns[j]!r})")
             report, file_shas[i, j] = _read_once(path, f"report {i},{j}")
             if report.get("schema") != portfolio.REPORT_SCHEMA:
                 raise ValueError(f"report {i},{j} is not a {portfolio.REPORT_SCHEMA} document")

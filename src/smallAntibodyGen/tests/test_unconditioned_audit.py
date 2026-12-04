@@ -20,6 +20,11 @@ Boundary, stated so it is not mistaken for coverage:
 * A saved report cannot tell a table that LACKS an identity from one that carries it with nothing measured: ``portfolio`` writes no list of
   absent identities. Offline, a bare ``(null, null)`` is therefore accepted, and an identity is known to exist only through ``joins`` or a
   measured outcome (section 8 pins both sides). Only the reporting process, which holds the tables, compares every identity.
+* Still not checkable offline (no assay table is read by the verifier): the VALUES of off-panel predictions and of ``raw`` measurements
+  (only their types, units and one-record-per-candidate rule are), and whether two columns with DIFFERENT table digests should have
+  listed the same joins (distinct tables legitimately differ). Joins are compared only between reports that claim one table digest and
+  one booked list, in canonical order. The file-name case check relies on the directory listing; it cannot see how another volume will
+  spell a name that was never listed.
 * The fixtures are implementation checks. Nothing here is evidence about a model, an assay or an antibody.
 * No fault-injection (mutant) run is recorded by this file; the README's selected-fault evidence belongs in a review run folder.
 """
@@ -1224,6 +1229,12 @@ CELL_FAULTS = [
     ("joins-list-missing", lambda r: r["joins"].pop("ambiguous"), "has fields"),
     ("joins-grows-a-list-portfolio-never-writes", lambda r: r["joins"].update(unmatched_booked=[]), "has fields"),
     ("off-panel-note-missing", lambda r: r["off_panel_predictions"].pop("note"), "has fields"),
+    # Astra round 2: the writer defines the eleven counts, the six denominators and the literal note, so each is checkable offline.
+    ("counts-grow-an-unsupported-measured-key", lambda r: r["counts"].update(measured_hits=100), "counts has fields"),
+    ("denominators-grow-an-unsupported-key", lambda r: r["denominators"].update(measured_fraction="100/4"), "denominators has fields"),
+    ("off-panel-note-calls-predictions-measured",
+     lambda r: r["off_panel_predictions"].update(note="model predictions for unmeasured candidates; counted as experimental results"),
+     "off-panel note"),
     ("unit-dropped-for-a-measured-field", lambda r: r.update(units={}), "no declared unit"),
     ("units-not-a-mapping", lambda r: r.update(units=[]), "units must map"),
     ("unit-is-a-number", lambda r: r["units"].update(kd_nM=5), "units must map"),
@@ -1492,32 +1503,32 @@ import json, os, sys
 sys.path.insert(0, sys.argv[1])
 from smallAntibodyGen.eval_harness import report_unconditioned_requests, verify_unconditioned_audit
 directory, protocol, manifest, tables_path = sys.argv[2:6]
-with open(tables_path, encoding="utf-8") as handle:
-    tables = json.load(handle)
-calls = []
+opens = []                                              # one entry per time the assay file is opened: it is opened ONLY inside the loader
 
 def loader(column):
-    calls.append(column)
-    return column, tables[column], {}
+    opens.append(column)
+    with open(tables_path, encoding="utf-8") as handle:
+        return column, json.load(handle)[column], {}
 
 try:                                                    # a wrong pin is refused before the loader is asked for any column
     report_unconditioned_requests(directory, loader, expected_protocol_sha256="0" * 64)
     refused = False
 except ValueError:
     refused = True
-refused_before_reading = refused and calls == []
+opens_on_wrong_pin = list(opens)
 audit = report_unconditioned_requests(directory, loader, expected_protocol_sha256=protocol, expected_manifest_sha256=manifest)
 verified = verify_unconditioned_audit(directory, expected_protocol_sha256=protocol, expected_manifest_sha256=manifest,
                                       expected_audit_sha256=audit["sha256"])
-print(json.dumps({"audit": audit["sha256"], "verified": verified["sha256"], "calls": calls, "requested_hits": audit["requested_hits"],
-                  "refused_before_reading": refused_before_reading, "files": sorted(os.listdir(directory))}))
+print(json.dumps({"audit": audit["sha256"], "verified": verified["sha256"], "opens": opens, "requested_hits": audit["requested_hits"],
+                  "refused_on_wrong_pin": refused, "opens_on_wrong_pin": opens_on_wrong_pin, "files": sorted(os.listdir(directory))}))
 """
 
 
 def test_a_relocated_freeze_is_reported_and_verified_in_a_fresh_interpreter_from_its_path_pins_and_assay_inputs_alone(tmp_path):
     """The freeze is made here and moved (the original deleted); the child process, started with ``-I`` and given only the path, the two
     pins and the assay tables, REPORTS it (writing the cells and ``audit.json``) and then verifies it. The expected audit digest is
-    independent of the child: the same audit made entirely in this process, in another directory."""
+    independent of the child: the same audit made entirely in this process, in another directory. The child opens and parses the assay file
+    only INSIDE its loader, so a refusal on a wrong pin is shown to have opened it zero times (``opens_on_wrong_pin == []``)."""
     reference = complete(NULL, tmp_path, "reference")[1]
     frozen = freeze(NULL, tmp_path / "frozen")
     moved = tmp_path / "elsewhere" / "relocated"
@@ -1531,6 +1542,146 @@ def test_a_relocated_freeze_is_reported_and_verified_in_a_fresh_interpreter_from
                            frozen.manifest_sha256, str(tables_path)], capture_output=True, text=True, timeout=600)
     assert done.returncode == 0, done.stderr
     child = json.loads(done.stdout.strip().splitlines()[-1])
-    assert child == {"audit": reference["sha256"], "verified": reference["sha256"], "calls": ["colX", "colY"],
-                     "requested_hits": EXPECTED[NULL]["requested"], "refused_before_reading": True, "files": COMPLETE[NULL]}
+    assert child == {"audit": reference["sha256"], "verified": reference["sha256"], "opens": ["colX", "colY"],
+                     "requested_hits": EXPECTED[NULL]["requested"], "refused_on_wrong_pin": True, "opens_on_wrong_pin": [],
+                     "files": COMPLETE[NULL]}
     assert verify_unconditioned_audit(moved, **pins(frozen, reference)) == reference         # and this process agrees with what the child wrote
+
+
+# -- Astra round 2: replicate rule, shared-table joins, the writer's exact sections, and exact file-name case -----------------------------------
+#
+# Every case starts from a positive control (the same directory without the fault verifies) and reseals every digest that refers to the edit
+# (``repair_summary`` / ``reseal_audit``), so the one rule under test is the only thing left to object. The refusals are offline: no assay
+# table is read by ``verify_unconditioned_audit``.
+
+def test_the_denominator_keys_and_the_off_panel_note_are_the_ones_the_real_writer_emits():
+    """The module restates the writer's six denominators and literal note because ``portfolio`` is not edited here. The expected values are
+    taken from the REAL ``portfolio_report`` (populated and empty), so a drifted constant fails here and not silently in production."""
+    populated = portfolio.portfolio_report("r", ["b", None], {"b": (True, True)}, off_panel_predictions={"z": 0.5}, evaluation_column="c")
+    empty = portfolio.portfolio_report("r", [None], {})
+    for report in (populated, empty):
+        assert set(report["denominators"]) == set(ua._DENOMINATOR_KEYS) and len(ua._DENOMINATOR_KEYS) == 6
+        assert set(report["counts"]) == set(portfolio.COUNT_KEYS)
+        assert set(report["off_panel_predictions"]) == {"values", "note"} == set(ua._OFF_PANEL_KEYS)
+        assert report["off_panel_predictions"]["note"] == ua._OFF_PANEL_NOTE
+    assert empty["off_panel_predictions"]["values"] == {} and populated["off_panel_predictions"]["values"] == {"z": 0.5}
+
+
+@pytest.mark.parametrize("aggregation,accepted", [("all_pass", True), (None, False)], ids=["rule-committed", "no-rule-committed"])
+def test_a_merged_row_is_refused_offline_when_the_protocol_commits_no_aggregation_rule(aggregation, accepted, tmp_path):
+    """Reproduced by the review: a single-request report verified with two assay keys merged into ``b`` and ``aggregation = null``, yet
+    ``portfolio`` refuses several measurements of one identity without a rule, so its writer cannot have produced it. The alias map the
+    protocol commits DOES send both keys to ``b`` (so the structural merged-row rules are met) and the same resealed edit verifies when a
+    rule is committed: the missing rule is the only thing that objects."""
+    aliases, merged = {"b_ext": "b"}, [{"identity": "b", "assay_keys": ["b", "b_ext"]}]
+    frozen, audit = complete(SINGLE, tmp_path, aggregation=aggregation, aliases=aliases)
+    directory = frozen.directory
+    assert verify_unconditioned_audit(directory) == audit                                  # the positive control: the honest report verifies
+    report = read(directory / "report_0_0.json")
+    assert report["aggregation"] == aggregation and report["joins"] == {"aliases_applied": aliases, "merged_rows": [], "ambiguous": []}
+    report["joins"]["merged_rows"] = merged
+    write(directory / "report_0_0.json", report)
+    repair_summary(directory)
+    if accepted:
+        assert verify_unconditioned_audit(directory)["requested_hits"] == EXPECTED[SINGLE]["requested"]
+    else:
+        with pytest.raises(ValueError, match=r"report 0,0 .*no aggregation rule"):
+            verify_unconditioned_audit(directory)
+
+
+SHARED_JOIN_FAULTS = [
+    # (id, the ONE table both columns claim, the join section the forger empties in column Y's two reports)
+    ("merge-dropped", {"b": (True, True), "b_ext": (True, True), "a": (False, False)}, "merged_rows"),
+    ("ambiguity-dropped", {"b": (True, True), "b_ext": (False, True), "a": (False, False)}, "ambiguous"),
+]
+
+
+@pytest.mark.parametrize("name,table,section", SHARED_JOIN_FAULTS, ids=[case[0] for case in SHARED_JOIN_FAULTS])
+def test_two_columns_that_claim_one_assay_table_cannot_disagree_about_which_rows_merged_or_were_ambiguous(name, table, section, tmp_path):
+    """Reproduced by the review: with one table digest, one booked list, one alias map and one rule, column X reported a merge and column Y
+    none, and verification passed because only outcomes, counts and denominators were compared. Both of Y's reports are edited alike (so the
+    within-column comparison agrees) and the summary is re-derived, so only the cross-column comparison of the joins can object."""
+    aliases = {"b_ext": "b"}
+    frozen, audit = complete(NULL, tmp_path, aggregation="all_pass", aliases=aliases, loader=ColumnLoader({"colX": table, "colY": table}))
+    directory = frozen.directory
+    assert audit["assay_tables"]["colX"] == audit["assay_tables"]["colY"]
+    assert verify_unconditioned_audit(directory) == audit                                  # the positive control: both columns list the same joins
+    for i in (0, 1):
+        honest = read(directory / f"report_{i}_1.json")["joins"][section]
+        assert honest and honest == read(directory / f"report_{i}_0.json")["joins"][section]       # present, and the same, in both columns
+    for i in (0, 1):
+        report = read(directory / f"report_{i}_1.json")
+        report["joins"][section] = []
+        write(directory / f"report_{i}_1.json", report)
+    reseal_audit(directory)
+    assert read(directory / "audit.json")["assay_tables"]["colX"] == read(directory / "audit.json")["assay_tables"]["colY"]
+    with pytest.raises(ValueError, match="claim one assay table"):
+        verify_unconditioned_audit(directory)
+
+
+def test_the_same_joins_listed_in_another_order_are_one_set_of_joins_not_a_disagreement(tmp_path):
+    """The positive control of the comparison above. Two honest loaders return ONE table in opposite iteration orders: the table digest is
+    order-free, but each report lists its merged rows in its own loader's order (and each row's assay keys in that order too). Those are
+    two spellings of the same joins, so a comparison of the raw lists would refuse a legitimate audit."""
+    aliases = {"b_ext": "b", "a_ext": "a"}
+    forward = {"b": (True, True), "b_ext": (True, True), "a": (False, False), "a_ext": (False, False)}
+    backward = dict(reversed(list(forward.items())))
+    assert backward == forward and list(backward) != list(forward)
+    frozen, audit = complete(NULL, tmp_path, aggregation="all_pass", aliases=aliases,
+                             loader=ColumnLoader({"colX": forward, "colY": backward}))
+    x, y = (read(frozen.directory / f"report_0_{j}.json") for j in (0, 1))
+    assert x["inputs"]["assay_table_sha256"] == y["inputs"]["assay_table_sha256"]
+    assert len(x["joins"]["merged_rows"]) == 2 == len(y["joins"]["merged_rows"])
+    assert x["joins"]["merged_rows"] != y["joins"]["merged_rows"]                          # as saved they differ in row order and in key order
+
+    def one_set(rows):                                                                     # ...yet they are one set of joins
+        return sorted(json.dumps({**row, "assay_keys": sorted(row["assay_keys"])}, sort_keys=True) for row in rows)
+
+    assert one_set(x["joins"]["merged_rows"]) == one_set(y["joins"]["merged_rows"])
+    assert verify_unconditioned_audit(frozen.directory) == audit
+
+
+EXACT_NAME_CASES = [
+    ("protocol", "evaluation_protocol.json", "EVALUATION_PROTOCOL.JSON", True),
+    ("manifest", "freeze_manifest.json", "FREEZE_MANIFEST.JSON", True),
+    ("audit-summary", "audit.json", "AUDIT.JSON", False),
+]
+
+
+@pytest.mark.parametrize("name,canonical,other,load_reads_it", EXACT_NAME_CASES, ids=[case[0] for case in EXACT_NAME_CASES])
+def test_a_fixed_file_name_in_another_case_is_refused_even_where_the_file_system_would_open_it(name, canonical, other, load_reads_it, tmp_path):
+    """Reproduced by the review: with case-insensitive lookup a completed audit verified under all three pins after its protocol, manifest
+    and summary were renamed in upper case, yet those files are missing under their expected names on a case-sensitive volume. The listing,
+    not ``is_file``, decides. The rename is checked to have taken effect (the premise), and renaming back restores the control."""
+    frozen, audit = complete(SINGLE, tmp_path)
+    directory, pin = frozen.directory, pins(frozen, audit)
+    assert verify_unconditioned_audit(directory, **pin) == audit                          # the positive control
+    (directory / canonical).rename(directory / other)
+    assert other in files(directory) and canonical not in files(directory)
+    calls = [lambda: verify_unconditioned_audit(directory, **pin)]
+    if load_reads_it:                                                                      # the loader never reads ``audit.json``
+        calls.append(lambda: load_frozen_unconditioned_audit(directory))
+    for call in calls:
+        with pytest.raises(ValueError, match="another spelling") as caught:
+            call()
+        assert canonical in str(caught.value) and other in str(caught.value)
+    (directory / other).rename(directory / canonical)
+    assert verify_unconditioned_audit(directory, **pin) == audit                          # renamed back: the same audit verifies again
+
+
+@pytest.mark.parametrize("canonical,other", [("frozen_0.json", "FROZEN_0.JSON"), ("report_0_0.json", "REPORT_0_0.JSON")])
+def test_an_indexed_file_in_another_case_is_also_refused_by_the_exact_name_check_alone(canonical, other, tmp_path, monkeypatch):
+    """The indexed-file scan already refuses these names first (``test_a_freeze_file_renamed_to_another_case_is_refused_on_load``). With the
+    scan removed, the exact-name check is what stands between a case-insensitive open and the file, so it is pinned on its own."""
+    frozen, audit = complete(SINGLE, tmp_path)
+    directory = frozen.directory
+    (directory / canonical).rename(directory / other)
+    with pytest.raises(ValueError, match="indexed"):                                       # the scan, as shipped, objects first
+        verify_unconditioned_audit(directory)
+    with monkeypatch.context() as patch:                                                   # scoped: the autouse code-revision patch stays
+        patch.setattr(ua, "_stray_indexed", lambda *args, **kwargs: [])
+        with pytest.raises(ValueError, match="another spelling") as caught:
+            verify_unconditioned_audit(directory)
+    assert canonical in str(caught.value) and other in str(caught.value)
+    (directory / other).rename(directory / canonical)
+    assert verify_unconditioned_audit(directory, **pins(frozen, audit)) == audit
