@@ -1214,6 +1214,39 @@ def test_numbers_integral_values_such_as_sympy_integer_train_like_dense(layout):
     assert_reads_and_trains_like_dense(layout, sympy_batch, want)
 
 
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_ctypes_integer_rows_and_2d_array_train_like_dense_and_refuse_non_integer_ctypes(layout, monkeypatch):
+    """Integer ctypes arrays (1-D rows or 2-D arrays) decode through the buffer checks; non-integer ctypes rows fail with Row and layout."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    batch, width = len(want), len(want[0])
+    for c_type in (ctypes.c_ubyte, ctypes.c_int32):
+        mixed_rows = [want[0], (c_type * width)(*want[1])]
+        assert_reads_and_trains_like_dense(layout, mixed_rows, want)
+    arr_2d = ((ctypes.c_ubyte * width) * batch)(*(tuple(row) for row in want))
+    assert_reads_and_trains_like_dense(layout, arr_2d, want)
+    model = native_model(layout)
+    forbid_forward(monkeypatch, model)
+    for bad_row in (
+        (ctypes.c_float * width)(*want[1]),
+        (ctypes.c_bool * width)(*(bool(v) for v in want[1])),
+        (ctypes.c_void_p * width)(*want[1]),
+        arr_2d,
+    ):
+        with pytest.raises(ValueError, match=f"Row 1.*{layout}"):
+            model.diffusion_loss_native_ids([want[0], bad_row], rng=UntouchedRng())
+
+
+@pytest.mark.parametrize("layout", [SINGLE, LEGACY])
+def test_huge_out_of_range_python_int_reports_row_and_layout_without_str_digit_limit_crash(layout, monkeypatch):
+    """A 5001-digit integer (10**5000) in Row 1 must reach grammar validation naming Row 1 and layout, never tripping int-to-str digit limits."""
+    want = stacked(ROWS[layout]["paired"], ROWS[layout]["heavy_only"])
+    damaged = [list(want[0]), [want[1][0], 10**5000] + list(want[1][2:])]
+    model = native_model(layout)
+    forbid_forward(monkeypatch, model)
+    with pytest.raises(ValueError, match=f"Row 1 is not a complete '{layout}' native row"):
+        model.diffusion_loss_native_ids(damaged, rng=UntouchedRng())
+
+
 def test_native_model_fixture_scopes_seeding_to_cpu_without_touching_cuda_seed(monkeypatch):
     """Building native_model / random_init must not call torch.manual_seed (which overwrites pending CUDA seeds) and must restore CPU RNG."""
     before_cpu = torch.random.get_rng_state()

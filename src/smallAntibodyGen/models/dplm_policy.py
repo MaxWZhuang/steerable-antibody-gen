@@ -2003,60 +2003,88 @@ def _native_rows_as_int_lists(native_tokens, *, layout, max_positions=None):
                 f"Native token ids must be an integer memoryview, got format {mv_format!r} (a bool, float or character "
                 "buffer is refused)")
     else:
+        if not isinstance(native_tokens, Sequence):
+            try:
+                top_view = memoryview(native_tokens)
+            except TypeError:
+                top_view = None
+            if top_view is not None:
+                try:
+                    return _native_rows_as_int_lists(top_view, layout=layout, max_positions=max_positions)
+                finally:
+                    top_view.release()
         require(isinstance(native_tokens, Sequence) and not isinstance(native_tokens, (str, bytes, bytearray)),
                 "Native token ids must be an integer torch.Tensor, an integer numpy array, a 2-D integer memoryview, or a rectangular "
                 f"sequence of integer ids, got {type(native_tokens).__name__}")
-        rows = list(native_tokens)
-        require(len(rows) > 0, "Native token ids must be a 2-D (B, L) batch with B > 0, got no rows")
-        for index, row in enumerate(rows):
-            if isinstance(row, np.ndarray):
-                require(row.ndim == 1,
-                        f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
-                        f"{row.ndim}-D numpy array, expected 1-D")
-                require(row.dtype.kind in "iu",
-                        f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a numpy array "
-                        f"with non-integer dtype {row.dtype} (a bool, float, time-delta or object array is refused)")
-                continue
-            require(isinstance(row, Sequence) and not isinstance(row, str),
-                    "Native token ids must be a 2-D (B, L) batch: every row must itself be a sequence of ids, "
-                    f"but Row {index} of the {layout!r} batch is a {type(row).__name__}")
-            if isinstance(row, memoryview):
-                try:
-                    row_ndim = row.ndim
-                    row_format = row.format
-                    _ = row.shape
-                except ValueError as error:
-                    raise ValueError(
-                        f"Native token ids: Row {index} (declared layout {layout!r}) is a released or unreadable memoryview: {error}"
-                    ) from error
-                require(row_ndim == 1,
-                        f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
-                        f"{row_ndim}-D memoryview, expected 1-D")
-                require(_NATIVE_MEMORYVIEW_INTEGER_FORMAT.fullmatch(row_format) is not None,
-                        f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a memoryview "
-                        f"with non-integer format {row_format!r} (a bool, float, character or pointer buffer is refused)")
-        width = len(rows[0])
-        require(width > 0, f"Native token ids must be a 2-D (B, L) batch with L > 0, got an empty Row 0 (declared layout {layout!r})")
-        for index, row in enumerate(rows[1:], start=1):
-            require(len(row) == width,
-                    f"Native token rows are ragged for the declared layout {layout!r}: Row {index} has {len(row)} ids but the first "
-                    f"row has {width}; pad the batch explicitly")
-        _require_width_within_limit(width, max_positions=max_positions, layout=layout)
-        decoded = []
-        for index, row in enumerate(rows):
-            if isinstance(row, np.ndarray):
-                decoded.append(row.tolist())
-            elif isinstance(row, memoryview):
-                decoded.append(_memoryview_as_int_lists(row, row_index=index, layout=layout))
-            else:
-                values = []
-                for position, value in enumerate(row):
-                    require(_is_integer_id(value),
-                            f"Native token ids must be integers; Row {index} position {position} (declared layout {layout!r}) is "
-                            f"{value!r} ({type(value).__name__})")
-                    values.append(int(value))
-                decoded.append(values)
-        return decoded
+        raw_rows = list(native_tokens)
+        require(len(raw_rows) > 0, "Native token ids must be a 2-D (B, L) batch with B > 0, got no rows")
+        rows = []
+        owned_views = []
+        try:
+            for index, row in enumerate(raw_rows):
+                if isinstance(row, np.ndarray):
+                    require(row.ndim == 1,
+                            f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
+                            f"{row.ndim}-D numpy array, expected 1-D")
+                    require(row.dtype.kind in "iu",
+                            f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a numpy array "
+                            f"with non-integer dtype {row.dtype} (a bool, float, time-delta or object array is refused)")
+                    rows.append(row)
+                    continue
+                if not isinstance(row, (Sequence, torch.Tensor)):
+                    try:
+                        row_view = memoryview(row)
+                    except TypeError:
+                        row_view = None
+                    if row_view is not None:
+                        owned_views.append(row_view)
+                        row = row_view
+                require(isinstance(row, Sequence) and not isinstance(row, str),
+                        "Native token ids must be a 2-D (B, L) batch: every row must itself be a sequence of ids, "
+                        f"but Row {index} of the {layout!r} batch is a {type(row).__name__}")
+                if isinstance(row, memoryview):
+                    try:
+                        row_ndim = row.ndim
+                        row_format = row.format
+                        _ = row.shape
+                    except ValueError as error:
+                        raise ValueError(
+                            f"Native token ids: Row {index} (declared layout {layout!r}) is a released or unreadable memoryview: {error}"
+                        ) from error
+                    require(row_ndim == 1,
+                            f"Native token ids must be a 2-D (B, L) batch: Row {index} of the {layout!r} batch is a "
+                            f"{row_ndim}-D memoryview, expected 1-D")
+                    require(_NATIVE_MEMORYVIEW_INTEGER_FORMAT.fullmatch(row_format) is not None,
+                            f"Native token ids must be integers; Row {index} (declared layout {layout!r}) is a memoryview "
+                            f"with non-integer format {row_format!r} (a bool, float, character or pointer buffer is refused)")
+                rows.append(row)
+            width = len(rows[0])
+            require(width > 0, f"Native token ids must be a 2-D (B, L) batch with L > 0, got an empty Row 0 (declared layout {layout!r})")
+            for index, row in enumerate(rows[1:], start=1):
+                require(len(row) == width,
+                        f"Native token rows are ragged for the declared layout {layout!r}: Row {index} has {len(row)} ids but the first "
+                        f"row has {width}; pad the batch explicitly")
+            _require_width_within_limit(width, max_positions=max_positions, layout=layout)
+            decoded = []
+            for index, row in enumerate(rows):
+                if isinstance(row, np.ndarray):
+                    decoded.append(row.tolist())
+                elif isinstance(row, memoryview):
+                    decoded.append(_memoryview_as_int_lists(row, row_index=index, layout=layout))
+                else:
+                    values = []
+                    for position, value in enumerate(row):
+                        if not _is_integer_id(value):
+                            raise ValueError(
+                                f"Native token ids must be integers; Row {index} position {position} (declared layout {layout!r}) is "
+                                f"{value!r} ({type(value).__name__})"
+                            )
+                        values.append(int(value))
+                    decoded.append(values)
+            return decoded
+        finally:
+            for view in owned_views:
+                view.release()
     require(len(shape) == 2, f"Native token ids must be a 2-D (B, L) batch, got shape {shape}")
     require(shape[0] > 0 and shape[1] > 0, f"Native token ids must be a 2-D (B, L) batch with B > 0 and L > 0, got shape {shape}")
     _require_width_within_limit(shape[1], max_positions=max_positions, layout=layout)
