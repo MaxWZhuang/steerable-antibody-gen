@@ -1263,20 +1263,40 @@ def test_native_dplm_random_init_generic_backend_targets_allocated_device_and_su
     assert events == [(1, 17)]
     assert dev_seeds == [100, 151] and current[0] == 0 and torch.equal(torch.random.get_rng_state(), before_cpu)
 
-    # Case 2: backend exposing only *_all APIs
-    all_seeds = [10, 20]
-    all_events = []
-    fake_all_backend = types.SimpleNamespace(
-        get_rng_state_all=lambda: list(all_seeds),
-        set_rng_state_all=lambda states: (all_seeds.clear(), all_seeds.extend(states)),
-        manual_seed_all=lambda s: (all_events.append(s), all_seeds.__setitem__(0, s), all_seeds.__setitem__(1, s)),
+    # Case 2: PyTorch's documented custom-backend contract (backend_registration.py: manual_seed_all + device_count + indexed get/set_rng_state)
+    doc_seeds = [101, 251]
+    doc_events = []
+    fake_doc_backend = types.SimpleNamespace(
+        device_count=lambda: 2,
+        get_rng_state=lambda dev: doc_seeds[dev],
+        set_rng_state=lambda st, dev: doc_seeds.__setitem__(dev, st),
+        manual_seed_all=lambda s: (doc_events.append(s), doc_seeds.__setitem__(0, s), doc_seeds.__setitem__(1, s)),
     )
-    monkeypatch.setattr(torch, "_fake_all_dev", fake_all_backend, raising=False)
-    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_all_dev", 1) if a == (0,) and not kw else real_empty(*a, **kw))
+    monkeypatch.setattr(torch, "_fake_doc_dev", fake_doc_backend, raising=False)
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_doc_dev", 1) if a == (0,) and not kw else real_empty(*a, **kw))
     dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
-    assert all_events == [17] and all_seeds == [10, 20] and torch.equal(torch.random.get_rng_state(), before_cpu)
+    assert doc_events == [17] and doc_seeds == [101, 251] and torch.equal(torch.random.get_rng_state(), before_cpu)
 
-    # Case 3: backend lacking state APIs fails cleanly BEFORE mutating CPU RNG state
+    # Case 3: backend with manual_seed/get/set but NO device_count and NO backend.device MUST fail closed (never assume 1 device!)
+    ambig_seeds = [101, 251]
+    fake_ambig = types.SimpleNamespace(
+        get_rng_state=lambda: ambig_seeds[1],
+        set_rng_state=lambda st: ambig_seeds.__setitem__(1, st),
+        manual_seed=lambda s: ambig_seeds.__setitem__(1, s),
+    )
+    monkeypatch.setattr(torch, "_fake_ambig", fake_ambig, raising=False)
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_ambig", 0) if a == (0,) and not kw else real_empty(*a, **kw))
+    with pytest.raises(RuntimeError, match="cannot reproducibly seed and restore"):
+        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+    assert ambig_seeds == [101, 251] and torch.equal(torch.random.get_rng_state(), before_cpu)
+
+    # Case 4: unregistered accelerator (no torch.<type> module) MUST fail closed BEFORE mutating CPU RNG state
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_unregistered_accel", 0) if a == (0,) and not kw else real_empty(*a, **kw))
+    with pytest.raises(RuntimeError, match="no registered module"):
+        dplm.NativeDPLM.random_init(tiny_config(), seed=17, std=0.3)
+    assert torch.equal(torch.random.get_rng_state(), before_cpu)
+
+    # Case 5: backend lacking state APIs fails cleanly BEFORE mutating CPU RNG state
     monkeypatch.setattr(torch, "_fake_bare", types.SimpleNamespace(), raising=False)
     monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeProbe("_fake_bare", 0) if a == (0,) and not kw else real_empty(*a, **kw))
     with pytest.raises(RuntimeError, match="cannot reproducibly seed and restore"):

@@ -934,7 +934,14 @@ class NativeDPLM:
         # touching CUDA/MPS when allocating on CPU or meta. Seed and restore ONLY the generator(s) used,
         # with every seed mutation inside the restoration scope so any seeding error rolls back cleanly.
         target_device = torch.empty(0).device
-        if target_device.type == "cuda":
+        if target_device.type in ("cpu", "meta"):
+            generator_state = torch.random.get_rng_state()
+            try:
+                torch.default_generator.manual_seed(seed_int)
+                model = _build()
+            finally:
+                torch.random.set_rng_state(generator_state)
+        elif target_device.type == "cuda":
             with torch.random.fork_rng(devices=[target_device]):
                 torch.default_generator.manual_seed(seed_int)
                 torch.cuda.default_generators[target_device.index].manual_seed(seed_int)
@@ -949,13 +956,23 @@ class NativeDPLM:
             finally:
                 torch.random.set_rng_state(cpu_state)
                 torch.mps.set_rng_state(mps_state)
-        elif target_device.type not in ("cpu", "meta") and hasattr(torch, target_device.type):
-            backend = getattr(torch, target_device.type)
+        else:
+            backend = getattr(torch, target_device.type, None)
+            if backend is None:
+                raise RuntimeError(
+                    f"NativeDPLM.random_init cannot reproducibly seed and restore accelerator backend "
+                    f"{target_device.type!r}: torch has no registered module torch.{target_device.type}"
+                )
             index = 0 if target_device.index is None else int(target_device.index)
             default_gens = getattr(backend, "default_generators", None)
             has_single = all(hasattr(backend, attr) for attr in ("get_rng_state", "set_rng_state", "manual_seed"))
-            has_all = all(hasattr(backend, attr) for attr in ("get_rng_state_all", "set_rng_state_all", "manual_seed_all"))
-            if default_gens is not None and index < len(default_gens):
+            has_documented_all = all(
+                hasattr(backend, attr) for attr in ("get_rng_state", "set_rng_state", "manual_seed_all", "device_count")
+            )
+            has_all_bulk = all(
+                hasattr(backend, attr) for attr in ("get_rng_state_all", "set_rng_state_all", "manual_seed_all")
+            )
+            if default_gens is not None and 0 <= index < len(default_gens):
                 dev_gen = default_gens[index]
                 cpu_state = torch.random.get_rng_state()
                 dev_state = dev_gen.get_state()
@@ -977,7 +994,25 @@ class NativeDPLM:
                     finally:
                         torch.random.set_rng_state(cpu_state)
                         backend.set_rng_state(dev_state)
-            elif has_all:
+            elif has_documented_all:
+                count = int(backend.device_count())
+                if not (0 <= index < count):
+                    raise RuntimeError(
+                        f"NativeDPLM.random_init: allocated device index {index} outside "
+                        f"torch.{target_device.type}.device_count()={count}"
+                    )
+                all_devices = list(range(count))
+                cpu_state = torch.random.get_rng_state()
+                dev_states = [backend.get_rng_state(dev) for dev in all_devices]
+                try:
+                    torch.default_generator.manual_seed(seed_int)
+                    backend.manual_seed_all(seed_int)
+                    model = _build()
+                finally:
+                    torch.random.set_rng_state(cpu_state)
+                    for dev, state in zip(all_devices, dev_states):
+                        backend.set_rng_state(state, dev)
+            elif has_all_bulk:
                 cpu_state = torch.random.get_rng_state()
                 all_states = backend.get_rng_state_all()
                 try:
@@ -987,7 +1022,7 @@ class NativeDPLM:
                 finally:
                     torch.random.set_rng_state(cpu_state)
                     backend.set_rng_state_all(all_states)
-            elif has_single and index == 0 and getattr(backend, "device_count", lambda: 1)() <= 1:
+            elif has_single and hasattr(backend, "device_count") and int(backend.device_count()) == 1 and index == 0:
                 cpu_state = torch.random.get_rng_state()
                 dev_state = backend.get_rng_state()
                 try:
@@ -1001,13 +1036,6 @@ class NativeDPLM:
                 raise RuntimeError(
                     f"NativeDPLM.random_init cannot reproducibly seed and restore accelerator backend {target_device.type!r}"
                 )
-        else:
-            generator_state = torch.random.get_rng_state()
-            try:
-                torch.default_generator.manual_seed(seed_int)
-                model = _build()
-            finally:
-                torch.random.set_rng_state(generator_state)
         return cls(model=model, config=config,
                    identity={"variant": str(label), "pretrained": False, "seed": int(seed),
                              "config": config.document(),
