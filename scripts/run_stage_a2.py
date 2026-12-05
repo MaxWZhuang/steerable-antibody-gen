@@ -19,21 +19,35 @@ Every arm is evaluated strictly with Neon's two-tier evaluator (`smallAntibodyGe
   - Tier 2 (`evaluate_open_space_samples` + `compute_request_divergence`): unconstrained
     `sample()` diagnostics unconditionally stamped `wet_lab_status="unresolved"`.
 
-Works identically on a local GPU (e.g. GTX 1650 SUPER for p-IgGen) and Google Colab A100
-(for DPLM-150M / DPLM-650M LoRA). Never downloads weights automatically; point `--weights-dir`
-to verified local pinned weights.
+Works identically on a local GPU (e.g. GTX 1650 SUPER for p-IgGen) and Google Colab (L4 or A100,
+for DPLM-150M / DPLM-650M LoRA). Never downloads weights automatically; point `--weights-dir`
+to verified local pinned weights. The runner knows nothing about Colab or Drive: it only imports the
+stdlib-only persistence utilities of `colab_stage_a2_helpers.py`.
+
+Custody and resume (`--resume`):
+  * Before any model is loaded the runner validates its arguments, loads the panel and computes a
+    `scientific_fingerprint` (SHA-256 over the exact source bytes, panel, pinned weights and every
+    scientific/training/sampling knob). Every persisted document is sealed and bound to it.
+  * Results are committed atomically after each independent method group (`zeroshot`, `sir`, `dpo`,
+    `dpo_fkl` together with `dpo_fkl_sir`, `rwr_fkl`, `dpo_fkl_shuffled`). A resumed run reuses every
+    validated group, recomputes only what is missing, and never relabels the execution metadata of a
+    reused unit. A directory with committed work is refused without `--resume`; legacy, unbound,
+    corrupt or mismatched files are refused loudly (use a fresh `--output-dir`).
+  * When everything requested is already complete, `--resume` rebuilds `summary.json` from the
+    validated savepoints and returns without loading a model.
 """
 from __future__ import annotations
 
 import argparse
 import copy
-import gc
-import hashlib
+import datetime
 import json
 import math
+import re
+import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -47,9 +61,23 @@ from sklearn.preprocessing import StandardScaler
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
+from colab_stage_a2_helpers import (  # noqa: E402  (stdlib-only persistence utilities; no Colab/torch import happens here)
+    atomic_json,
+    canonical_sha256,
+    classify_gpu_tier,
+    has_valid_seal,
+    release_cuda_memory,
+    seal_document,
+    sha256_file,
+    strict_json_loads,
+    utc_now,
+)
 from smallAntibodyGen.experiments import her2_routes_dplm_pins as dplm_pins  # noqa: E402
 from smallAntibodyGen.models import dplm_policy as dplm_mod  # noqa: E402
 from smallAntibodyGen.policies import AntibodySequence, ModelLineage, build_policy  # noqa: E402
@@ -64,6 +92,7 @@ from smallAntibodyGen.posttrain import (  # noqa: E402
     sir_sample,
     train_steered_policy,
 )
+from smallAntibodyGen.posttrain.logprob import DPLM_MODES, PIGGEN_MODES  # noqa: E402
 
 YM0693_SHA256 = "6b82f9bb39c835ec160ca192ef0e1ba165a0d6651c520791081e800c485c907b"
 YM0693_LINKER = "GGGGSGGGGSGGGGS"
@@ -76,13 +105,15 @@ XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 
 ALL_METHODS = ("zeroshot", "sir", "dpo", "dpo_fkl", "dpo_fkl_sir", "rwr_fkl", "dpo_fkl_shuffled")
 
+#: Seed of the scoped RNG context that wraps model/adapter construction. LoRA `kaiming_uniform_` therefore draws the same
+#: initial adapter on every run, however many ambient RNG draws happened earlier in the process. Every per-method training
+#: and sampling seed below is a separate, verbatim formula and is unaffected.
+MODEL_INIT_SEED = 0
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+#: `perm[:256]` below: the YM_0693 training pool cannot supply more than this many labelled rows per seed.
+YM0693_TRAIN_POOL = 256
+PIGGEN_REPO = "ollieturnbull/p-IgGen"
+PIGGEN_MANIFEST_PATH = ROOT / "specs" / "benchmarks" / "piggen_backbone.json"
 
 
 # ------------------------------------------------------------------------------------------------
@@ -161,8 +192,7 @@ def build_emibetuzumab_panel_json(
         "n_test": sum(r["role"] == "test" for r in rows),
         "rows": rows,
     }
-    output_json.parent.mkdir(parents=True, exist_ok=True)
-    output_json.write_text(json.dumps(payload, indent=None) + "\n", encoding="utf-8")
+    atomic_json(output_json, payload, indent=None)  # temp sibling + fsync + os.replace: a failed export keeps any earlier panel intact
     return output_json
 
 
@@ -306,7 +336,39 @@ def load_trainable_policy(
     score_batch_size: int,
     pins_path: Path,
 ) -> tuple[PIgGenPolicy | DPLMPolicy, PIgGenPolicy | DPLMPolicy, dict[str, torch.Tensor]]:
-    """Build `(policy, ref_policy, reset_state_cpu)` for Stage A2 without reloading weights between arms."""
+    """Build `(policy, ref_policy, reset_state_cpu)` for Stage A2 without reloading weights between arms.
+
+    Construction runs inside `torch.random.fork_rng` seeded with `MODEL_INIT_SEED` (CPU and, for a CUDA target, every CUDA
+    device), so the LoRA `kaiming_uniform_` initialisation is identical on every run regardless of earlier ambient RNG draws,
+    and the caller's RNG state is restored afterwards. The reset state returned here is that initial adapter.
+    """
+    target = torch.device(device)
+    cuda_target = target.type == "cuda"
+    fork_devices = list(range(torch.cuda.device_count())) if cuda_target else []
+    with torch.random.fork_rng(devices=fork_devices):
+        torch.manual_seed(MODEL_INIT_SEED)
+        if cuda_target:
+            torch.cuda.manual_seed_all(MODEL_INIT_SEED)
+        return _construct_policy(
+            backbone,
+            weights_dir,
+            device=device,
+            lora_rank=lora_rank,
+            score_batch_size=score_batch_size,
+            pins_path=pins_path,
+        )
+
+
+def _construct_policy(
+    backbone: str,
+    weights_dir: Path,
+    *,
+    device: str,
+    lora_rank: int,
+    score_batch_size: int,
+    pins_path: Path,
+) -> tuple[PIgGenPolicy | DPLMPolicy, PIgGenPolicy | DPLMPolicy, dict[str, torch.Tensor]]:
+    """Unseeded construction body of `load_trainable_policy` (call it only through that wrapper)."""
     if backbone == "piggen":
         policy = build_policy(
             "piggen",
@@ -569,15 +631,759 @@ def compact_open_space(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def run_emibetuzumab(args, policy, ref_policy, reset_state, out_dir: Path) -> dict[str, Any]:
-    data = load_emibetuzumab_panel(Path(args.emi_panel_json))
+# ------------------------------------------------------------------------------------------------
+# Custody: scientific fingerprint, sealed savepoints, resume validation and summary reconstruction
+# ------------------------------------------------------------------------------------------------
+
+FINGERPRINT_CONTRACT = "stage-a2-fingerprint/1"
+MANIFEST_SCHEMA = "stage-a2-run-manifest/1"
+SAVEPOINT_SCHEMA = "stage-a2-seed-savepoint/1"
+EMI_ZEROSHOT_SCHEMA = "stage-a2-emi-zeroshot/1"
+SUMMARY_SCHEMA = "stage-a2-generative-steering/1"
+
+MANIFEST_NAME = "run_manifest.json"
+EMI_ZEROSHOT_NAME = "emi_zeroshot.json"
+SUMMARY_NAME = "summary.json"
+_RUN_FILES = (MANIFEST_NAME, EMI_ZEROSHOT_NAME, SUMMARY_NAME)
+_SAVEPOINT_NAME = re.compile(r"^(emi|ym0693)_k([0-9]+)_seed([0-9]+)\.json$")
+_UNIT_PREFIX = {"emibetuzumab": "emi", "ym0693": "ym0693"}
+
+#: Independent method groups, in execution order. `dpo_fkl` also yields `dpo_fkl_sir` (one training run feeds both) and the two are
+#: committed together in ONE savepoint update. `zeroshot` is a per-seed group for YM_0693 only; the Emibetuzumab zero-shot baseline is
+#: one global document (`emi_zeroshot.json`).
+GROUP_ORDER = ("zeroshot", "sir", "dpo", "dpo_fkl", "rwr_fkl", "dpo_fkl_shuffled")
+_GROUP_METHODS = {
+    "zeroshot": ("zeroshot",),
+    "sir": ("sir",),
+    "dpo": ("dpo",),
+    "dpo_fkl": ("dpo_fkl", "dpo_fkl_sir"),
+    "rwr_fkl": ("rwr_fkl",),
+    "dpo_fkl_shuffled": ("dpo_fkl_shuffled",),
+}
+_PROBE_SELECTION_KEYS = ("best_C", "ridge_alpha_human", "ridge_alpha_mouse")
+_REQUESTS = ("human_selective", "cross_reactive")
+_LEGACY_HINT = "legacy, unbound, edited or corrupt files are never adopted; use a fresh --output-dir"
+
+#: Config keys echoed from the fingerprint payload into `summary["config"]`.
+_CONFIG_KEYS = (
+    "benchmark", "backbone", "objective_mode", "token_layout", "methods", "budgets", "seeds", "temperatures", "piggen_top_k",
+    "dplm_lora_rank", "dplm_sample_steps", "train_steps", "lr", "dpo_beta", "rwr_temperature", "fkl_weight", "fkl_samples",
+    "max_pairs", "train_batch_size", "forward_batch_size", "eval_batch_size", "max_grad_norm", "sir_reward_beta", "n_proposals",
+    "n_select", "n_open_samples", "model_init_seed",
+)
+
+
+def group_method_names(group: str, methods) -> list[str]:
+    """The requested methods that `group` yields (`dpo_fkl` yields `dpo_fkl_sir` too when both were requested)."""
+    return [name for name in _GROUP_METHODS[group] if name in methods]
+
+
+def requested_groups(benchmark: str, methods) -> list[str]:
+    """Canonically ordered groups a run must complete per `(k, seed)`; empty groups (nothing requested) are dropped."""
+    groups = [group for group in GROUP_ORDER if group_method_names(group, methods)]
+    if benchmark == "emibetuzumab":
+        groups = [group for group in groups if group != "zeroshot"]  # the global baseline is its own document
+    return groups
+
+
+def _require_int(name: str, value: Any, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"--{name.replace('_', '-')} must be an integer >= {minimum}, got {value!r}")
+    return value
+
+
+def _require_float(name: str, value: Any, *, strictly_positive: bool = True) -> float:
+    bad = isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+    if not bad:
+        bad = value <= 0 if strictly_positive else value < 0
+    if bad:
+        raise ValueError(f"--{name.replace('_', '-')} must be a finite number {'> 0' if strictly_positive else '>= 0'}, got {value!r}")
+    return float(value)
+
+
+def normalize_args(args: argparse.Namespace) -> argparse.Namespace:
+    """Validate the `run` arguments and resolve their defaults IN PLACE. Idempotent and pure: no file, model or CUDA access.
+
+    `objective_mode` defaults per backbone, `--piggen-top-k 0` means every block (`None`), `methods` becomes canonical
+    (`ALL_METHODS` order, deduplicated); budgets/seeds/temperatures keep the caller's order but must not repeat.
+    """
+    piggen = args.backbone == "piggen"
+    if args.objective_mode is None:
+        args.objective_mode = "exact_ar_full" if piggen else "masked_pll_edit"
+    allowed = PIGGEN_MODES if piggen else DPLM_MODES
+    if args.objective_mode not in allowed:
+        raise ValueError(f"objective mode {args.objective_mode!r} is not valid for backbone {args.backbone!r}; expected one of {sorted(allowed)}")
+    if args.piggen_top_k == 0:  # CLI convention: 0 = every transformer block
+        args.piggen_top_k = None
+    if args.piggen_top_k is not None:
+        _require_int("piggen_top_k", args.piggen_top_k, 1)
+
+    requested = list(args.methods)
+    unknown = sorted(set(requested) - set(ALL_METHODS))
+    if unknown or not requested:
+        raise ValueError(f"--methods must be a non-empty subset of {list(ALL_METHODS)}, got {requested!r}")
+    args.methods = [method for method in ALL_METHODS if method in set(requested)]
+
+    args.budgets = [_require_int("budgets", k, 1) for k in args.budgets]
+    args.seeds = [_require_int("seeds", seed, 0) for seed in args.seeds]
+    args.temperatures = [_require_float("temperatures", t) for t in args.temperatures]
+    for name, values in (("budgets", args.budgets), ("seeds", args.seeds), ("temperatures", args.temperatures)):
+        if not values or len(set(values)) != len(values):
+            raise ValueError(f"--{name} must be a non-empty list without repeats, got {values!r}")
+    if args.benchmark == "ym0693" and max(args.budgets) > YM0693_TRAIN_POOL:
+        raise ValueError(f"YM_0693 trains on at most {YM0693_TRAIN_POOL} labelled rows per seed; got budget {max(args.budgets)}")
+
+    for name, minimum in (
+        ("train_steps", 1), ("max_pairs", 1), ("train_batch_size", 1), ("forward_batch_size", 1), ("eval_batch_size", 1),
+        ("n_proposals", 1), ("n_select", 1), ("n_open_samples", 1), ("fkl_samples", 0), ("dplm_lora_rank", 1),
+        ("dplm_sample_steps", 1),
+    ):
+        _require_int(name, getattr(args, name), minimum)
+    for name in ("lr", "dpo_beta", "rwr_temperature", "max_grad_norm", "sir_reward_beta"):
+        _require_float(name, getattr(args, name))
+    _require_float("fkl_weight", args.fkl_weight, strictly_positive=False)
+    return args
+
+
+def code_revision() -> dict[str, Any]:
+    """`{"commit", "dirty"}` of the checkout (metadata only: the fingerprint binds the exact code bytes). `None` values if git is absent."""
+
+    def git(*arguments: str) -> str | None:
+        try:
+            done = subprocess.run(["git", *arguments], cwd=ROOT, capture_output=True, text=True, timeout=30, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    commit = git("rev-parse", "HEAD")
+    status = git("status", "--porcelain", "--untracked-files=no")
+    return {"commit": commit, "dirty": None if status is None else bool(status)}
+
+
+def source_digests() -> dict[str, str]:
+    """SHA-256 of this script and of every non-test `.py` file of the package, keyed by sorted repo-relative POSIX path."""
+    digests = {"scripts/run_stage_a2.py": sha256_file(Path(__file__).resolve())}
+    entries = []
+    for path in (ROOT / "src" / "smallAntibodyGen").rglob("*.py"):
+        relative = path.relative_to(ROOT)
+        if "tests" in relative.parts or "__pycache__" in relative.parts:
+            continue
+        entries.append((relative.as_posix(), path))
+    for name, path in sorted(entries, key=lambda entry: entry[0]):
+        digests[name] = sha256_file(path)
+    return digests
+
+
+def pinned_weights_identity(args: argparse.Namespace) -> dict[str, Any]:
+    """Repo, revision and per-file byte size + SHA-256 of the pinned weights: from `dplm_pins.json` or the p-IgGen manifest."""
+    if args.backbone == "piggen":
+        manifest = json.loads(PIGGEN_MANIFEST_PATH.read_text(encoding="utf-8"))
+        files = {
+            entry["relative_path"]: {"bytes": int(entry["size_bytes"]), "sha256": entry["sha256"]}
+            for entry in sorted(manifest["files"], key=lambda item: item["relative_path"])
+        }
+        return {"repo": PIGGEN_REPO, "revision": manifest["release_version"], "files": files}
+    pins = dplm_pins.load_pins(Path(args.pins_path))
+    entry = pins["variants"].get(args.backbone)
+    if not isinstance(entry, dict):
+        raise ValueError(f"the pins file pins no {args.backbone!r} variant")
+    files = {name: {"bytes": int(block["bytes"]), "sha256": block["sha256"]} for name, block in sorted(entry["files"].items())}
+    return {"repo": entry["repo"], "revision": entry["revision"], "files": files}
+
+
+def build_fingerprint_payload(args: argparse.Namespace, panel_sha256: str) -> dict[str, Any]:
+    """Everything that decides a result, computed BEFORE any model loads.
+
+    `forward_batch_size` and `eval_batch_size` are deliberately part of it: `DPLMPolicy.sample()` and `sir_sample` chunk their RNG
+    draws by batch size, so a different chunking is a different seeded execution and a resume must not silently change it. Knobs
+    that do not apply to the backbone (`piggen_top_k` for DPLM, LoRA rank / sample steps for p-IgGen) are `None`, so an irrelevant
+    default never changes the fingerprint. Device and paths are excluded: a resume may move between GPUs and directories.
+    """
+    piggen = args.backbone == "piggen"
+    return {
+        "contract_version": FINGERPRINT_CONTRACT,
+        "source_digests": source_digests(),
+        "benchmark": args.benchmark,
+        "panel_sha256": panel_sha256,
+        "backbone": args.backbone,
+        "pinned_weights": pinned_weights_identity(args),
+        "objective_mode": args.objective_mode,
+        "token_layout": "1+VH+VL+2" if piggen else "single_eos",
+        "dplm_lora_rank": None if piggen else int(args.dplm_lora_rank),
+        "piggen_top_k": int(args.piggen_top_k) if piggen and args.piggen_top_k is not None else None,
+        "model_init_seed": MODEL_INIT_SEED,
+        "methods": list(args.methods),
+        "budgets": [int(k) for k in args.budgets],
+        "seeds": [int(seed) for seed in args.seeds],
+        "temperatures": [float(t) for t in args.temperatures],
+        "dplm_sample_steps": None if piggen else int(args.dplm_sample_steps),
+        "train_steps": int(args.train_steps),
+        "lr": float(args.lr),
+        "dpo_beta": float(args.dpo_beta),
+        "rwr_temperature": float(args.rwr_temperature),
+        "fkl_weight": float(args.fkl_weight),
+        "fkl_samples": int(args.fkl_samples),
+        "max_pairs": int(args.max_pairs),
+        "train_batch_size": int(args.train_batch_size),
+        "max_grad_norm": float(args.max_grad_norm),
+        "n_proposals": int(args.n_proposals),
+        "n_select": int(args.n_select),
+        "sir_reward_beta": float(args.sir_reward_beta),
+        "n_open_samples": int(args.n_open_samples),
+        "forward_batch_size": int(args.forward_batch_size),
+        "eval_batch_size": int(args.eval_batch_size),
+    }
+
+
+def hardware_metadata(device: str) -> dict[str, Any]:
+    """Device, GPU name, tier, memory and torch version of THIS process. Never a path, a credential or an environment dump.
+
+    ``gpu_tier`` is the helpers' classification of the name and capacity (``cpu`` off CUDA); ``total_memory_bytes`` is the device's
+    total memory, ``None`` on CPU.
+    """
+    target = torch.device(device)
+    on_cuda = target.type == "cuda" and torch.cuda.is_available()
+    gpu_name, total_memory = "cpu", None
+    if on_cuda:
+        gpu_name = str(torch.cuda.get_device_name(target))
+        total_memory = int(torch.cuda.get_device_properties(target).total_memory)
+    return {
+        "device": str(device),
+        "gpu_name": gpu_name,
+        "gpu_tier": classify_gpu_tier(on_cuda, gpu_name if on_cuda else None, total_memory),
+        "total_memory_bytes": total_memory,
+        "torch_version": str(torch.__version__),
+    }
+
+
+def execution_block(args: argparse.Namespace, *, started_utc: str, group_seconds: float, setup_seconds: float) -> dict[str, Any]:
+    """Execution metadata of one completed unit. Written once, when the unit completes; a resume never rewrites it."""
+    return {
+        **hardware_metadata(args.device),
+        "started_utc": started_utc,
+        "completed_utc": utc_now(),
+        "elapsed_seconds": round(float(group_seconds), 2),
+        "setup_seconds": round(float(setup_seconds), 2),
+    }
+
+
+def unit_elapsed_seconds(executions: dict[str, Any]) -> float:
+    """Compute seconds of a unit: its groups' own time plus the setup time charged to them (canonical order, so it is reproducible)."""
+    return round(
+        sum(float(executions[group]["elapsed_seconds"]) + float(executions[group]["setup_seconds"]) for group in GROUP_ORDER if group in executions),
+        2,
+    )
+
+
+class GroupClock:
+    """Times one `(k, seed)` unit. Setup (draw, probe fit, preference pairs) is charged to the first group this session commits;
+    each group is timed from the previous commit, so savepoint I/O is never charged to the next group."""
+
+    def __init__(self) -> None:
+        self._unit_started = time.perf_counter()
+        self._mark = self._unit_started
+        self._setup = 0.0
+        self._started_utc = utc_now()
+
+    def setup_done(self) -> None:
+        self._mark = time.perf_counter()
+        self._setup = self._mark - self._unit_started
+        self._started_utc = utc_now()
+
+    def lap(self) -> dict[str, Any]:
+        timing = {"started_utc": self._started_utc, "group_seconds": time.perf_counter() - self._mark, "setup_seconds": self._setup}
+        self._setup = 0.0
+        return timing
+
+    def restart(self) -> None:
+        self._mark = time.perf_counter()
+        self._started_utc = utc_now()
+
+
+@dataclass
+class RunPlan:
+    """Everything `prepare_run` established before any model exists: validated arguments, the panel, the fingerprint and the
+    validated contents of `--output-dir`. `pending_work` and the benchmark runners work from it."""
+
+    args: argparse.Namespace
+    out_dir: Path
+    data: dict[str, Any]
+    panel_sha256: str
+    fingerprint: str
+    fingerprint_payload: dict[str, Any]
+    requested_groups: list[str]
+    manifest: dict[str, Any] | None = None
+    emi_zeroshot: dict[str, Any] | None = None
+    savepoints: dict[tuple[int, int], dict[str, Any]] = field(default_factory=dict)
+
+
+def _unit_filename(benchmark: str, k: int, seed: int) -> str:
+    return f"{_UNIT_PREFIX[benchmark]}_k{k}_seed{seed}.json"
+
+
+def _read_bound_document(path: Path, schema: str, fingerprint: str) -> dict[str, Any]:
+    """A committed document that is strict JSON, of the expected schema, validly sealed and bound to THIS fingerprint."""
+    try:
+        document = strict_json_loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:  # JSONDecodeError and UnicodeDecodeError are ValueErrors
+        raise ValueError(f"{path.name} cannot be read as strict JSON ({type(error).__name__}); {_LEGACY_HINT}") from error
+    if not isinstance(document, dict) or document.get("schema") != schema:
+        found = document.get("schema") if isinstance(document, dict) else type(document).__name__
+        raise ValueError(f"{path.name} has schema {found!r}, expected {schema!r}; {_LEGACY_HINT}")
+    if not has_valid_seal(document):
+        raise ValueError(f"{path.name} is not validly sealed; {_LEGACY_HINT}")
+    if document.get("scientific_fingerprint") != fingerprint:
+        raise ValueError(
+            f"{path.name} is bound to scientific fingerprint {document.get('scientific_fingerprint')!r}, not the current "
+            f"{fingerprint!r} (different code, panel, weights or settings); use a fresh --output-dir"
+        )
+    return document
+
+
+def _require_mapping(owner: str, container: Any, key: str) -> dict[str, Any]:
+    value = container.get(key) if isinstance(container, dict) else None
+    if not isinstance(value, dict) or not value:
+        raise ValueError(f"{owner}: {key!r} is missing or empty")
+    return value
+
+
+def _require_number(owner: str, container: Any, key: str) -> float:
+    value = container.get(key) if isinstance(container, dict) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{owner}: {key!r} is missing or not a finite number")
+    return float(value)
+
+
+def _require_requests(owner: str, container: Any, key: str) -> dict[str, Any]:
+    block = _require_mapping(owner, container, key)
+    if sorted(block) != sorted(_REQUESTS) or any(value is None or value == {} for value in block.values()):
+        raise ValueError(f"{owner}: {key!r} must hold a non-empty result for each of {list(_REQUESTS)}")
+    return block
+
+
+_FIELD_CHECKS = {"map": _require_mapping, "number": _require_number, "requests": _require_requests}
+_EMI_TRAINED = (("elapsed_seconds", "number"), ("train_summary", "map"), ("closed_panel", "map"), ("open_space", "map"))
+_YM_TRAINED = (
+    ("elapsed_seconds", "number"), ("train_summaries", "requests"), ("closed_panel", "map"), ("open_space", "requests"),
+    ("request_divergence", "map"),
+)
+#: Result fields a completed method must carry, per benchmark. A savepoint missing any of them is refused, not trusted.
+_METHOD_FIELDS = {
+    "emibetuzumab": {
+        "sir": (("sir_summary", "map"), ("closed_panel", "map"), ("open_space", "map")),
+        "dpo": _EMI_TRAINED,
+        "dpo_fkl": _EMI_TRAINED,
+        "rwr_fkl": _EMI_TRAINED,
+        "dpo_fkl_shuffled": _EMI_TRAINED,
+        "dpo_fkl_sir": (("sir_summary", "map"), ("closed_panel", "map"), ("open_space", "map")),
+    },
+    "ym0693": {
+        "zeroshot": (("closed_panel", "map"),),
+        "sir": (("sir_ess_total", "requests"), ("sir_ess_cond", "requests"), ("closed_panel", "map"), ("request_divergence", "map")),
+        "dpo": _YM_TRAINED,
+        "dpo_fkl": _YM_TRAINED,
+        "rwr_fkl": _YM_TRAINED,
+        "dpo_fkl_shuffled": _YM_TRAINED,
+        "dpo_fkl_sir": (("closed_panel", "map"), ("request_divergence", "map")),
+    },
+}
+
+
+def _check_method(owner: str, benchmark: str, name: str, block: Any) -> None:
+    spec = _METHOD_FIELDS[benchmark].get(name)
+    if spec is None:
+        raise ValueError(f"{owner}: unknown method {name!r}")
+    for key, kind in spec:
+        _FIELD_CHECKS[kind](f"{owner}: method {name!r}", block, key)
+
+
+def _check_execution(owner: str, block: Any) -> None:
+    if not isinstance(block, dict):
+        raise ValueError(f"{owner}: execution metadata is missing")
+    for key in ("device", "gpu_name", "gpu_tier", "torch_version", "started_utc", "completed_utc"):
+        if not isinstance(block.get(key), str) or not block[key]:
+            raise ValueError(f"{owner}: execution metadata lacks {key!r}")
+    if "total_memory_bytes" not in block:
+        raise ValueError(f"{owner}: execution metadata lacks 'total_memory_bytes'")
+    memory = block["total_memory_bytes"]
+    if memory is not None and (type(memory) is not int or memory < 0):
+        raise ValueError(f"{owner}: execution metadata 'total_memory_bytes' must be a non-negative integer or null, not {memory!r}")
+    try:
+        completed = datetime.datetime.fromisoformat(block["completed_utc"])
+    except ValueError:
+        completed = None
+    if completed is None or completed.tzinfo is None:  # the summary timestamp is the latest of these: they must be comparable
+        raise ValueError(f"{owner}: execution metadata 'completed_utc' is not a timezone-aware ISO-8601 timestamp")
+    for key in ("elapsed_seconds", "setup_seconds"):
+        if _require_number(owner, block, key) < 0:
+            raise ValueError(f"{owner}: execution metadata {key!r} is negative")
+
+
+def _check_identity(owner: str, document: dict[str, Any], expected: dict[str, Any]) -> None:
+    for key, value in expected.items():
+        if document.get(key) != value:
+            raise ValueError(f"{owner}: {key!r} is {document.get(key)!r}, expected {value!r}; {_LEGACY_HINT}")
+
+
+def _validate_manifest(manifest: dict[str, Any], args: argparse.Namespace, panel_sha256: str) -> None:
+    _check_identity(MANIFEST_NAME, manifest, {"benchmark": args.benchmark, "backbone": args.backbone, "panel_sha256": panel_sha256})
+    payload = manifest.get("scientific_fingerprint_payload")
+    if not isinstance(payload, dict) or canonical_sha256(payload) != manifest.get("scientific_fingerprint"):
+        raise ValueError(f"{MANIFEST_NAME}: the recorded fingerprint payload does not reproduce its fingerprint; {_LEGACY_HINT}")
+    for key in ("code_revision", "execution_metadata"):
+        if not isinstance(manifest.get(key), dict):
+            raise ValueError(f"{MANIFEST_NAME}: {key!r} is missing")
+
+
+def _validate_emi_zeroshot(document: dict[str, Any], args: argparse.Namespace, panel_sha256: str) -> None:
+    _check_identity(EMI_ZEROSHOT_NAME, document, {"benchmark": "emibetuzumab", "backbone": args.backbone, "panel_sha256": panel_sha256})
+    zeroshot = _require_mapping(EMI_ZEROSHOT_NAME, document, "zeroshot")
+    _require_mapping(EMI_ZEROSHOT_NAME, zeroshot, "closed_panel")
+    _require_mapping(EMI_ZEROSHOT_NAME, zeroshot, "open_space")
+    _check_execution(EMI_ZEROSHOT_NAME, document.get("execution_metadata"))
+
+
+def _validate_unit(
+    document: dict[str, Any], *, args: argparse.Namespace, panel_sha256: str, groups: list[str], k: int, seed: int
+) -> None:
+    owner = _unit_filename(args.benchmark, k, seed)
+    _check_identity(
+        owner, document,
+        {"benchmark": args.benchmark, "backbone": args.backbone, "k": k, "seed": seed, "panel_sha256": panel_sha256,
+         "requested_groups": groups},
+    )
+    completed = document.get("completed_groups")
+    if not isinstance(completed, list) or not completed or completed != [g for g in groups if g in completed]:
+        raise ValueError(f"{owner}: 'completed_groups' must be a non-empty, canonically ordered subset of {groups}")
+    if document.get("complete") != (completed == groups):
+        raise ValueError(f"{owner}: 'complete' contradicts 'completed_groups'")
+    executions = document.get("execution_metadata")
+    if not isinstance(executions, dict) or sorted(executions) != sorted(completed):
+        raise ValueError(f"{owner}: 'execution_metadata' must describe exactly the completed groups")
+    for group in completed:
+        _check_execution(f"{owner}: group {group!r}", executions[group])
+    methods = document.get("methods")
+    expected_methods = {name for group in completed for name in group_method_names(group, args.methods)}
+    if not isinstance(methods, dict) or set(methods) != expected_methods:
+        raise ValueError(f"{owner}: 'methods' must hold exactly {sorted(expected_methods)}")
+    for name in sorted(expected_methods):
+        _check_method(owner, args.benchmark, name, methods[name])
+    _require_mapping(owner, document, "probe_meta")
+    if _require_number(owner, document, "elapsed_seconds") != unit_elapsed_seconds(executions):
+        raise ValueError(f"{owner}: 'elapsed_seconds' does not equal the sum of its groups' recorded times")
+
+
+def inspect_output_dir(
+    args: argparse.Namespace, *, out_dir: Path, fingerprint: str, panel_sha256: str, groups: list[str], resume: bool
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[tuple[int, int], dict[str, Any]]]:
+    """Validate what is committed under `out_dir` against THIS run. Read-only. Returns `(manifest, emi_zeroshot, savepoints)`.
+
+    Without `--resume` any committed file is an error (committed work is never clobbered). With `--resume` every committed file must be
+    strict JSON, sealed, bound to this fingerprint, shaped as expected and part of this run's matrix; anything else is refused.
+    """
+    if out_dir.exists() and not out_dir.is_dir():
+        raise ValueError(f"--output-dir {out_dir.name!r} exists and is not a directory")
+    present = []
+    if out_dir.is_dir():
+        present = sorted(
+            (path for path in out_dir.iterdir() if path.is_file() and (path.name in _RUN_FILES or _SAVEPOINT_NAME.match(path.name))),
+            key=lambda path: path.name,
+        )
+    if not present:
+        return None, None, {}
+    if not resume:
+        listed = ", ".join(path.name for path in present[:5]) + (" ..." if len(present) > 5 else "")
+        raise ValueError(
+            f"--output-dir already holds committed Stage A2 work ({listed}); pass --resume to continue it or use a fresh "
+            "--output-dir (committed work is never overwritten and unbound files are never accepted)"
+        )
+    names = {path.name for path in present}
+    if MANIFEST_NAME not in names:
+        raise ValueError(f"--output-dir holds Stage A2 files but no {MANIFEST_NAME}; {_LEGACY_HINT}")
+    manifest = _read_bound_document(out_dir / MANIFEST_NAME, MANIFEST_SCHEMA, fingerprint)
+    _validate_manifest(manifest, args, panel_sha256)
+
+    emi_zeroshot = None
+    if EMI_ZEROSHOT_NAME in names:
+        if args.benchmark != "emibetuzumab":
+            raise ValueError(f"{EMI_ZEROSHOT_NAME} does not belong to a {args.benchmark} run; {_LEGACY_HINT}")
+        emi_zeroshot = _read_bound_document(out_dir / EMI_ZEROSHOT_NAME, EMI_ZEROSHOT_SCHEMA, fingerprint)
+        _validate_emi_zeroshot(emi_zeroshot, args, panel_sha256)
+
+    matrix = {(k, seed) for k in args.budgets for seed in args.seeds}
+    savepoints: dict[tuple[int, int], dict[str, Any]] = {}
+    for path in present:
+        match = _SAVEPOINT_NAME.match(path.name)
+        if match is None:
+            continue
+        prefix, k, seed = match.group(1), int(match.group(2)), int(match.group(3))
+        if prefix != _UNIT_PREFIX[args.benchmark] or (k, seed) not in matrix or path.name != _unit_filename(args.benchmark, k, seed):
+            raise ValueError(
+                f"{path.name} is not part of this run's matrix ({args.benchmark}, budgets {args.budgets}, seeds {args.seeds}); {_LEGACY_HINT}"
+            )
+        document = _read_bound_document(path, SAVEPOINT_SCHEMA, fingerprint)
+        _validate_unit(document, args=args, panel_sha256=panel_sha256, groups=groups, k=k, seed=seed)
+        savepoints[(k, seed)] = document
+
+    if SUMMARY_NAME in names:  # a valid summary is simply rebuilt; an unbound or corrupt one marks a legacy directory
+        _read_bound_document(out_dir / SUMMARY_NAME, SUMMARY_SCHEMA, fingerprint)
+    return manifest, emi_zeroshot, savepoints
+
+
+def prepare_run(args: argparse.Namespace) -> RunPlan:
+    """All pre-model validation, read-only: arguments, panel, fingerprint, and the committed contents of `--output-dir`.
+
+    Nothing here loads a model, touches CUDA or writes a file, so a refusal costs nothing and a preflight can call it freely.
+    """
+    normalize_args(args)
+    if args.benchmark == "emibetuzumab":
+        if not args.emi_panel_json:
+            raise ValueError("--emi-panel-json is required for --benchmark emibetuzumab")
+        data = load_emibetuzumab_panel(Path(args.emi_panel_json))
+        capacity = len(data["train_seqs"])
+    else:
+        if not args.ym0693_parquet:
+            raise ValueError("--ym0693-parquet is required for --benchmark ym0693")
+        data = load_ym0693_panel(Path(args.ym0693_parquet))
+        capacity = YM0693_TRAIN_POOL
+    if max(args.budgets) > capacity:
+        raise ValueError(f"budget {max(args.budgets)} exceeds the {capacity} training rows available for {args.benchmark}")
+    payload = build_fingerprint_payload(args, data["panel_sha256"])
+    fingerprint = canonical_sha256(payload)
+    groups = requested_groups(args.benchmark, args.methods)
+    out_dir = Path(args.output_dir)
+    manifest, emi_zeroshot, savepoints = inspect_output_dir(
+        args, out_dir=out_dir, fingerprint=fingerprint, panel_sha256=data["panel_sha256"], groups=groups, resume=bool(getattr(args, "resume", False))
+    )
+    return RunPlan(
+        args=args, out_dir=out_dir, data=data, panel_sha256=data["panel_sha256"], fingerprint=fingerprint,
+        fingerprint_payload=payload, requested_groups=groups, manifest=manifest, emi_zeroshot=emi_zeroshot, savepoints=savepoints,
+    )
+
+
+def pending_work(plan: RunPlan) -> dict[str, Any]:
+    """What is still to compute: `units` maps each incomplete `(k, seed)` to its missing groups (budgets x seeds order);
+    `zeroshot` is True while the global Emibetuzumab baseline is missing."""
+    units: dict[tuple[int, int], list[str]] = {}
+    for k in plan.args.budgets:
+        for seed in plan.args.seeds:
+            saved = plan.savepoints.get((k, seed))
+            done = set(saved["completed_groups"]) if saved else set()
+            missing = [group for group in plan.requested_groups if group not in done]
+            if missing:
+                units[(k, seed)] = missing
+    return {"units": units, "zeroshot": plan.args.benchmark == "emibetuzumab" and plan.emi_zeroshot is None}
+
+
+def _write_sealed(path: Path, body: dict[str, Any]) -> dict[str, Any]:
+    """Normalise through strict JSON (tuples to lists, numpy floats to floats), seal, and publish atomically.
+
+    Returns the sealed document exactly as a later reader will see it, so an in-memory copy and a reloaded copy never differ.
+    """
+    normalized = strict_json_loads(json.dumps(body, allow_nan=False, sort_keys=True))
+    sealed = seal_document(normalized)
+    atomic_json(path, sealed)
+    return sealed
+
+
+def write_manifest(plan: RunPlan) -> None:
+    """Create `run_manifest.json` once (a resumed run never rewrites it, so the first session's metadata is never relabelled)."""
+    plan.manifest = _write_sealed(
+        plan.out_dir / MANIFEST_NAME,
+        {
+            "schema": MANIFEST_SCHEMA,
+            "scientific_fingerprint": plan.fingerprint,
+            "scientific_fingerprint_payload": plan.fingerprint_payload,
+            "benchmark": plan.args.benchmark,
+            "backbone": plan.args.backbone,
+            "panel_sha256": plan.panel_sha256,
+            "code_revision": code_revision(),
+            "created_utc": utc_now(),
+            "execution_metadata": hardware_metadata(plan.args.device),
+        },
+    )
+
+
+def commit_emi_zeroshot(plan: RunPlan, zeroshot: dict[str, Any], *, started_utc: str, seconds: float) -> None:
+    plan.emi_zeroshot = _write_sealed(
+        plan.out_dir / EMI_ZEROSHOT_NAME,
+        {
+            "schema": EMI_ZEROSHOT_SCHEMA,
+            "scientific_fingerprint": plan.fingerprint,
+            "benchmark": plan.args.benchmark,
+            "backbone": plan.args.backbone,
+            "panel_sha256": plan.panel_sha256,
+            "zeroshot": zeroshot,
+            "execution_metadata": execution_block(plan.args, started_utc=started_utc, group_seconds=seconds, setup_seconds=0.0),
+        },
+    )
+    release_cuda_memory()
+
+
+def check_probe_consistency(plan: RunPlan, k: int, seed: int, probe_meta: dict[str, Any]) -> None:
+    """A resumed unit refits its probe (the scorer is not serialisable). The discrete selections (`best_C`, ridge alphas) must match
+    what the unit's first session recorded; otherwise groups of one unit would be steered by different probes."""
+    saved = plan.savepoints.get((k, seed))
+    if saved is None:
+        return
+    for key in _PROBE_SELECTION_KEYS:
+        if key in saved["probe_meta"] and saved["probe_meta"][key] != probe_meta.get(key):
+            raise RuntimeError(
+                f"k={k} seed={seed}: the refitted probe selected {key}={probe_meta.get(key)!r} but the committed unit recorded "
+                f"{saved['probe_meta'][key]!r}; refusing to mix groups steered by different probes (use a fresh --output-dir)"
+            )
+
+
+def commit_group(
+    plan: RunPlan, k: int, seed: int, group: str, produced: dict[str, Any], probe_meta: dict[str, Any], clock: GroupClock
+) -> None:
+    """Atomically add one finished method group to the `(k, seed)` savepoint.
+
+    `produced` is the session's `methods` dict; exactly the methods this group yields are taken from it, so a group whose code path
+    forgot one fails loudly here instead of committing a hole. A reused unit keeps its original `probe_meta` and group metadata.
+    """
+    args = plan.args
+    names = group_method_names(group, args.methods)
+    missing = [name for name in names if name not in produced]
+    if missing:
+        raise RuntimeError(f"group {group!r} did not produce {missing}")
+    timing = clock.lap()
+    execution = execution_block(
+        args, started_utc=timing["started_utc"], group_seconds=timing["group_seconds"], setup_seconds=timing["setup_seconds"]
+    )
+    saved = plan.savepoints.get((k, seed))
+    if saved is None:
+        unit: dict[str, Any] = {
+            "schema": SAVEPOINT_SCHEMA,
+            "scientific_fingerprint": plan.fingerprint,
+            "benchmark": args.benchmark,
+            "backbone": args.backbone,
+            "k": k,
+            "seed": seed,
+            "panel_sha256": plan.panel_sha256,
+            "requested_groups": list(plan.requested_groups),
+            "probe_meta": probe_meta,
+            "methods": {},
+            "execution_metadata": {},
+        }
+    else:
+        unit = copy.deepcopy({key: value for key, value in saved.items() if key != "sha256"})
+    unit["methods"].update({name: produced[name] for name in names})
+    unit["execution_metadata"][group] = execution
+    unit["completed_groups"] = [g for g in plan.requested_groups if g in unit["execution_metadata"]]
+    unit["complete"] = unit["completed_groups"] == unit["requested_groups"]
+    unit["elapsed_seconds"] = unit_elapsed_seconds(unit["execution_metadata"])
+    plan.savepoints[(k, seed)] = _write_sealed(plan.out_dir / _unit_filename(args.benchmark, k, seed), unit)
+    clock.restart()
+    release_cuda_memory()  # between method groups, never inside a training step
+
+
+def build_summary(plan: RunPlan, *, session_elapsed_seconds: float) -> dict[str, Any]:
+    """`summary.json` rebuilt purely from the validated savepoints, in stable order (budgets, seeds, canonical methods).
+
+    Per-unit execution metadata is carried over verbatim, so a unit reused on another GPU keeps the hardware it really ran on.
+    `elapsed_seconds` is the compute recorded by the completed units; `session_elapsed_seconds` is only this process's wall clock.
+
+    `generated_utc` is DERIVED, not read from the clock: it is the latest `completed_utc` among the committed unit and zero-shot
+    execution blocks, so rebuilding the summary from the same savepoints yields the same document (and the same seal) whenever the
+    only thing that differs is `session_elapsed_seconds`.
+    """
+    args = plan.args
+    runs_by_budget: dict[str, Any] = {}
+    environments: set[str] = set()
+    completed_utcs: list[str] = []
+    compute_seconds = 0.0
+    zeroshot_block = None
+    if args.benchmark == "emibetuzumab":
+        if plan.emi_zeroshot is None:
+            raise RuntimeError("cannot summarise: the Emibetuzumab zero-shot baseline is not complete")
+        zeroshot_block = plan.emi_zeroshot
+        compute_seconds += float(zeroshot_block["execution_metadata"]["elapsed_seconds"])
+        environments.add(_environment_key(zeroshot_block["execution_metadata"]))
+        completed_utcs.append(zeroshot_block["execution_metadata"]["completed_utc"])
+    for k in args.budgets:
+        runs_by_budget[str(k)] = {}
+        for seed in args.seeds:
+            unit = plan.savepoints.get((k, seed))
+            if unit is None:
+                if plan.requested_groups:
+                    raise RuntimeError(f"cannot summarise: k={k} seed={seed} has no committed savepoint")
+                continue
+            if not unit["complete"]:
+                raise RuntimeError(f"cannot summarise: k={k} seed={seed} is incomplete ({unit['completed_groups']} of {unit['requested_groups']})")
+            runs_by_budget[str(k)][str(seed)] = {
+                "probe_meta": unit["probe_meta"],
+                "methods": {name: unit["methods"][name] for name in ALL_METHODS if name in unit["methods"]},
+                "elapsed_seconds": unit["elapsed_seconds"],
+                "execution_metadata": {
+                    group: unit["execution_metadata"][group] for group in GROUP_ORDER if group in unit["execution_metadata"]
+                },
+            }
+            compute_seconds += float(unit["elapsed_seconds"])
+            environments.update(_environment_key(block) for block in unit["execution_metadata"].values())
+            completed_utcs.extend(block["completed_utc"] for block in unit["execution_metadata"].values())
+
+    result: dict[str, Any] = {"benchmark": args.benchmark, "panel_sha256": plan.panel_sha256}
+    if zeroshot_block is not None:
+        result["zeroshot"] = zeroshot_block["zeroshot"]
+    result["runs_by_budget"] = runs_by_budget
+
+    listed = [json.loads(key) for key in sorted(environments)]
+    only = listed[0] if len(listed) == 1 else {key: "mixed" for key in _ENVIRONMENT_KEYS}
+    if completed_utcs:
+        generated_utc = max(completed_utcs, key=datetime.datetime.fromisoformat)  # validated tz-aware by _check_execution
+    else:  # nothing was computed at all: fall back to the manifest's creation time, and only then to the clock
+        generated_utc = (plan.manifest or {}).get("created_utc") or utc_now()
+    summary: dict[str, Any] = {
+        "schema": SUMMARY_SCHEMA,
+        "scientific_fingerprint": plan.fingerprint,
+        "generated_utc": generated_utc,
+        "elapsed_seconds": round(compute_seconds, 2),
+        "session_elapsed_seconds": round(float(session_elapsed_seconds), 2),
+        "code_revision": (plan.manifest or {}).get("code_revision") or code_revision(),
+        "hardware": {**only, "environments": listed},
+        "config": {**{key: copy.deepcopy(plan.fingerprint_payload[key]) for key in _CONFIG_KEYS}, "scientific_fingerprint": plan.fingerprint},
+        "result": result,
+    }
+    if zeroshot_block is not None:
+        summary["zeroshot_execution_metadata"] = zeroshot_block["execution_metadata"]
+    return summary
+
+
+#: What identifies an execution environment in `summary.json`: the same fields `hardware_metadata` records and `_check_execution` requires.
+_ENVIRONMENT_KEYS = ("device", "gpu_name", "gpu_tier", "total_memory_bytes", "torch_version")
+
+
+def _environment_key(execution: dict[str, Any]) -> str:
+    return json.dumps({key: execution[key] for key in _ENVIRONMENT_KEYS}, sort_keys=True)
+
+
+def write_summary(plan: RunPlan, *, session_elapsed_seconds: float) -> dict[str, Any]:
+    sealed = _write_sealed(plan.out_dir / SUMMARY_NAME, build_summary(plan, session_elapsed_seconds=session_elapsed_seconds))
+    print(
+        f"Wrote Stage A2 summary to {plan.out_dir / SUMMARY_NAME} "
+        f"({sealed['elapsed_seconds']}s of recorded compute, {sealed['session_elapsed_seconds']}s this session)",
+        flush=True,
+    )
+    return sealed
+
+
+# ------------------------------------------------------------------------------------------------
+# Emibetuzumab & YM_0693 Stage A2 execution (one method group at a time, committed atomically)
+# ------------------------------------------------------------------------------------------------
+
+
+def run_emibetuzumab(plan: RunPlan, pending: dict[str, Any], policy, ref_policy, reset_state) -> None:
+    args, data = plan.args, plan.data
     template = data["template"]
     test_seqs = data["test_seqs"]
     mode = args.objective_mode
     sample_steps = args.dplm_sample_steps if isinstance(policy, DPLMPolicy) else None
     temps = [float(t) for t in args.temperatures]
 
-    # Reference closed-panel scores & reference open-space samples (computed ONCE!)
+    # Reference closed-panel scores & reference open-space samples (computed ONCE per session; every unit needs them)
+    t_reference = time.perf_counter()
+    reference_started_utc = utc_now()
     ref_test_scores = score_panel_detached(ref_policy, test_seqs, mode=mode, batch_size=args.eval_batch_size)
     ref_open = ref_policy.sample(
         template,
@@ -589,30 +1395,42 @@ def run_emibetuzumab(args, policy, ref_policy, reset_state, out_dir: Path) -> di
         batch_size=args.eval_batch_size,
     )
 
-    # Zero-shot baseline (independent of k/seed)
-    zeroshot_closed = evaluate_closed_panel_boltzmann(
-        test_seqs,
-        {"cmet": ref_test_scores},
-        {"cmet": ref_test_scores},
-        {"cmet": data["test_requested"]},
-        temperatures=temps,
-        downstream_labels=data["test_downstream"],
-        top_ks=(20, 50, 100),
-        assay_metadata=data["assay_metadata"],
-    )
-    zeroshot_open = evaluate_open_space_samples(
-        ref_open,
-        template,
-        train_sequences=[],
-        ref_policy=ref_policy,
-        reference_samples=ref_open,
-        batch_size=args.eval_batch_size,
-    )
+    # Zero-shot baseline (independent of k/seed): committed once as its own document, never recomputed over a verified one
+    if pending["zeroshot"]:
+        zeroshot_closed = evaluate_closed_panel_boltzmann(
+            test_seqs,
+            {"cmet": ref_test_scores},
+            {"cmet": ref_test_scores},
+            {"cmet": data["test_requested"]},
+            temperatures=temps,
+            downstream_labels=data["test_downstream"],
+            top_ks=(20, 50, 100),
+            assay_metadata=data["assay_metadata"],
+        )
+        zeroshot_open = evaluate_open_space_samples(
+            ref_open,
+            template,
+            train_sequences=[],
+            ref_policy=ref_policy,
+            reference_samples=ref_open,
+            batch_size=args.eval_batch_size,
+        )
+        commit_emi_zeroshot(
+            plan,
+            {
+                "closed_panel": compact_closed_panel(zeroshot_closed, is_two_request=False),
+                "open_space": compact_open_space(zeroshot_open),
+            },
+            started_utc=reference_started_utc,
+            seconds=time.perf_counter() - t_reference,
+        )
 
-    runs_by_budget: dict[str, Any] = {}
     for k in args.budgets:
-        runs_by_budget[str(k)] = {}
         for seed in args.seeds:
+            groups = pending["units"].get((k, seed))
+            if not groups:
+                continue  # fully committed in an earlier session: reused as-is
+            clock = GroupClock()
             t_seed = time.perf_counter()
             rng = np.random.default_rng(10000 + 97 * seed + k)
             idx = rng.choice(len(data["train_seqs"]), size=k, replace=False)
@@ -634,10 +1452,12 @@ def run_emibetuzumab(args, policy, ref_policy, reset_state, out_dir: Path) -> di
             # Pre-score held-out test panel with the Stage A1 probe for closed-panel SIR tilt reference
             probe_test_scores = torch.tensor(scorer(test_seqs), dtype=torch.float64)
 
+            check_probe_consistency(plan, k, seed, probe_meta)
             seed_out: dict[str, Any] = {"probe_meta": probe_meta, "methods": {}}
+            clock.setup_done()
 
             # 1. Inference-time SIR on frozen ref_policy
-            if "sir" in args.methods:
+            if "sir" in groups:
                 sir_res = sir_sample(
                     ref_policy,
                     template,
@@ -689,6 +1509,7 @@ def run_emibetuzumab(args, policy, ref_policy, reset_state, out_dir: Path) -> di
                     "closed_panel": compact_closed_panel(cp_sir, is_two_request=False),
                     "open_space": compact_open_space(os_sir),
                 }
+                commit_group(plan, k, seed, "sir", seed_out["methods"], probe_meta, clock)
 
             # 2. Weight-space methods: dpo, dpo_fkl (+ dpo_fkl_sir), rwr_fkl, dpo_fkl_shuffled
             trained_specs = [
@@ -698,7 +1519,7 @@ def run_emibetuzumab(args, policy, ref_policy, reset_state, out_dir: Path) -> di
                 ("dpo_fkl_shuffled", "dpo_fkl", shuf_pairs, None, args.fkl_weight),
             ]
             for label, method_name, use_pairs, use_rewards, use_fkl in trained_specs:
-                if label not in args.methods and not (label == "dpo_fkl" and "dpo_fkl_sir" in args.methods):
+                if label not in groups:  # not requested, or already committed by an earlier session
                     continue
                 reset_policy_weights(policy, reset_state)
                 t0 = time.perf_counter()
@@ -816,28 +1637,18 @@ def run_emibetuzumab(args, policy, ref_policy, reset_state, out_dir: Path) -> di
                         "closed_panel": compact_closed_panel(cp_post, is_two_request=False),
                         "open_space": compact_open_space(os_post),
                     }
+                # One atomic savepoint update: `dpo_fkl` and `dpo_fkl_sir` (when requested) commit together
+                commit_group(plan, k, seed, label, seed_out["methods"], probe_meta, clock)
 
-            seed_out["elapsed_seconds"] = round(time.perf_counter() - t_seed, 2)
-            runs_by_budget[str(k)][str(seed)] = seed_out
-            print(f"[Emibetuzumab | {args.backbone} | k={k} | seed={seed}] done in {seed_out['elapsed_seconds']}s", flush=True)
-            # Incremental savepoint after every seed
-            (out_dir / f"emi_k{k}_seed{seed}.json").write_text(
-                json.dumps(seed_out, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+            print(
+                f"[Emibetuzumab | {args.backbone} | k={k} | seed={seed}] done in {round(time.perf_counter() - t_seed, 2)}s",
+                flush=True,
             )
-
-    return {
-        "benchmark": "emibetuzumab",
-        "panel_sha256": data["panel_sha256"],
-        "zeroshot": {
-            "closed_panel": compact_closed_panel(zeroshot_closed, is_two_request=False),
-            "open_space": compact_open_space(zeroshot_open),
-        },
-        "runs_by_budget": runs_by_budget,
-    }
+            release_cuda_memory()
 
 
-def run_ym0693(args, policy, ref_policy, reset_state, out_dir: Path) -> dict[str, Any]:
-    data = load_ym0693_panel(Path(args.ym0693_parquet))
+def run_ym0693(plan: RunPlan, pending: dict[str, Any], policy, ref_policy, reset_state) -> None:
+    args, data = plan.args, plan.data
     template = data["template"]
     all_seqs = data["seqs"]
     mode = args.objective_mode
@@ -856,10 +1667,12 @@ def run_ym0693(args, policy, ref_policy, reset_state, out_dir: Path) -> dict[str
         batch_size=args.eval_batch_size,
     )
 
-    runs_by_budget: dict[str, Any] = {}
     for k in args.budgets:
-        runs_by_budget[str(k)] = {}
         for seed in args.seeds:
+            groups = pending["units"].get((k, seed))
+            if not groups:
+                continue  # fully committed in an earlier session: reused as-is
+            clock = GroupClock()
             t_seed = time.perf_counter()
             rng = np.random.default_rng(20000 + 131 * seed)
             perm = rng.permutation(len(all_seqs))
@@ -892,10 +1705,12 @@ def run_ym0693(args, policy, ref_policy, reset_state, out_dir: Path) -> dict[str
             rew_a = torch.tensor(u_a, dtype=torch.float64)
             rew_b = torch.tensor(u_b, dtype=torch.float64)
 
+            check_probe_consistency(plan, k, seed, probe_meta)
             seed_out: dict[str, Any] = {"probe_meta": probe_meta, "methods": {}}
+            clock.setup_done()
 
             # Zero-shot (request-blind control on this exact split)
-            if "zeroshot" in args.methods:
+            if "zeroshot" in groups:
                 cp_zs = evaluate_closed_panel_boltzmann(
                     test_seqs,
                     ref_scores_pair,
@@ -909,9 +1724,10 @@ def run_ym0693(args, policy, ref_policy, reset_state, out_dir: Path) -> dict[str
                 seed_out["methods"]["zeroshot"] = {
                     "closed_panel": compact_closed_panel(cp_zs, is_two_request=True),
                 }
+                commit_group(plan, k, seed, "zeroshot", seed_out["methods"], probe_meta, clock)
 
             # SIR on frozen ref_policy (Request A and Request B separately)
-            if "sir" in args.methods:
+            if "sir" in groups:
                 sir_a = sir_sample(
                     ref_policy,
                     template,
@@ -965,6 +1781,7 @@ def run_ym0693(args, policy, ref_policy, reset_state, out_dir: Path) -> dict[str
                         "mean_tv": round(div_sir["mean_tv"], 5),
                     },
                 }
+                commit_group(plan, k, seed, "sir", seed_out["methods"], probe_meta, clock)
 
             # Weight-space methods (train Policy A and Policy B separately from same ref_policy!)
             trained_specs = [
@@ -974,7 +1791,7 @@ def run_ym0693(args, policy, ref_policy, reset_state, out_dir: Path) -> dict[str
                 ("dpo_fkl_shuffled", "dpo_fkl", shuf_pairs_a, shuf_pairs_b, None, None, args.fkl_weight),
             ]
             for label, method_name, p_a, p_b, r_a, r_b, use_fkl in trained_specs:
-                if label not in args.methods and not (label == "dpo_fkl" and "dpo_fkl_sir" in args.methods):
+                if label not in groups:  # not requested, or already committed by an earlier session
                     continue
                 t0 = time.perf_counter()
                 pol_scores_map: dict[str, LogProbBatch] = {}
@@ -1112,19 +1929,15 @@ def run_ym0693(args, policy, ref_policy, reset_state, out_dir: Path) -> dict[str
                             "mean_tv": round(div_post["mean_tv"], 5),
                         },
                     }
+                # Committed only after BOTH requests, the combined closed panel and the request divergence are complete;
+                # `dpo_fkl` and `dpo_fkl_sir` (when requested) land together in ONE atomic savepoint update.
+                commit_group(plan, k, seed, label, seed_out["methods"], probe_meta, clock)
 
-            seed_out["elapsed_seconds"] = round(time.perf_counter() - t_seed, 2)
-            runs_by_budget[str(k)][str(seed)] = seed_out
-            print(f"[YM_0693 | {args.backbone} | k={k} | seed={seed}] done in {seed_out['elapsed_seconds']}s", flush=True)
-            (out_dir / f"ym0693_k{k}_seed{seed}.json").write_text(
-                json.dumps(seed_out, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+            print(
+                f"[YM_0693 | {args.backbone} | k={k} | seed={seed}] done in {round(time.perf_counter() - t_seed, 2)}s",
+                flush=True,
             )
-
-    return {
-        "benchmark": "ym0693",
-        "panel_sha256": data["panel_sha256"],
-        "runs_by_budget": runs_by_budget,
-    }
+            release_cuda_memory()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1170,11 +1983,52 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--n-select", type=int, default=32)
     run.add_argument("--sir-reward-beta", type=float, default=0.5)
     run.add_argument("--n-open-samples", type=int, default=64)
+    run.add_argument(
+        "--resume",
+        action="store_true",
+        help="continue a directory this exact scientific configuration already committed to (every file is verified; "
+        "without it a directory holding committed work is refused)",
+    )
     return p
 
 
-def main() -> None:
-    args = build_parser().parse_args()
+def execute_run(args: argparse.Namespace) -> int:
+    """Validate everything (no model yet), then compute only what `--output-dir` does not already hold, then write `summary.json`."""
+    t_start = time.perf_counter()
+    plan = prepare_run(args)
+    pending = pending_work(plan)
+    if not pending["units"] and not pending["zeroshot"]:
+        print("Every requested Stage A2 unit is already committed and verified; rebuilding summary.json without loading a model.", flush=True)
+        write_summary(plan, session_elapsed_seconds=time.perf_counter() - t_start)
+        return 0
+
+    plan.out_dir.mkdir(parents=True, exist_ok=True)
+    policy = ref_policy = reset_state = None
+    try:
+        policy, ref_policy, reset_state = load_trainable_policy(
+            args.backbone,
+            Path(args.weights_dir),
+            device=args.device,
+            lora_rank=args.dplm_lora_rank,
+            score_batch_size=args.eval_batch_size,
+            pins_path=Path(args.pins_path),
+        )
+        if plan.manifest is None:
+            write_manifest(plan)
+        if args.benchmark == "emibetuzumab":
+            run_emibetuzumab(plan, pending, policy, ref_policy, reset_state)
+        else:
+            run_ym0693(plan, pending, policy, ref_policy, reset_state)
+    finally:
+        policy = ref_policy = reset_state = None
+        release_cuda_memory()
+
+    write_summary(plan, session_elapsed_seconds=time.perf_counter() - t_start)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     if args.command == "export-emi-panel":
         out = build_emibetuzumab_panel_json(
             split_manifest_csv=Path(args.split_manifest_csv),
@@ -1184,80 +2038,9 @@ def main() -> None:
             output_json=Path(args.output_json),
         )
         print(f"Exported portable Emibetuzumab panel JSON to {out} ({out.stat().st_size} bytes)")
-        return
-
-    if args.objective_mode is None:
-        args.objective_mode = "exact_ar_full" if args.backbone == "piggen" else "masked_pll_edit"
-    if args.piggen_top_k == 0:
-        args.piggen_top_k = None
-
-    out_dir = Path(args.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    t_start = time.perf_counter()
-
-    policy, ref_policy, reset_state = load_trainable_policy(
-        args.backbone,
-        Path(args.weights_dir),
-        device=args.device,
-        lora_rank=args.dplm_lora_rank,
-        score_batch_size=args.eval_batch_size,
-        pins_path=Path(args.pins_path),
-    )
-
-    if args.benchmark == "emibetuzumab":
-        if not args.emi_panel_json:
-            raise ValueError("--emi-panel-json is required for --benchmark emibetuzumab")
-        result = run_emibetuzumab(args, policy, ref_policy, reset_state, out_dir)
-    else:
-        if not args.ym0693_parquet:
-            raise ValueError("--ym0693-parquet is required for --benchmark ym0693")
-        result = run_ym0693(args, policy, ref_policy, reset_state, out_dir)
-
-    summary = {
-        "schema": "stage-a2-generative-steering/1",
-        "generated_utc": datetime.now(timezone.utc).isoformat(),
-        "elapsed_seconds": round(time.perf_counter() - t_start, 2),
-        "hardware": {
-            "device": args.device,
-            "gpu_name": torch.cuda.get_device_name(0) if args.device.startswith("cuda") and torch.cuda.is_available() else "cpu",
-            "torch_version": torch.__version__,
-        },
-        "config": {
-            "benchmark": args.benchmark,
-            "backbone": args.backbone,
-            "objective_mode": args.objective_mode,
-            "methods": args.methods,
-            "budgets": args.budgets,
-            "seeds": args.seeds,
-            "temperatures": args.temperatures,
-            "piggen_top_k": args.piggen_top_k,
-            "dplm_lora_rank": args.dplm_lora_rank,
-            "dplm_sample_steps": args.dplm_sample_steps,
-            "train_steps": args.train_steps,
-            "lr": args.lr,
-            "dpo_beta": args.dpo_beta,
-            "rwr_temperature": args.rwr_temperature,
-            "fkl_weight": args.fkl_weight,
-            "fkl_samples": args.fkl_samples,
-            "max_pairs": args.max_pairs,
-            "train_batch_size": args.train_batch_size,
-            "forward_batch_size": args.forward_batch_size,
-            "sir_reward_beta": args.sir_reward_beta,
-            "n_proposals": args.n_proposals,
-            "n_select": args.n_select,
-            "n_open_samples": args.n_open_samples,
-        },
-        "result": result,
-    }
-    summary_path = out_dir / "summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    print(f"Wrote Stage A2 summary to {summary_path} ({summary['elapsed_seconds']}s total)")
-
-    del policy, ref_policy, reset_state
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+        return 0
+    return execute_run(args)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
