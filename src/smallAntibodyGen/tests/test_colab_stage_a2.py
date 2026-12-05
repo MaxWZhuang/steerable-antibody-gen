@@ -287,9 +287,13 @@ def test_notebook_environment_toggles_and_resume_are_wired_as_documented(noteboo
     home = re.search(r"""os\.environ\[\s*["']HF_HOME["']\s*\]\s*=\s*["']([^"']+)["']""", setup)
     assert home, "HF_HOME must be set in the first code cell"
     assert "drive" not in home.group(1).lower(), "the Hugging Face credential cache must stay off Google Drive"
-    first_child = setup.index("subprocess.run")
+    assert "subprocess.Popen" in setup and "subprocess.run" in setup, (
+        "run_argv must stream via subprocess.Popen and capture_argv may use subprocess.run")
+    first_child = min(setup.index("subprocess.Popen"), setup.index("subprocess.run"))
     assert setup.index("PYTORCH_CUDA_ALLOC_CONF") < first_child and setup.index("HF_HOME") < first_child, (
         "the environment must be set before any child process can be launched")
+    for required in ("stdout=subprocess.PIPE", "stderr=subprocess.STDOUT", "PYTHONUNBUFFERED", 'errors="replace"'):
+        assert required in setup, f"streaming run_argv must set {required!r}"
     assert re.search(r"^ALLOW_T4_650M\s*=\s*False\b", notebook.code, re.M), "the T4 + 650M opt-in must default to off"
     assert re.search(r"^STAGE_PIGGEN\s*=\s*False\b", notebook.code, re.M), "p-IgGen staging must default to off"
     assert "if STAGE_PIGGEN" in notebook.code and '"--stage-piggen"' in notebook.code
@@ -3464,6 +3468,247 @@ def test_execution_metadata_requires_tier_memory_and_a_timezone_aware_completion
     assert keyed == {key: A2_L4[key] for key in ("device", "gpu_name", "gpu_tier", "total_memory_bytes", "torch_version")}
     assert r._environment_key({**good, "gpu_tier": "a100_40gb"}) != r._environment_key(good)
     assert r._environment_key({**good, "total_memory_bytes": 40 * GIB}) != r._environment_key(good)
+
+
+# ======================================================================================================================
+# Colab streaming, auth guard, and offline YM_0693 cache-hit regressions
+# ======================================================================================================================
+
+
+def _extract_notebook_function(notebook, cell_id: str, func_name: str):
+    """Compile and return a single top-level helper defined in ``cell_id`` inside a clean stdlib namespace."""
+    source = dict(notebook.code_cells)[cell_id]
+    tree = ast.parse(source, filename=f"<cell {cell_id}>")
+    fn_node = next(
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == func_name
+    )
+    from collections import deque
+    import shlex
+
+    namespace = {"deque": deque, "os": os, "shlex": shlex, "subprocess": subprocess, "sys": sys}
+    module = ast.Module(body=[fn_node], type_ignores=[])
+    exec(compile(module, filename=f"<cell {cell_id}:{func_name}>", mode="exec"), namespace)
+    return namespace[func_name]
+
+
+def test_notebook_run_argv_streams_child_stdout_and_stderr_and_captures_error_tail(notebook, capsys):
+    run_argv = _extract_notebook_function(notebook, "a2-setup-env", "run_argv")
+
+    ok = run_argv([
+        sys.executable, "-B", "-c",
+        "import sys; print('out-line'); print('err-line', file=sys.stderr)",
+    ])
+    captured = capsys.readouterr()
+    assert ok.returncode == 0
+    assert "out-line" in captured.out and "err-line" in captured.out
+    assert "out-line" in ok.stdout and "err-line" in ok.stdout
+
+    with pytest.raises(subprocess.CalledProcessError) as exc_info:
+        run_argv([
+            sys.executable, "-B", "-c",
+            "import sys; print('before-boom'); print('GatedRepoError: 401', file=sys.stderr); raise SystemExit(1)",
+        ])
+    captured = capsys.readouterr()
+    assert exc_info.value.returncode == 1
+    assert "GatedRepoError: 401" in captured.out
+    assert "GatedRepoError: 401" in (exc_info.value.output or "")
+
+    failed_unchecked = run_argv(
+        [sys.executable, "-B", "-c", "import sys; print('soft-fail', file=sys.stderr); raise SystemExit(2)"],
+        check=False,
+    )
+    captured = capsys.readouterr()
+    assert failed_unchecked.returncode == 2
+    assert "soft-fail" in captured.out and "soft-fail" in failed_unchecked.stdout
+
+    many = run_argv([sys.executable, "-B", "-c", "for i in range(250): print(f'line-{i}')"])
+    capsys.readouterr()
+    tail_lines = many.stdout.splitlines()
+    assert len(tail_lines) == 200 and tail_lines[0] == "line-50" and tail_lines[-1] == "line-249"
+
+
+def test_ensure_workflow_dependencies_surfaces_captured_pip_and_probe_failures(h):
+    calls: list[list[str]] = []
+
+    def fake_run_pip_fails(argv, **kwargs):
+        calls.append(list(argv))
+        assert kwargs.get("capture_output") is True and kwargs.get("text") is True and kwargs.get("check") is False
+        if "-m" in argv and "pip" in argv:
+            return SimpleNamespace(returncode=1, stdout="", stderr="ERROR: Could not find a version for tabulate")
+        return SimpleNamespace(returncode=0, stdout='{"tabulate": "ModuleNotFoundError: No module named tabulate"}\n', stderr="")
+
+    with pytest.raises(RuntimeError, match="Could not find a version for tabulate"):
+        h.ensure_workflow_dependencies(python="fake-python", run=fake_run_pip_fails)
+    assert any("pip" in cmd and "--no-deps" in cmd and "tabulate" in cmd for cmd in calls)
+
+    def fake_run_probe_fails(argv, **kwargs):
+        return SimpleNamespace(returncode=1, stdout="", stderr="ImportError: broken binary wheel")
+
+    with pytest.raises(RuntimeError, match="broken binary wheel"):
+        h.ensure_workflow_dependencies(python="fake-python", run=fake_run_probe_fails)
+
+
+def test_ym0693_staging_cache_hit_skips_hub_metadata_and_repairs_corrupt_file(h, tmp_path, monkeypatch):
+    content = b"PAR1-cached-offline-ym0693" * 20
+    monkeypatch.setattr(h, "YM0693_SHA256", hashlib.sha256(content).hexdigest())
+    data_root = tmp_path / "data"
+    destination = data_root / h.YM0693_LOCAL_NAME
+    data_root.mkdir(parents=True)
+    destination.write_bytes(content)
+
+    def forbid_metadata(*args):
+        raise AssertionError("verified YM_0693 cache hit must not query Hub metadata")
+
+    def forbid_download(*args):
+        raise AssertionError("verified YM_0693 cache hit must not download")
+
+    assert h.stage_ym0693(data_root=data_root, download=forbid_download, metadata=forbid_metadata) == "cached"
+
+    # Flip one byte: offline short-circuit must NOT trust it; metadata + download must run to repair it.
+    destination.write_bytes(_flip_first_byte(content))
+    meta_calls, dl_calls = [], []
+
+    def repair_metadata(*args):
+        meta_calls.append(args)
+        return {"size": len(content), "commit_hash": h.YM0693_REVISION}
+
+    def repair_download(*args):
+        dl_calls.append(args)
+        src = tmp_path / "hub" / "data.parquet"
+        src.parent.mkdir(exist_ok=True)
+        src.write_bytes(content)
+        return src
+
+    assert h.stage_ym0693(data_root=data_root, download=repair_download, metadata=repair_metadata) == "repaired"
+    assert len(meta_calls) == 1 and len(dl_calls) == 1 and destination.read_bytes() == content
+
+
+def test_notebook_hf_stage_cell_enforces_child_visible_local_token_and_surfaces_userdata_errors(
+    notebook, h, tmp_path, monkeypatch, capsys
+):
+    stage_cell = dict(notebook.code_cells)["a2-hf-stage"]
+    assert "userdata.NotebookAccessError" in stage_cell
+    assert "userdata.SecretNotFoundError" in stage_cell
+    assert 'if "drive" in str(hf_home).lower()' in stage_cell
+    assert "hf_constants.HF_TOKEN_PATH" in stage_cell
+    assert "0o600" in stage_cell
+    assert "hf_token = None" in stage_cell
+    assert "hf_token_visible=" in stage_cell
+    assert "ym0693_cached" in stage_cell
+    assert stage_cell.index("hf_token_visible=") < stage_cell.index("run_argv(stage_argv)")
+
+    run_argv_fn = _extract_notebook_function(notebook, "a2-setup-env", "run_argv")
+    compiled = compile(stage_cell, filename="<cell a2-hf-stage>", mode="exec")
+
+    def exec_stage_cell(
+        *,
+        hf_home_dir: Path,
+        data_dir: Path,
+        fake_env_token: str | None,
+        stage_calls: list,
+        in_colab: bool = False,
+        fake_userdata=None,
+    ):
+        fake_hf_constants = SimpleNamespace(
+            HF_HOME=str(tmp_path / "wrong_home"),
+            HF_TOKEN_PATH=str(tmp_path / "wrong_home" / "token"),
+            HF_STORED_TOKENS_PATH=str(tmp_path / "wrong_home" / "stored_tokens"),
+        )
+        fake_hf_mod = SimpleNamespace(constants=fake_hf_constants, login=lambda **kwargs: None)
+        monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf_mod)
+        if fake_userdata is not None:
+            fake_colab_mod = SimpleNamespace(userdata=fake_userdata)
+            monkeypatch.setitem(sys.modules, "google", SimpleNamespace(colab=fake_colab_mod))
+            monkeypatch.setitem(sys.modules, "google.colab", fake_colab_mod)
+        monkeypatch.setenv("HF_HOME", str(hf_home_dir))
+        if fake_env_token is None:
+            monkeypatch.delenv("HF_TOKEN", raising=False)
+        else:
+            monkeypatch.setenv("HF_TOKEN", fake_env_token)
+
+        def intercept_run_argv(argv, *, check=True):
+            if len(argv) >= 4 and argv[3] == "stage":
+                stage_calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr=None)
+            return run_argv_fn(argv, check=check)
+
+        ns = {
+            "os": os, "sys": sys, "json": json, "Path": Path,
+            "IN_COLAB": in_colab,
+            "WEIGHTS_ROOT": tmp_path / "weights",
+            "DATA_ROOT": data_dir,
+            "PINS_PATH": PINS_PATH,
+            "HELPERS_SCRIPT": str(HELPERS_PATH),
+            "STAGE_PIGGEN": False,
+            "helpers": h,
+            "hardware_refusal": lambda backbone: None,
+            "run_argv": intercept_run_argv,
+        }
+        exec(compiled, ns)
+        return ns, fake_hf_constants
+
+    # 1. Refuses HF_HOME on Google Drive before touching auth or staging.
+    calls: list = []
+    with pytest.raises(RuntimeError, match="off Google Drive"):
+        exec_stage_cell(hf_home_dir=tmp_path / "MyDrive" / "hf_cache", data_dir=tmp_path / "data1",
+                        fake_env_token=None, stage_calls=calls)
+    assert calls == []
+
+    # 2. Missing child-visible token + uncached YM_0693 fails loudly BEFORE invoking cmd_stage.
+    calls.clear()
+    with pytest.raises(RuntimeError, match="No Hugging Face token is visible to child processes"):
+        exec_stage_cell(hf_home_dir=tmp_path / "empty_hf", data_dir=tmp_path / "data2",
+                        fake_env_token=None, stage_calls=calls)
+    assert calls == []
+    assert "hf_token_visible=False" in capsys.readouterr().out
+
+    # 3. Colab NotebookAccessError is surfaced loudly when YM_0693 is not yet cached.
+    class FakeNotebookAccessError(Exception):
+        pass
+
+    class FakeSecretNotFoundError(Exception):
+        pass
+
+    denied_userdata = SimpleNamespace(
+        NotebookAccessError=FakeNotebookAccessError,
+        SecretNotFoundError=FakeSecretNotFoundError,
+        get=lambda name: (_ for _ in ()).throw(FakeNotebookAccessError("denied")),
+    )
+    calls.clear()
+    with pytest.raises(RuntimeError, match="Notebook access is toggled OFF"):
+        exec_stage_cell(hf_home_dir=tmp_path / "denied_hf", data_dir=tmp_path / "data2b",
+                        fake_env_token=None, stage_calls=calls, in_colab=True, fake_userdata=denied_userdata)
+    assert calls == []
+
+    # 4. Colab userdata token (with NO HF_TOKEN env var!) is persisted to local HF_HOME/token and seen by the real child probe.
+    secret = "synthetic-unit-test-credential-value"
+    ok_userdata = SimpleNamespace(
+        NotebookAccessError=FakeNotebookAccessError,
+        SecretNotFoundError=FakeSecretNotFoundError,
+        get=lambda name: secret,
+    )
+    calls.clear()
+    hf_dir = tmp_path / "good_hf"
+    ns, consts = exec_stage_cell(hf_home_dir=hf_dir, data_dir=tmp_path / "data3",
+                                 fake_env_token=None, stage_calls=calls, in_colab=True, fake_userdata=ok_userdata)
+    out = capsys.readouterr().out
+    assert secret not in out, "the HF token must never appear in cell output"
+    assert "hf_token_visible=True" in out
+    assert ns["hf_token"] is None
+    assert consts.HF_TOKEN_PATH == str(hf_dir / "token")
+    assert (hf_dir / "token").read_text(encoding="utf-8") == secret
+    assert len(calls) == 1
+
+    # 5. Cached, SHA-256-verified YM_0693 allows proceeding even when no token is visible to child processes.
+    data4 = tmp_path / "data4"
+    data4.mkdir()
+    cached_bytes = b"PAR1-verified-ym0693-bytes"
+    monkeypatch.setattr(h, "YM0693_SHA256", hashlib.sha256(cached_bytes).hexdigest())
+    (data4 / h.YM0693_LOCAL_NAME).write_bytes(cached_bytes)
+    calls.clear()
+    exec_stage_cell(hf_home_dir=tmp_path / "offline_hf", data_dir=data4, fake_env_token=None, stage_calls=calls)
+    out = capsys.readouterr().out
+    assert "already SHA-256 verified on Drive" in out and len(calls) == 1
 
 
 # End of Tests 11-16.

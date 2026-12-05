@@ -914,10 +914,17 @@ def stage_ym0693(
     download: Callable[..., Path] = hf_download,
     metadata: Callable[..., dict] = hf_file_metadata,
 ) -> str:
-    """Stage ``YM_0693.parquet`` at the pinned revision. The byte size comes from the Hub metadata; the digest is the pinned one."""
+    """Stage ``YM_0693.parquet`` at the pinned revision.
+
+    A locally present file whose streamed SHA-256 already equals ``YM0693_SHA256`` returns ``cached`` without querying the Hub,
+    so resume sessions work offline while preserving exact byte custody. Otherwise the byte size comes from the Hub metadata and
+    the digest is the pinned one.
+    """
     destination = Path(data_root) / YM0693_LOCAL_NAME
     destination.parent.mkdir(parents=True, exist_ok=True)
     purge_abandoned_temps(destination.parent)
+    if destination.is_file() and sha256_file(destination) == YM0693_SHA256:
+        return "cached"
     meta = metadata(YM0693_REPO, YM0693_FILENAME, YM0693_REVISION, "dataset")
     if meta.get("commit_hash") not in (None, YM0693_REVISION):
         raise ValueError(f"the Hub metadata is for commit {meta.get('commit_hash')}, not the pinned {YM0693_REVISION}")
@@ -1089,11 +1096,30 @@ _IMPORT_PROBE = (
 )
 
 
+def _tail_output(completed: Any, *, max_lines: int = 40) -> str:
+    """Combine captured stdout/stderr into a short tail suitable for surfacing in a Colab RuntimeError."""
+    parts = [text.strip() for text in (getattr(completed, "stdout", None), getattr(completed, "stderr", None)) if text and text.strip()]
+    if not parts:
+        return "(no child output captured)"
+    lines = "\n".join(parts).splitlines()
+    return "\n".join(lines[-max_lines:])
+
+
 def probe_workflow_imports(python: str | None = None, run: Callable[..., Any] = subprocess.run) -> dict:
     """Import the 12 workflow packages (and ``EsmForMaskedLM``) in a child process; ``{name: failure}`` for each that fails."""
     modules = [module for module, _ in WORKFLOW_PACKAGES]
-    completed = run([python or sys.executable, "-B", "-c", _IMPORT_PROBE, *modules], capture_output=True, text=True, check=True)
-    return json.loads(completed.stdout.strip().splitlines()[-1])
+    completed = run(
+        [python or sys.executable, "-B", "-c", _IMPORT_PROBE, *modules],
+        capture_output=True, text=True, errors="replace", check=False,
+    )
+    if getattr(completed, "returncode", 0) != 0:
+        raise RuntimeError(
+            f"workflow import probe exited {completed.returncode}:\n{_tail_output(completed)}"
+        )
+    stdout = (getattr(completed, "stdout", "") or "").strip()
+    if not stdout:
+        raise RuntimeError(f"workflow import probe produced no JSON output:\n{_tail_output(completed)}")
+    return json.loads(stdout.splitlines()[-1])
 
 
 def ensure_workflow_dependencies(python: str | None = None, run: Callable[..., Any] = subprocess.run) -> dict:
@@ -1105,7 +1131,13 @@ def ensure_workflow_dependencies(python: str | None = None, run: Callable[..., A
     if "torch" in missing:
         raise RuntimeError("torch is missing: the Colab runtime must provide torch/CUDA; this notebook never installs or replaces them")
     if missing:
-        run([interpreter, "-m", "pip", "install", "-q", "--no-deps", *[package_of[m] for m in missing]], check=True)
+        install_cmd = [interpreter, "-m", "pip", "install", "-q", "--no-deps", *[package_of[m] for m in missing]]
+        installed = run(install_cmd, capture_output=True, text=True, errors="replace", check=False)
+        if getattr(installed, "returncode", 0) != 0:
+            raise RuntimeError(
+                f"installing missing workflow packages {missing} with --no-deps exited {installed.returncode}:\n"
+                f"{_tail_output(installed)}"
+            )
         failures = probe_workflow_imports(interpreter, run)
     if failures:
         detail = "; ".join(f"{name}: {message}" for name, message in sorted(failures.items()))
