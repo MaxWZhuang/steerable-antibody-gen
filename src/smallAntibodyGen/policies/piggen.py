@@ -13,6 +13,15 @@ has no likelihood term, and every residue and the terminal ``"2"`` contributes e
 do not change the score; an edit to the sequence itself can change every later term. A 20-way softmax, a length average or a
 score over the edit sites only would each be a different quantity.
 
+Sampling (``sample``): teacher-forced, left to right over the template's edit sites in ascending SERIALISED position, whatever order
+``edit_sites`` lists them in. At a site the model sees the prefix ``"1" + ...`` up to (not including) that position, so the fixed
+residues before it and the residues already drawn are context and later fixed residues (and the whole light chain, for a heavy site)
+are not. The 20 canonical logits are transformed once (``base.canonical_categorical``: allowed residues, temperature, nucleus) and
+the residue is drawn from that distribution ``q``. ``proposal_log_probs`` is ``sum_j log q_j`` for the drawn sequence, exact for
+the proposal that ran; ``log_probs`` is the model's own :meth:`score_sequences` value (``EXACT_AR``) of the returned sequences. An
+importance weight ``exp(log_probs - proposal_log_probs)`` is only meaningful for a proposal whose support covers the target
+(``top_p < 1`` truncates it), and nothing here corrects for that.
+
 Representation: the final normalised GPT-NeoX hidden state (the input of the LM head) of the complete unmasked serialisation.
 Pooled output is the mean over positions ``0 .. L-1`` of each row alone (both sentinels included); per-residue output is
 ``hidden[1 : L-1]`` (``len(VH) + len(VL)`` rows, heavy then light).
@@ -40,10 +49,12 @@ import torch
 
 from ..experiments.her2_data import CANONICAL
 from ..experiments.her2_routes_conditions import unconditioned_vocabulary
+from ..experiments.her2_routes_serial import HEAVY, LIGHT
 from ..models.dplm_policy import _positive_int, state_tensors_digest
 from .base import (
-    AntibodyPolicy, AntibodySequence, ModelLineage, PolicyCapabilities, ScoreDirection, ScoredSequences, ScoringMode,
-    UnsupportedCapability, batched_readout, digest, inference_scope,
+    AntibodyPolicy, AntibodySequence, ModelLineage, PolicyCapabilities, SampledSequences, ScoreDirection, ScoredSequences,
+    ScoringMode, UnsupportedCapability, allowed_mask, batched_readout, canonical_categorical, checked_sample_request, digest,
+    draw_categorical, inference_scope, require_preserved, sampling_generator, substitute_sites,
 )
 
 PIGGEN_REPO = "ollieturnbull/p-IgGen"
@@ -86,6 +97,7 @@ _COMPETING_WEIGHT_PATTERNS = (
     "adapter_config.json", "adapter_model.*",
 )
 
+SAMPLING_METHOD = "piggen_teacher_forced/v1"
 CHECKPOINT_FORMAT = "piggen-policy/1"
 PROVENANCE_SCHEMA = "piggen-release/1"
 SCORE_DETAIL = ("Full-sequence log P(VH [VL] 2 | 1), summed over all residue and terminal targets with the native 26-token "
@@ -554,7 +566,7 @@ class PIgGenPolicy(AntibodyPolicy):
     def capabilities(self) -> PolicyCapabilities:
         return PolicyCapabilities(
             family="ar_causal", default_scoring_mode=ScoringMode.EXACT_AR, supports_exact_logprob=True, supports_bf16=False,
-            supports_conditions=False, supports_paired=True, supports_variable_length=True, supports_sampling=False,
+            supports_conditions=False, supports_paired=True, supports_variable_length=True, supports_sampling=True,
             supports_representation=True)
 
     @property
@@ -645,8 +657,8 @@ class PIgGenPolicy(AntibodyPolicy):
             yield rows[start:start + size]
 
     # -- scoring ------------------------------------------------------------------------------------
-    def _score_chunk(self, rows: list) -> list:
-        ids, mask = self._padded(rows)
+    def _logits(self, ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """``(B, T, 26)`` next-token logits of ``ids``. The model's ``return_dict`` setting is restored on every exit."""
         prev_return_dict = self.model.config.return_dict
         self.model.config.return_dict = True
         try:
@@ -655,6 +667,11 @@ class PIgGenPolicy(AntibodyPolicy):
             self.model.config.return_dict = prev_return_dict
         if tuple(logits.shape) != (*ids.shape, len(self.vocab)):
             raise ValueError(f"the model returned logits of shape {tuple(logits.shape)}, expected {(*ids.shape, len(self.vocab))}")
+        return logits
+
+    def _score_chunk(self, rows: list) -> list:
+        ids, mask = self._padded(rows)
+        logits = self._logits(ids, mask)
         log_probs = torch.log_softmax(logits[:, :-1, :].to(torch.float32), dim=-1)            # over ALL native tokens
         picked = log_probs.gather(-1, ids[:, 1:].unsqueeze(-1)).squeeze(-1)                    # the next token's own log probability
         masked = torch.where(mask[:, 1:].bool(), picked, torch.zeros_like(picked))
@@ -675,6 +692,65 @@ class PIgGenPolicy(AntibodyPolicy):
                     values.extend(self._score_chunk(chunk))
         return ScoredSequences(values=tuple(values), mode=ScoringMode.EXACT_AR, direction=ScoreDirection.HIGHER_IS_BETTER,
                                detail=SCORE_DETAIL, calls=len(values))
+
+    # -- sampling -----------------------------------------------------------------------------------
+    def sample(self, template: AntibodySequence, *, n_samples: int = 1, temperature: float = 1.0, top_p: float = 1.0,
+               seed: "int | torch.Generator | None" = None, steps: int | None = None,
+               allowed_residues_by_site: dict | None = None, batch_size: int = 32) -> SampledSequences:
+        """``n_samples`` teacher-forced draws of the residues at ``template.edit_sites``; every other residue is the template's.
+
+        The sites are visited in ascending serialised position. At each, the model reads the prefix before it (fixed residues and
+        earlier draws) and the residue is drawn from the 20-way distribution that ``allowed_residues_by_site``, ``temperature`` and
+        ``top_p`` define (``base.canonical_categorical``). ``proposal_log_probs`` is the exact log probability of each sequence under
+        that proposal; ``log_probs`` is its :meth:`score_sequences` value (exact, 26-way softmax, terminal token included). ``steps``
+        is a diffusion setting and is refused. ``batch_size`` bounds every forward pass, scoring included. An integer ``seed``
+        or ``None`` uses a private generator; a ``torch.Generator`` is advanced in place. Every request is checked before any forward
+        pass or random draw."""
+        request = checked_sample_request(template, n_samples=n_samples, temperature=temperature, top_p=top_p, seed=seed,
+                                         batch_size=batch_size, allowed_residues_by_site=allowed_residues_by_site)
+        if steps is not None:
+            if type(steps) is not int:
+                raise TypeError(f"steps is None or an int, got {type(steps).__name__}")
+            if steps < 1:
+                raise ValueError(f"steps is at least 1, got {steps}")
+            raise UnsupportedCapability(f"{self.name} is autoregressive (one draw per site, in order); steps={steps} is a diffusion setting")
+        _require_causal(self.model)
+        ids = self._prepare(template)                         # a request or edit_spans is refused here, and the position budget
+        device = self._device()
+        generator = sampling_generator(request.seed, device)  # the last preflight step: nothing above has drawn anything
+        offsets = {HEAVY: 1, LIGHT: 1 + len(template.heavy)}  # serialised: 1 VH VL 2
+        positions = {site: offsets[site[0]] + site[1] for site in template.edit_sites}
+        order = sorted(template.edit_sites, key=positions.__getitem__)          # ascending position, whatever order edit_sites lists
+        canonical_ids = torch.tensor([self.vocab[residue] for residue in CANONICAL], dtype=torch.long, device=device)
+        residue_of = {self.vocab[residue]: residue for residue in CANONICAL}
+        masks = {site: allowed_mask(request.allowed[site], device) for site in order}
+        template_ids = torch.tensor(ids, dtype=torch.long, device=device)
+        sequences: list = []
+        proposal: list = []
+        values: list = []
+        with inference_scope(self.model):
+            for start in range(0, request.n_samples, request.batch_size):
+                size = min(request.batch_size, request.n_samples - start)
+                tokens = template_ids.repeat(size, 1)                             # (size, L): the template, once per draw
+                log_q = torch.zeros(size, dtype=torch.float64)
+                for site in order:
+                    position = positions[site]
+                    prefix = tokens[:, :position]                                 # fixed residues and earlier draws only
+                    logits = self._logits(prefix, torch.ones_like(prefix))[:, -1, :]
+                    probs, log_probs = canonical_categorical(logits[:, canonical_ids], masks[site],
+                                                             temperature=request.temperature, top_p=request.top_p)
+                    drawn = draw_categorical(probs, generator)
+                    log_q += log_probs.gather(1, drawn.unsqueeze(1)).squeeze(1).to("cpu", torch.float64)
+                    tokens[:, position] = canonical_ids[drawn]
+                proposal.extend(float(value) for value in log_q.tolist())
+                for row in tokens.tolist():
+                    sequences.append(substitute_sites(template, {site: residue_of[row[positions[site]]] for site in template.edit_sites}))
+            rows = [self._prepare(seq) for seq in sequences]
+            for start in range(0, len(rows), request.batch_size):                 # batch_size bounds the scoring forwards too
+                values.extend(self._score_chunk(rows[start:start + request.batch_size]))
+        require_preserved(template, sequences, request.allowed)
+        return SampledSequences(sequences=tuple(sequences), log_probs=tuple(values), proposal_log_probs=tuple(proposal),
+                                scoring_mode=ScoringMode.EXACT_AR, sampling_method=SAMPLING_METHOD)
 
     # -- representation ---------------------------------------------------------------------------
     def representation(self, seqs: Sequence[AntibodySequence], *, per_residue: bool = False):

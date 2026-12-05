@@ -362,8 +362,8 @@ def test_malformed_inputs_are_refused():
             policy.representation(bad)
     with pytest.raises(ValueError):
         policy.representation([PAIRED], per_residue=1)
-    with pytest.raises(UnsupportedCapability):
-        policy.sample()
+    with pytest.raises(TypeError):
+        policy.sample("AR")                                                          # sample() is implemented: a string is no template
     with pytest.raises(ValueError):
         pg.PIgGenPolicy(torch.nn.Linear(2, 2), dict(VOCAB))
     with pytest.raises(ValueError):
@@ -378,7 +378,7 @@ def test_declared_capabilities_vocabulary_lineage_and_identity_fields():
     assert policy.name == "piggen"
     assert policy.capabilities == PolicyCapabilities(
         family="ar_causal", default_scoring_mode=ScoringMode.EXACT_AR, supports_exact_logprob=True, supports_bf16=False,
-        supports_conditions=False, supports_paired=True, supports_variable_length=True, supports_sampling=False,
+        supports_conditions=False, supports_paired=True, supports_variable_length=True, supports_sampling=True,
         supports_representation=True)
     assert policy.condition_vocabulary() == {"conditioned": False, "families": [], "bins": [], "assays": []}
     assert policy.lineage == ModelLineage()

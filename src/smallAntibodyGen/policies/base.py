@@ -20,12 +20,13 @@ import enum
 import hashlib
 import json
 import math
+import os
 import pickle
 import re
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, NamedTuple, Sequence
 
 import numpy as np
 import torch
@@ -231,6 +232,61 @@ class ScoredSequences:
                 "calls": self.calls}
 
 
+@dataclass(frozen=True)
+class SampledSequences:
+    """What :meth:`AntibodyPolicy.sample` returns: the drawn sequences, in generation order, and the numbers that describe the draw.
+
+    ``sequences`` is a non-empty tuple; duplicates and sequences equal to the parent are valid draws. ``log_probs`` is the model's own
+    natural-log probability of each complete sequence under ``scoring_mode`` and ``proposal_log_probs`` is the natural-log
+    probability of each sequence under the distribution it was ACTUALLY drawn from (temperature, nucleus and allowed residues
+    included). Either is ``None`` when the policy cannot state it exactly. Both are tuples of built-in floats ``<= 0`` aligned
+    with ``sequences``: no tensor, and no gradient, crosses this boundary. ``sampling_method`` names the algorithm and its version."""
+
+    sequences: tuple
+    log_probs: tuple | None
+    proposal_log_probs: tuple | None
+    scoring_mode: ScoringMode | None
+    sampling_method: str
+
+    def __post_init__(self):
+        if type(self.sequences) is not tuple:
+            raise TypeError(f"sequences is a tuple of AntibodySequence, got {type(self.sequences).__name__}")
+        if not self.sequences:
+            raise ValueError("a sample holds at least one sequence")
+        if not all(isinstance(seq, AntibodySequence) for seq in self.sequences):
+            raise TypeError("every sampled sequence is an AntibodySequence")
+        for name in ("log_probs", "proposal_log_probs"):
+            values = getattr(self, name)
+            if values is None:
+                continue
+            if type(values) is not tuple:
+                raise TypeError(f"{name} is None or a tuple of floats, got {type(values).__name__}")
+            if len(values) != len(self.sequences):
+                raise ValueError(f"{len(self.sequences)} sequences but {len(values)} {name}")
+            for value in values:
+                if type(value) is not float:
+                    raise TypeError(f"{name} are built-in floats (not bool, int, NumPy or tensor values), got {type(value).__name__}")
+                if not math.isfinite(value) or value > 0.0:
+                    raise ValueError(f"{name} are finite natural-log probabilities <= 0, got {value!r}")
+        if self.scoring_mode is not None and not isinstance(self.scoring_mode, ScoringMode):
+            raise TypeError(f"scoring_mode is None or a ScoringMode, got {self.scoring_mode!r}")
+        if type(self.sampling_method) is not str:
+            raise TypeError(f"sampling_method is text, got {type(self.sampling_method).__name__}")
+        if not self.sampling_method:
+            raise ValueError("sampling_method names the algorithm: it is not empty")
+
+    def document(self) -> dict:
+        """JSON-ready. ``AntibodySequence.document()`` omits the request, so it is added here, one entry per sequence."""
+        return {
+            "sequences": [{**seq.document(), "condition": None if seq.condition is None else seq.condition.document()}
+                          for seq in self.sequences],
+            "log_probs": None if self.log_probs is None else list(self.log_probs),
+            "proposal_log_probs": None if self.proposal_log_probs is None else list(self.proposal_log_probs),
+            "scoring_mode": None if self.scoring_mode is None else self.scoring_mode.value,
+            "sampling_method": self.sampling_method,
+        }
+
+
 def _checked_spans(spans) -> tuple:
     """``edit_spans`` as ``((chain, start, stop), ...)``, the shape the policy-interface design gives
     (``tuple[tuple[Literal["H","L"], int, int], ...]``). STRUCTURE only: whether an endpoint is inclusive, and the coordinate
@@ -313,6 +369,174 @@ def batched_readout(rows: Sequence[Sequence[int]], triples: Sequence, residue_sl
             for position, i in enumerate(group):
                 results[i] = pooled[position].to(states.dtype)
     return results if per_residue else torch.stack(results)
+
+
+# -- sampling: the ONE statement of the request checks, the categorical transformation and the preservation check ------------------
+
+_SEED_LIMIT = 2 ** 64
+
+
+class SampleRequest(NamedTuple):
+    """A fully checked ``sample()`` request. ``allowed`` has an entry for EVERY edit site (all twenty letters when unrestricted)."""
+
+    n_samples: int
+    temperature: float
+    top_p: float
+    seed: Any                      # None, an int in [0, 2**64) or a torch.Generator
+    batch_size: int
+    allowed: dict                  # (chain, index) -> frozenset of permitted canonical letters
+
+
+def checked_sample_request(template, *, n_samples, temperature, top_p, seed, batch_size, allowed_residues_by_site) -> SampleRequest:
+    """Every argument of ``sample()`` that does not depend on a model, judged BEFORE any forward or random draw.
+
+    Narrow on purpose: a wrong type is a ``TypeError`` (a bool is not an int, a string is not a number) and a right type with a bad
+    value is a ``ValueError``; nothing is coerced. ``steps`` is policy specific and is judged by the policy."""
+    if not isinstance(template, AntibodySequence):
+        raise TypeError(f"template is an AntibodySequence, got {type(template).__name__}")
+    if template.edit_spans:
+        raise UnsupportedCapability("sample() draws the residues of edit_sites; edit_spans are not supported yet")
+    if not template.edit_sites:
+        raise ValueError("sampling needs at least one edit site; this template names none")
+    for name, value in (("n_samples", n_samples), ("batch_size", batch_size)):
+        if type(value) is not int:
+            raise TypeError(f"{name} is an int, got {type(value).__name__}")
+        if value < 1:
+            raise ValueError(f"{name} is at least 1, got {value}")
+    for name, value in (("temperature", temperature), ("top_p", top_p)):
+        if type(value) not in (int, float):
+            raise TypeError(f"{name} is an int or a float, got {type(value).__name__}")
+        if not math.isfinite(value):
+            raise ValueError(f"{name} is finite, got {value!r}")
+    if temperature <= 0:
+        raise ValueError(f"temperature is positive, got {temperature!r}")
+    if not 0 < top_p <= 1:
+        raise ValueError(f"top_p is in (0, 1], got {top_p!r}")
+    if seed is not None and not isinstance(seed, torch.Generator):
+        if type(seed) is not int:
+            raise TypeError(f"seed is None, an int or a torch.Generator, got {type(seed).__name__}")
+        if not 0 <= seed < _SEED_LIMIT:
+            raise ValueError(f"an integer seed is in [0, 2**64), got {seed}")
+    allowed = {site: frozenset(CANONICAL) for site in template.edit_sites}
+    if allowed_residues_by_site is not None:
+        if type(allowed_residues_by_site) is not dict:
+            raise TypeError(f"allowed_residues_by_site is a dict or None, got {type(allowed_residues_by_site).__name__}")
+        for site, letters in allowed_residues_by_site.items():
+            if not (type(site) is tuple and len(site) == 2 and type(site[0]) is str and type(site[1]) is int):
+                raise TypeError(f"allowed_residues_by_site keys are (chain, index) tuples, got {site!r}")
+            if site not in allowed:
+                raise ValueError(f"{site!r} is not an edit site of the template, which edits {list(template.edit_sites)}")
+            if type(letters) is not str:
+                raise TypeError(f"the residues allowed at {site!r} are text, got {type(letters).__name__}")
+            if not letters or len(set(letters)) != len(letters) or not set(letters) <= set(CANONICAL):
+                raise ValueError(f"the residues allowed at {site!r} are a nonempty set of distinct canonical letters "
+                                 f"{CANONICAL}, got {letters!r}")
+            allowed[site] = frozenset(letters)
+    return SampleRequest(n_samples=n_samples, temperature=float(temperature), top_p=float(top_p), seed=seed,
+                         batch_size=batch_size, allowed=allowed)
+
+
+def allowed_mask(letters, device) -> torch.Tensor:
+    """``(20,)`` bool over ``CANONICAL`` order: which canonical residues ``letters`` permits."""
+    return torch.tensor([residue in letters for residue in CANONICAL], dtype=torch.bool, device=device)
+
+
+def _generator_device(generator: torch.Generator) -> torch.device:
+    return generator.device
+
+
+def _compatible_devices(left: torch.device, right: torch.device) -> bool:
+    """Same device type and, when both name an index, the same index (``cuda`` alone means the current device)."""
+    return left.type == right.type and (left.index is None or right.index is None or left.index == right.index)
+
+
+def sampling_generator(seed, device: torch.device) -> torch.Generator:
+    """The generator one ``sample()`` call draws from, built AFTER the request has been fully checked.
+
+    A supplied generator is used as is, so it advances its own stream; it must be on the CPU or on the model's ``device`` (the
+    probabilities are moved to it before a draw). An integer seed gets a private CPU generator, and ``None`` a private one seeded with
+    63 bits of the operating system's entropy. Python's ``random``, NumPy's global state and ``torch.default_generator`` are never
+    touched."""
+    if isinstance(seed, torch.Generator):
+        where = _generator_device(seed)
+        if where.type != "cpu" and not _compatible_devices(where, torch.device(device)):
+            raise ValueError(f"the generator lives on {where} but the model runs on {device}: pass a CPU generator or one on {device}")
+        return seed
+    if seed is None:
+        seed = int.from_bytes(os.urandom(8), "little") & (2 ** 63 - 1)
+    return torch.Generator().manual_seed(seed)
+
+
+def draw_categorical(probs: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
+    """One index per row of ``probs`` ``(rows, 20)``, drawn with ``generator`` (the rows are moved to its device first).
+    The result is on ``probs``'s own device."""
+    drawn = torch.multinomial(probs.to(_generator_device(generator)), 1, generator=generator)
+    return drawn.squeeze(-1).to(probs.device)
+
+
+def canonical_categorical(logits: torch.Tensor, allowed: torch.Tensor, *, temperature: float, top_p: float):
+    """The proposal ``q`` a sampler draws from: ``(probs, log_probs)``, both ``(..., 20)`` in ``CANONICAL`` order.
+
+    ``logits`` are over the twenty canonical residues (promoted to at least float32); ``allowed`` is a bool tensor over them
+    (``(20,)`` or broadcastable to ``logits``). Disallowed residues get probability exactly 0. Every ELIGIBLE logit must be finite,
+    and the transformed mass must be finite and positive, else ``ValueError``. ``q = softmax(logits / temperature)`` over the allowed
+    residues; ``top_p < 1`` then keeps the smallest prefix (descending probability, ties to the earlier canonical letter) whose mass
+    reaches ``top_p``, the crossing residue included, and renormalises. ``top_p == 1`` leaves ``q`` and its log-softmax untouched."""
+    if logits.shape[-1] != len(CANONICAL):
+        raise ValueError(f"logits are over the {len(CANONICAL)} canonical residues, got a last dimension of {logits.shape[-1]}")
+    if allowed.dtype is not torch.bool:
+        raise TypeError(f"allowed is a bool tensor, got {allowed.dtype}")
+    values = logits.to(torch.promote_types(logits.dtype, torch.float32))
+    eligible = allowed.to(values.device).expand_as(values)
+    if not bool((torch.isfinite(values) | ~eligible).all()):
+        raise ValueError("an eligible logit is NaN or infinite")
+    log_probs = torch.log_softmax(values.masked_fill(~eligible, float("-inf")) / temperature, dim=-1)
+    probs = log_probs.exp()
+    mass = probs.sum(dim=-1)
+    if not bool(torch.isfinite(probs).all() and (mass > 0).all()):
+        raise ValueError("the transformed distribution has no finite, positive probability mass")
+    if top_p < 1.0:
+        ranked, order = torch.sort(probs, dim=-1, descending=True, stable=True)         # equal probabilities keep canonical order
+        cumulative = ranked.cumsum(dim=-1)
+        before = torch.cat([torch.zeros_like(cumulative[..., :1]), cumulative[..., :-1]], dim=-1)
+        keep_ranked = before < top_p                                                    # the crossing residue still has mass < top_p before it
+        keep_ranked[..., 0] = True
+        keep = torch.zeros_like(keep_ranked).scatter(-1, order, keep_ranked) & eligible
+        kept = torch.where(keep, probs, torch.zeros_like(probs))
+        total = kept.sum(dim=-1, keepdim=True)
+        if not bool((torch.isfinite(total) & (total > 0)).all()):
+            raise ValueError("the nucleus has no finite, positive probability mass")
+        probs = kept / total
+        log_probs = torch.log(probs)
+    return probs, log_probs
+
+
+def substitute_sites(template: AntibodySequence, residues: Mapping) -> AntibodySequence:
+    """``template`` with the residue at each ``(chain, index)`` of ``residues`` replaced. Everything else (the other residues, the
+    ``edit_sites`` and their order, ``edit_spans``, ``condition``) is the template's own."""
+    heavy, light = list(template.heavy), list(template.light or "")
+    for (chain, index), residue in residues.items():
+        (heavy if chain == CHAINS[0] else light)[index] = residue
+    return replace(template, heavy="".join(heavy), light="".join(light) or None)
+
+
+def require_preserved(template: AntibodySequence, sequences: Sequence[AntibodySequence], allowed: Mapping) -> None:
+    """Every sampled sequence keeps what the template fixes (Law 9: only declared edit sites change) and stays inside the hard
+    support: chain lengths, ``light is None`` for a heavy-only template, every unedited residue, ``edit_sites`` in the template's
+    order, empty ``edit_spans``, the ``condition``, and at every edit site a residue its ``allowed`` set permits."""
+    edit_sites = set(template.edit_sites)
+    for seq in sequences:
+        if not (len(seq.heavy) == len(template.heavy) and (seq.light is None) == (template.light is None)
+                and len(seq.light or "") == len(template.light or "") and seq.edit_sites == template.edit_sites
+                and seq.edit_spans == () and seq.condition == template.condition):
+            raise ValueError(f"a sampled sequence changed more than residues at the edit sites: {seq.identity()!r}")
+        for chain, drawn, parent in ((CHAINS[0], seq.heavy, template.heavy), (CHAINS[1], seq.light or "", template.light or "")):
+            for index, (residue, original) in enumerate(zip(drawn, parent)):
+                if (chain, index) in edit_sites:
+                    if residue not in allowed[(chain, index)]:
+                        raise ValueError(f"a sampled sequence has {residue!r} at {(chain, index)}, outside its allowed residues")
+                elif residue != original:
+                    raise ValueError(f"a sampled sequence changed the fixed residue at {(chain, index)}")
 
 
 class AntibodyPolicy(abc.ABC):
@@ -424,7 +648,11 @@ class AntibodyPolicy(abc.ABC):
                 "condition_vocabulary_sha256": digest(self.condition_vocabulary())}
 
     # Declared, not implemented: the first runner does not use them (the policy-interface design, items 2-5).
-    def sample(self, *args, **kwargs):
+    def sample(self, template: AntibodySequence, *, n_samples: int = 1, temperature: float = 1.0, top_p: float = 1.0,
+               seed: "int | torch.Generator | None" = None, steps: int | None = None,
+               allowed_residues_by_site: dict | None = None, batch_size: int = 32) -> SampledSequences:
+        """``n_samples`` draws that change only the residues at ``template.edit_sites``. A policy that advertises
+        ``supports_sampling`` overrides it with the same signature; here it is declared, not implemented."""
         raise UnsupportedCapability(f"{self.name} does not implement sample()")
 
     def representation(self, seqs: Sequence[AntibodySequence], *, per_residue: bool = False):

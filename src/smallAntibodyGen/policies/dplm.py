@@ -10,6 +10,14 @@ candidate's own residue under the request's condition; sum over the edit sites. 
 log-likelihood restricted to the edit sites (``ScoringMode.MASKED_PLL``), one forward per site and a
 single batch per candidate. Higher is better.
 
+Sampling (``sample``): monotone unmasking. Every edit site starts as ``<mask>`` (nothing else is masked) and over ``steps`` forwards
+``ceil(t * m / steps)`` of the ``m`` sites have been revealed after step ``t``. At each step the 20 canonical logits of every
+still-masked site are transformed once (allowed residues, temperature, nucleus: ``base.canonical_categorical``); the sites to reveal
+are CHOSEN first, by descending maximum transformed probability (ties to the earlier serialised position), and only then is one
+residue drawn per chosen site from that same forward's distribution, all of them revealed together. A revealed or fixed token is never
+re-masked or changed. No probability is returned: ``log_probs`` and ``proposal_log_probs`` are ``None`` because this decoder has no
+exact sequence likelihood (its pseudo log-likelihood is a different quantity and is not computed here).
+
 Representation: the complete UNMASKED sequence in the model's own token layout, the final hidden states of the native trunk, pooled
 over every non-pad serialised token (``per_residue=False``) or gathered at the amino-acid positions in heavy-then-light order
 (``per_residue=True``). Edit sites are ignored (they do not mask anything); edit spans are refused.
@@ -27,9 +35,12 @@ from ..experiments import her2_routes_serial as serial
 from ..experiments.her2_routes_serial import Construct
 from ..models import dplm_policy as dplm
 from .base import (
-    AntibodyPolicy, AntibodySequence, ModelLineage, PolicyCapabilities, ScoreDirection, ScoredSequences,
-    ScoringMode, UnsupportedCapability, batched_readout, digest, inference_scope,
+    AntibodyPolicy, AntibodySequence, ModelLineage, PolicyCapabilities, SampledSequences, ScoreDirection, ScoredSequences,
+    ScoringMode, UnsupportedCapability, allowed_mask, batched_readout, canonical_categorical, checked_sample_request, digest,
+    draw_categorical, inference_scope, require_preserved, sampling_generator, substitute_sites,
 )
+
+SAMPLING_METHOD = "dplm_monotone_unmask/v1"
 
 
 def _site_log_probs(logits: torch.Tensor, slots, targets, canonical: torch.Tensor) -> torch.Tensor:
@@ -116,7 +127,7 @@ class DPLMPolicy(AntibodyPolicy):
         return PolicyCapabilities(
             family="masked_diffusion", default_scoring_mode=ScoringMode.MASKED_PLL,
             supports_exact_logprob=False, supports_bf16=False, supports_conditions=bool(self.model.use_conditions),
-            supports_representation=True)
+            supports_sampling=True, supports_representation=True)
 
     @property
     def lineage(self) -> ModelLineage:
@@ -231,6 +242,69 @@ class DPLMPolicy(AntibodyPolicy):
             values=values, mode=ScoringMode.MASKED_PLL, direction=ScoreDirection.HIGHER_IS_BETTER, calls=len(values),
             detail="sum over edit sites of log p(candidate residue | rest of the paired sequence, that site masked), "
                    "under the request's condition")
+
+    # -- sampling -------------------------------------------------------------------------------
+    def sample(self, template: AntibodySequence, *, n_samples: int = 1, temperature: float = 1.0, top_p: float = 1.0,
+               seed: "int | torch.Generator | None" = None, steps: int | None = None,
+               allowed_residues_by_site: dict | None = None, batch_size: int = 32) -> SampledSequences:
+        """``n_samples`` monotone-unmasking draws of the residues at ``template.edit_sites``; every other residue is the template's.
+
+        ``steps`` is the number of forwards, ``1 <= steps <= len(template.edit_sites)`` (``None``: one site per forward). After step
+        ``t``, ``ceil(t * m / steps)`` sites are revealed. Within a step the sites to reveal are chosen first (largest maximum
+        transformed probability, ties to the earlier serialised position) and then drawn independently from that forward's
+        distributions, all revealed together; nothing already revealed is changed. The template's ``condition`` is answered as in
+        scoring: ``None`` passes no condition indices (never an all-zero triple). No probability is returned. ``batch_size`` bounds
+        every forward pass. An integer ``seed`` or ``None`` uses a private generator; a ``torch.Generator`` is advanced in place.
+        Every request is checked before any forward pass or random draw."""
+        request = checked_sample_request(template, n_samples=n_samples, temperature=temperature, top_p=top_p, seed=seed,
+                                         batch_size=batch_size, allowed_residues_by_site=allowed_residues_by_site)
+        model = self.model
+        _require_adapters_declared(model)
+        sites = len(template.edit_sites)
+        if steps is None:
+            steps = sites
+        elif type(steps) is not int:
+            raise TypeError(f"steps is None or an int, got {type(steps).__name__}")
+        elif not 1 <= steps <= sites:
+            raise ValueError(f"steps is between 1 and the {sites} edit sites, got {steps}")
+        triple = self._condition_triple(template)                 # a named request an unconditioned model cannot answer is refused here
+        construct = self._construct(template)
+        view = dplm.dplm_serialization(construct, token_layout=self.token_layout, masked_sites=construct.sites, order=construct.sites,
+                                       max_positions=self.max_positions)
+        positions = dplm.dplm_positions(construct, token_layout=self.token_layout)
+        device = model._device()
+        generator = sampling_generator(request.seed, device)      # the last preflight step: nothing above has drawn anything
+        order = sorted(template.edit_sites, key=positions.__getitem__)          # ascending serialised position, the tie-break order
+        slots = torch.tensor([positions[site] for site in order], dtype=torch.long, device=device)            # (m,)
+        masks = torch.stack([allowed_mask(request.allowed[site], device) for site in order])                  # (m, 20)
+        canonical = model._canonical_native                       # (20,) native ids in CANONICAL order
+        residue_of = {native: residue for residue, native in dplm.DPLM_RESIDUE_IDS.items()}
+        masked_row = torch.tensor(view.tokens, dtype=torch.long, device=device)       # every edit site, and only those, is <mask>
+        sequences: list = []
+        with inference_scope(model):
+            for start in range(0, request.n_samples, request.batch_size):
+                size = min(request.batch_size, request.n_samples - start)
+                tokens = masked_row.repeat(size, 1)                                   # (size, L)
+                remaining = torch.ones((size, sites), dtype=torch.bool, device=device)
+                indices = None if triple is None else torch.tensor([triple] * size, dtype=torch.long)
+                rows = torch.arange(size, device=device).unsqueeze(1)                 # (size, 1)
+                revealed = 0
+                for step in range(1, steps + 1):
+                    target = (step * sites + steps - 1) // steps                       # ceil(step * m / steps)
+                    count, revealed = target - revealed, target
+                    logits = model.logits_native_ids(tokens, condition_indices=indices)             # (size, L, vocab)
+                    probs, _ = canonical_categorical(logits[:, slots][..., canonical], masks,
+                                                     temperature=request.temperature, top_p=request.top_p)   # (size, m, 20)
+                    confidence = probs.amax(dim=-1).masked_fill(~remaining, float("-inf"))
+                    chosen = torch.sort(confidence, dim=-1, descending=True, stable=True).indices[:, :count]   # (size, count), CHOSEN first
+                    drawn = draw_categorical(probs[rows, chosen].reshape(-1, len(canonical)), generator).reshape(size, count)
+                    tokens[rows, slots[chosen]] = canonical[drawn]                    # all of this step's reveals at once
+                    remaining[rows, chosen] = False
+                for row in tokens[:, slots].tolist():
+                    sequences.append(substitute_sites(template, {site: residue_of[native] for site, native in zip(order, row)}))
+        require_preserved(template, sequences, request.allowed)
+        return SampledSequences(sequences=tuple(sequences), log_probs=None, proposal_log_probs=None, scoring_mode=None,
+                                sampling_method=SAMPLING_METHOD)
 
     # -- representation -------------------------------------------------------------------------
     def _prepare_representation(self, seq: AntibodySequence):

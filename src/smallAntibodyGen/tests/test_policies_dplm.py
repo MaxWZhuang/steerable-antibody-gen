@@ -176,8 +176,8 @@ def test_the_policy_declares_what_it_does_and_does_not_do_and_says_who_it_is():
     caps = pol.capabilities
     assert (caps.family, caps.default_scoring_mode, caps.supports_exact_logprob, caps.supports_bf16,
             caps.supports_conditions, caps.supports_sampling, caps.supports_representation) == (
-        "masked_diffusion", ScoringMode.MASKED_PLL, False, False, True, False, True)
-    with pytest.raises(UnsupportedCapability):                                       # sampling is still declared, not implemented
+        "masked_diffusion", ScoringMode.MASKED_PLL, False, False, True, True, True)
+    with pytest.raises(TypeError):                                                   # sampling is implemented: a list is no template
         pol.sample(["x"])
     readout = pol.representation([SEQUENCES[0]])                                     # a VALID AntibodySequence now has a readout
     assert tuple(readout.shape) == (1, pol.model.hidden_size) and bool(torch.isfinite(readout).all())
